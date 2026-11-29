@@ -1,0 +1,379 @@
+diff --git a/common/SpinLock.h b/common/SpinLock.h
+index 92dfb54..c6c33bf 100644
+--- a/common/SpinLock.h
++++ b/common/SpinLock.h
+@@ -36,12 +36,23 @@ class SpinLock {
+ 	SpinLock(const SpinLock &) = delete;
+ 	SpinLock &operator=(const SpinLock &) = delete;
+ 
++	// Contention counted as for the pthread latches (tigon_latch.h): try
++	// first, and a held lock counts as contended before the usual wait.
+ 	void lock()
+ 	{
++		tigon_sites::SiteCounters &c = tigon_sites::counters();
++		tigon_sites::bump(c.latch_acquisitions);
+ 		if (tigon_sites::latch()) {
+-			pthread_mutex_lock(&mutex_);
++			if (pthread_mutex_trylock(&mutex_) != 0) {
++				tigon_sites::bump(c.latch_contended);
++				pthread_mutex_lock(&mutex_);
++			}
+ 			return;
+ 		}
++		if (!lock_.test_and_set(std::memory_order_acquire)) {
++			return;
++		}
++		tigon_sites::bump(c.latch_contended);
+ 		while (lock_.test_and_set(std::memory_order_acquire))
+ 			;
+ 	}
+diff --git a/common/btree_olc/BTreeOLC.h b/common/btree_olc/BTreeOLC.h
+index b839606..9512ccb 100644
+--- a/common/btree_olc/BTreeOLC.h
++++ b/common/btree_olc/BTreeOLC.h
+@@ -267,6 +267,7 @@ class BPlusTree {
+ 				// acquire read lock fail
+ 				needRestart = true;
+ #if defined(TIGON_USE_PTHREAD_MUTEX)
++				tigon_sites::bump(tigon_sites::counters().btree_lock_waits);
+ 				if (waitForWriter(version)) {
+ 					return version;
+ 				}
+@@ -290,6 +291,7 @@ class BPlusTree {
+ 				// acquire read lock fail
+ 				needRestart = true;
+ #if defined(TIGON_USE_PTHREAD_MUTEX)
++				tigon_sites::bump(tigon_sites::counters().btree_lock_waits);
+ 				if (waitForWriter(version)) {
+ 					return;
+ 				}
+@@ -339,8 +341,14 @@ class BPlusTree {
+ 			//     //OLTP_LOG_INFO(RWSpinLatchThreadId, " upgradeToWriteLockOrRestart on ", (uint64_t)this,  ", Readers:
+ 			//     ",getReaderCount(word.load()));
+ 			// } else {
++#if defined(TIGON_USE_PTHREAD_MUTEX)
++			tigon_sites::SiteCounters &counters = tigon_sites::counters();
++#endif
+ 			if ((word & kReaderMask) != 0) {
+ 				needRestart = true;
++#if defined(TIGON_USE_PTHREAD_MUTEX)
++				tigon_sites::bump(counters.btree_upgrade_failures);
++#endif
+ 				return;
+ 			}
+ #if defined(TIGON_USE_PTHREAD_MUTEX)
+@@ -349,6 +357,7 @@ class BPlusTree {
+ 					pthread_mutex_lock(&mutex_);
+ 				} else if (pthread_mutex_trylock(&mutex_) != 0) {
+ 					needRestart = true;
++					tigon_sites::bump(counters.btree_upgrade_failures);
+ 					return;
+ 				}
+ 				// No other writer can move the version now; a scan's reader
+@@ -356,18 +365,26 @@ class BPlusTree {
+ 				if (word.compare_exchange_strong(version, version + kLockMask)) {
+ 					version = version + kLockMask;
+ 					NodeMutexesHeld++;
++					tigon_sites::bump(counters.btree_write_locks);
+ 				} else {
+ 					pthread_mutex_unlock(&mutex_);
+ 					needRestart = true;
++					tigon_sites::bump(counters.btree_upgrade_failures);
+ 				}
+ 				return;
+ 			}
+ #endif
+ 			if (word.compare_exchange_strong(version, version + kLockMask)) {
+ 				version = version + kLockMask;
++#if defined(TIGON_USE_PTHREAD_MUTEX)
++				tigon_sites::bump(counters.btree_write_locks);
++#endif
+ 			} else {
+ 				//_mm_pause();
+ 				needRestart = true;
++#if defined(TIGON_USE_PTHREAD_MUTEX)
++				tigon_sites::bump(counters.btree_upgrade_failures);
++#endif
+ 			}
+ 			//}
+ 		}
+@@ -566,11 +583,25 @@ class BPlusTree {
+ 		static constexpr uint64_t kWriterIdMask = 0xffffffff;
+ 
+ #if defined(TIGON_USE_PTHREAD_MUTEX)
++	    public:
++		// Where the node's mutex is, for the Deallocator, which leaves it
++		// intact.
++		pthread_mutex_t *mutexAddress()
++		{
++			return &mutex_;
++		}
++
+ 	    private:
+ 		// The writer holding this node: wait for it in the node's mutex,
+ 		// when this thread holds no node mutex (otherwise it only restarts).
+-		// Returns whether it waited. A deallocated node is all ones
+-		// (Deallocator), its mutex included: never wait on one.
++		// Returns whether it waited.
++		//
++		// A node can be deallocated (Deallocator: filled with 0xff) after this
++		// thread read its version and before it takes the mutex. The
++		// Deallocator leaves the mutex's bytes as they are, so the mutex is
++		// still a valid, unlocked mutex then: the thread takes and releases it
++		// and restarts. A version read after the fill is all ones (lock bit
++		// set) and is not waited on at all.
+ 		bool waitForWriter(uint64_t version)
+ 		{
+ 			if (!tigon_sites::btree() || NodeMutexesHeld != 0 || version == ~0ull) {
+@@ -654,6 +685,23 @@ class BPlusTree {
+ 			 * `n` maybe `NodeType *` or `char *`. If it's `NodeType *`, NO need to
+ 			 * call its dtor manually beause there are no valid keys in that page.
+ 			 */
++#if defined(TIGON_USE_PTHREAD_MUTEX)
++			// mutex_benchmark: with the btree site on, leave the node's mutex
++			// intact. A thread that saw this node write-locked just before it
++			// was retired may still be about to wait in that mutex
++			// (NodeLock::waitForWriter), and must find a valid, unlocked mutex
++			// there, not 0xff bytes. The node is never freed, so the mutex
++			// stays valid for good. (Every node starts with its NodeLock.)
++			if (tigon_sites::btree()) {
++				char *base = static_cast<char *>(n);
++				char *mutex = reinterpret_cast<char *>(static_cast<NodeBase *>(n)->mutexAddress());
++				size_t before = static_cast<size_t>(mutex - base);
++				size_t after = before + sizeof(pthread_mutex_t);
++				memset(base, 0xff, before);
++				memset(base + after, 0xff, LeafPageSize - after);
++				return;
++			}
++#endif
+ 			memset(n, 0xff, LeafPageSize);
+ 			// delete[] reinterpret_cast<char *>(n);  // free memory
+ 		}
+@@ -1590,6 +1638,7 @@ class BPlusTree {
+ 	void yield(int count, bool wait = false)
+ 	{
+ #if defined(TIGON_USE_PTHREAD_MUTEX)
++		tigon_sites::bump(tigon_sites::counters().btree_restarts);
+ 		// mutex_benchmark: with the btree site on, a restart that had to wait
+ 		// for a writer already waited in the node's lock (NodeLock); backing
+ 		// off here as well would mix Tigon's yields and sleeps into the lock
+diff --git a/common/tigon_latch.h b/common/tigon_latch.h
+index a72e538..fa0f102 100644
+--- a/common/tigon_latch.h
++++ b/common/tigon_latch.h
+@@ -20,6 +20,13 @@
+ //
+ // Both modes have the same layout, so turning the site on or off changes
+ // nothing else about the run.
++//
++// Contention is counted the same way in both modes (tigon_sites::counters):
++// an acquisition tries the latch first, and one that finds it held counts
++// as contended and then waits as before. The try is the same instruction the
++// wait starts with (an exchange for the spinlock; for a mutex, glibc's
++// compare-and-swap, or the shim's check of its owner), so the cost is one
++// extra attempt, and only for a latch that is held.
+ 
+ #include "tigon_lock_sites.h"
+ 
+@@ -48,18 +55,29 @@ inline int tigon_latch_destroy(pthread_mutex_t *latch)
+ 
+ inline int tigon_latch_lock(pthread_mutex_t *latch)
+ {
++	tigon_sites::SiteCounters &c = tigon_sites::counters();
++	tigon_sites::bump(c.latch_acquisitions);
+ 	if (tigon_sites::latch()) {
++		if (pthread_mutex_trylock(latch) == 0) {
++			return 0;
++		}
++		tigon_sites::bump(c.latch_contended);
+ 		return pthread_mutex_lock(latch);
+ 	}
++	if (pthread_spin_trylock(tigon_latch_as_spin(latch)) == 0) {
++		return 0;
++	}
++	tigon_sites::bump(c.latch_contended);
+ 	return pthread_spin_lock(tigon_latch_as_spin(latch));
+ }
+ 
+ inline int tigon_latch_trylock(pthread_mutex_t *latch)
+ {
+-	if (tigon_sites::latch()) {
+-		return pthread_mutex_trylock(latch);
++	int rc = tigon_sites::latch() ? pthread_mutex_trylock(latch) : pthread_spin_trylock(tigon_latch_as_spin(latch));
++	if (rc == 0) {
++		tigon_sites::bump(tigon_sites::counters().latch_acquisitions);
+ 	}
+-	return pthread_spin_trylock(tigon_latch_as_spin(latch));
++	return rc;
+ }
+ 
+ inline int tigon_latch_unlock(pthread_mutex_t *latch)
+diff --git a/common/tigon_lock_sites.h b/common/tigon_lock_sites.h
+index 5cac3d3..5ef27e4 100644
+--- a/common/tigon_lock_sites.h
++++ b/common/tigon_lock_sites.h
+@@ -20,10 +20,17 @@
+ // preloaded (mutex_shim_register): the shim then claims it at once, outside
+ // the measured window when Tigon creates it while loading, and counts its
+ // use per site. Without the shim, registering does nothing.
++//
++// Contention counters (SiteCounters below) are kept at both sites whether
++// they are on or off, so Tigon's own synchronization and an injected lock
++// are measured the same way. The coordinator adds them up over the same
++// seconds as the commits and prints one "site_stats:" line at the end.
+ 
+ #include <dlfcn.h>
+ #include <pthread.h>
+ 
++#include <atomic>
++#include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -102,4 +109,104 @@ inline int mutex_init(pthread_mutex_t *m, const char *site)
+ 	return rc;
+ }
+ 
++// ─── Contention counters ─────────────────────────────────────────────────────
++// One block per thread, written only by that thread with plain loads and
++// stores (no read-modify-write on the hot path), read by the coordinator. A
++// block is never freed, so a thread that has exited still counts.
++struct alignas(64) SiteCounters {
++	// latch site: every acquisition, and those that found the latch held
++	// (a trylock failed first; the thread then waited)
++	std::atomic<uint64_t> latch_acquisitions{ 0 };
++	std::atomic<uint64_t> latch_contended{ 0 };
++	// btree site: nodes write-locked; reads that found a node write-locked
++	// (the thread then waited for the writer, in the node's mutex with the
++	// site on, by restarting with back-off with it off); upgrades that failed
++	// (the version moved, a scan held the node, or the node's mutex was
++	// busy); operations restarted
++	std::atomic<uint64_t> btree_write_locks{ 0 };
++	std::atomic<uint64_t> btree_lock_waits{ 0 };
++	std::atomic<uint64_t> btree_upgrade_failures{ 0 };
++	std::atomic<uint64_t> btree_restarts{ 0 };
++	SiteCounters *next = nullptr;
++};
++
++inline std::atomic<SiteCounters *> &counter_list()
++{
++	static std::atomic<SiteCounters *> head{ nullptr };
++	return head;
++}
++
++inline SiteCounters &counters()
++{
++	static thread_local SiteCounters *mine = nullptr;
++	if (mine == nullptr) {
++		SiteCounters *block = new SiteCounters();
++		SiteCounters *head = counter_list().load(std::memory_order_relaxed);
++		do {
++			block->next = head;
++		} while (!counter_list().compare_exchange_weak(head, block, std::memory_order_release, std::memory_order_relaxed));
++		mine = block;
++	}
++	return *mine;
++}
++
++// One more, from the owning thread: a load and a store, no atomic RMW.
++inline void bump(std::atomic<uint64_t> &counter)
++{
++	counter.store(counter.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
++}
++
++struct SiteTotals {
++	uint64_t latch_acquisitions = 0, latch_contended = 0;
++	uint64_t btree_write_locks = 0, btree_lock_waits = 0, btree_upgrade_failures = 0, btree_restarts = 0;
++
++	SiteTotals &operator+=(const SiteTotals &o)
++	{
++		latch_acquisitions += o.latch_acquisitions;
++		latch_contended += o.latch_contended;
++		btree_write_locks += o.btree_write_locks;
++		btree_lock_waits += o.btree_lock_waits;
++		btree_upgrade_failures += o.btree_upgrade_failures;
++		btree_restarts += o.btree_restarts;
++		return *this;
++	}
++	SiteTotals operator-(const SiteTotals &o) const
++	{
++		SiteTotals d;
++		d.latch_acquisitions = latch_acquisitions - o.latch_acquisitions;
++		d.latch_contended = latch_contended - o.latch_contended;
++		d.btree_write_locks = btree_write_locks - o.btree_write_locks;
++		d.btree_lock_waits = btree_lock_waits - o.btree_lock_waits;
++		d.btree_upgrade_failures = btree_upgrade_failures - o.btree_upgrade_failures;
++		d.btree_restarts = btree_restarts - o.btree_restarts;
++		return d;
++	}
++};
++
++// Every thread's counters so far.
++inline SiteTotals snapshot()
++{
++	SiteTotals t;
++	for (SiteCounters *c = counter_list().load(std::memory_order_acquire); c != nullptr; c = c->next) {
++		t.latch_acquisitions += c->latch_acquisitions.load(std::memory_order_relaxed);
++		t.latch_contended += c->latch_contended.load(std::memory_order_relaxed);
++		t.btree_write_locks += c->btree_write_locks.load(std::memory_order_relaxed);
++		t.btree_lock_waits += c->btree_lock_waits.load(std::memory_order_relaxed);
++		t.btree_upgrade_failures += c->btree_upgrade_failures.load(std::memory_order_relaxed);
++		t.btree_restarts += c->btree_restarts.load(std::memory_order_relaxed);
++	}
++	return t;
++}
++
++// The line mutex_benchmark's runner reads (scripts/runner.py).
++inline void print_totals(const SiteTotals &t, double seconds)
++{
++	std::fprintf(stderr,
++		     "site_stats: sites=%s%s%s measured_s=%.3f latch.acquisitions=%llu latch.contended=%llu "
++		     "btree.write_locks=%llu btree.lock_waits=%llu btree.upgrade_failures=%llu btree.restarts=%llu\n",
++		     sites() == 0 ? "none" : "", latch() ? "latch" : "", btree() ? (latch() ? ",btree" : "btree") : "", seconds,
++		     (unsigned long long)t.latch_acquisitions, (unsigned long long)t.latch_contended, (unsigned long long)t.btree_write_locks,
++		     (unsigned long long)t.btree_lock_waits, (unsigned long long)t.btree_upgrade_failures, (unsigned long long)t.btree_restarts);
++}
++
+ } // namespace tigon_sites
+diff --git a/core/Coordinator.h b/core/Coordinator.h
+index d16fb4d..9ee15b7 100644
+--- a/core/Coordinator.h
++++ b/core/Coordinator.h
+@@ -235,6 +235,11 @@ class Coordinator {
+                          total_local_access = 0, total_local_cxl_access = 0, total_remote_access = 0, total_remote_access_with_req = 0,
+                          total_data_move_in = 0, total_data_move_out = 0;
+ 		int count = 0;
++#if defined(TIGON_USE_PTHREAD_MUTEX)
++		// mutex_benchmark: the lock sites' contention counters, added up over
++		// the same seconds as the commits (common/tigon_lock_sites.h).
++		tigon_sites::SiteTotals site_previous = tigon_sites::snapshot(), site_measured;
++#endif
+ 
+ 		do {
+ 			std::this_thread::sleep_for(std::chrono::seconds(1));
+@@ -324,6 +329,15 @@ class Coordinator {
+                                   << ", data_move_in: " << n_data_move_in
+                                   << ", data_move_out: " << n_data_move_out;
+ 			count++;
++#if defined(TIGON_USE_PTHREAD_MUTEX)
++			{
++				tigon_sites::SiteTotals site_now = tigon_sites::snapshot();
++				if (count > warmup && count <= timeToRun - cooldown) {
++					site_measured += site_now - site_previous;
++				}
++				site_previous = site_now;
++			}
++#endif
+ 			if (count > warmup && count <= timeToRun - cooldown) {
+ 				warmed_up = true;
+ 				total_commit += n_commit;
+@@ -358,6 +372,9 @@ class Coordinator {
+                           << ", remote_access_with_req: " << total_remote_access_with_req << " (" << 100.0 * total_remote_access_with_req / total_remote_access << "%)"
+                           << ", data_move_in: " << total_data_move_in
+                           << ", data_move_out: " << total_data_move_out;
++#if defined(TIGON_USE_PTHREAD_MUTEX)
++		tigon_sites::print_totals(site_measured, static_cast<double>(count));
++#endif
+ 
+ 		workerStopFlag.store(true);
+ 
