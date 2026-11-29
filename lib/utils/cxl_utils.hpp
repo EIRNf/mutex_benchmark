@@ -234,15 +234,7 @@
     #define FREE(ptr, size) free(ptr); (void)(size) //
 #endif // hardware_cxl
 
-#if defined(__x86_64)
-    //#define Fence() __asm__ __volatile__ ( "mfence" )
-    #define FENCE() __asm__ __volatile__ ( "lock; addq $0,128(%%rsp);" ::: "cc" )
-#elif defined(__i386)
-    #define FENCE() __asm__ __volatile__ ( "lock; addl $0,128(%%esp);" ::: "cc" )
-#elif defined(__ARM_ARCH)
-    #define FENCE() __asm__ __volatile__ ( "DMB ISH" ::: )
-#else
-    #error unsupported architecture
-#endif
+// FENCE() was a second copy of Fence(); use Fence() and its named variants in
+// lib/lock/lock.hpp.
 
 #endif // __CXL_UTILS_HPP

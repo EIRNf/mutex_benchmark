@@ -132,6 +132,7 @@ def config_from_args(args) -> ExperimentConfig:
             noncritical_ns=args.noncritical_ns,
             warmup=args.warmup,
             pin=args.pin,
+            cs_fence=True if args.cs_fence else None,
             critical_delay=args.critical_delay,
             noncritical_delay=args.noncritical_delay,
             stagger_ms=args.stagger_ms,
@@ -245,6 +246,9 @@ def build_parser():
                            help="seconds to run before measuring (max only; default 0.5)")
     run_group.add_argument("--pin", choices=PIN_MODES,
                            help="pin threads to CPUs: compact or scatter (max only, Linux; default none)")
+    run_group.add_argument("--cs-fence", action="store_true",
+                           help="the benchmark fences the critical section itself, as before 2026-11-23; "
+                                "hides locks missing acquire/release fences (max only; diagnostic)")
     run_group.add_argument("--critical-delay", type=int,
                            help="legacy: critical section busy loop, 0-N iterations (max, --capture latency only)")
     run_group.add_argument("--noncritical-delay", type=int,

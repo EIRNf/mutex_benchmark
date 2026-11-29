@@ -26,6 +26,7 @@ struct BenchCliArgs {
     long long critical_ns = 0;    // --critical-ns N: fixed work inside the critical section
     long long noncritical_ns = 0; // --noncritical-ns N: random work between acquisitions, mean N
     std::vector<int> cpus;        // --cpus A,B,...: pin thread i to cpus[i % size] (Linux)
+    bool cs_fence = false;        // --cs-fence: the harness fences the critical section itself
 };
 
 // Per-app allow-list: which optional flags this app's parser should accept.
@@ -44,6 +45,7 @@ struct BenchCliOptions {
     bool accept_warmup = false;            // --warmup
     bool accept_work_ns = false;           // --critical-ns, --noncritical-ns
     bool accept_cpus = false;              // --cpus
+    bool accept_cs_fence = false;          // --cs-fence
 };
 
 // Parses argv[1..argc). Flags may appear anywhere among the positional

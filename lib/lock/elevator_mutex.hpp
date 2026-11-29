@@ -12,6 +12,15 @@
 
 #pragma once
 
+// TODO(label): registered as "elevator", but this is an MCS queue lock
+// (exchange onto a tail, one heap node per thread, direct handoff to the
+// successor) whose waiters sched_yield on every spin. It has none of the
+// elevator locks' machinery (designated waker, scan for the next waiter),
+// and name()'s "circular list + CAS" does not describe it either.
+// constants.py counts it in ELEVATOR_SERIES, so comparisons built from that
+// series mislabel it. Rename it (e.g. mcs_yield) or replace it with an
+// elevator design. Tracked in LOCK_PERFORMANCE_PLAN.md ("Tracked source notes") and
+// inventory/LOCK_INVENTORY.md.
 class ElevatorMutex : public SoftwareMutex {
 public:
     struct Node {

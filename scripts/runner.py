@@ -265,6 +265,8 @@ def get_command(run, mutex_name, *, threads=None, csv=True, thread_level=False,
         cpus = pinned_cpus_for(run, threads)
         if cpus:
             cmd += ["--cpus", ",".join(str(cpu) for cpu in cpus)]
+        if run.cs_fence:
+            cmd.append("--cs-fence")
 
     if csv:
         cmd.append("--csv")

@@ -101,7 +101,7 @@ public:
         size_t wire_heads_bytes = width_ * CL;
         size_t wire_slots_bytes = width_ * rounds_cap_ * CL;
         size_t meta_bytes       = num_threads * CL;
-        size_t waker_bytes      = sizeof(volatile bool) * num_threads;
+        size_t waker_bytes      = BurnsLamportMutex::get_cxl_region_size(num_threads);
 
         region_size_ = waker_flag_bytes + wire_heads_bytes +
                        wire_slots_bytes + meta_bytes + waker_bytes;
@@ -113,7 +113,7 @@ public:
         wire_heads_base_ = &region_[off];                      off += wire_heads_bytes;
         wire_slots_base_ = &region_[off];                      off += wire_slots_bytes;
         meta_base_       = &region_[off];                      off += meta_bytes;
-        volatile bool* waker_mem = (volatile bool*)&region_[off];
+        volatile char* waker_mem = &region_[off];
 
         // Init wire heads to round 0
         for (size_t w = 0; w < width_; w++) {
@@ -133,7 +133,7 @@ public:
 
         *waker_flag_ = true;   // Lock starts free
         next_to_serve_ = 0;    // Global step-property counter
-        waker_lock_.init(waker_mem, num_threads);
+        waker_lock_.region_init(num_threads, waker_mem);
         initialized_ = true;
     }
 
@@ -184,7 +184,7 @@ public:
                     // Granted while acquiring the waker lock: do NOT consume
                     // the flag (that would destroy a lock token that belongs
                     // to some other, still-invisible waiter).
-                    waker_lock_.unlock();
+                    waker_lock_.unlock(thread_id);
                     return;
                 }
                 if (*waker_flag_) {
@@ -208,20 +208,20 @@ public:
                         // on this wire visible to unlock()'s sweep.
                         *waker_flag_ = false;
                         Fence();
-                        waker_lock_.unlock();
+                        waker_lock_.unlock(thread_id);
                         return;
                     }
                     // Lost the race: unlock() already claimed our slot and
                     // its grant is imminent (or done). Leave the flag for
                     // the waiter it belongs to and take the granted token.
-                    waker_lock_.unlock();
+                    waker_lock_.unlock(thread_id);
                     unsigned gspins = 0;
                     while (!__atomic_load_n(&local_grant, __ATOMIC_ACQUIRE)) {
                         LcSpinWait(gspins);
                     }
                     return;
                 }
-                waker_lock_.unlock();
+                waker_lock_.unlock(thread_id);
             }
             LcSpinWait(spins);
         }
@@ -356,7 +356,7 @@ private:
     volatile char*  wire_slots_base_ = nullptr;
     volatile char*  meta_base_  = nullptr;
 
-    BnWakerLock     waker_lock_;
+    BurnsLamportMutex waker_lock_;
     size_t          next_to_serve_ = 0;   // Protected by lock ownership
     bool            initialized_ = false;
 

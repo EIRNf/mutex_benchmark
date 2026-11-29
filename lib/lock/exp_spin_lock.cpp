@@ -5,6 +5,14 @@
 #include <time.h>
 #include <stdexcept>
 
+    // TODO(label): the back-off is exponential only for the first 7 failed
+    // attempts in the whole process. SoftwareMutex::spin_delay_exponential()
+    // (lock.hpp) keeps its attempt counter in a function-local static,
+    // shared by every lock and thread (an unsynchronised data race) and
+    // never reset. After 7 failures anywhere, every failure just calls
+    // sched_yield, so this lock measures test-and-set plus yield. Count
+    // attempts per lock() call instead. Tracked in LOCK_PERFORMANCE_PLAN.md
+    // ("Tracked source notes") and inventory/LOCK_INVENTORY.md.
     class ExponentialSpinLock : public virtual SoftwareMutex {
     public:
         void init(size_t num_threads) override {

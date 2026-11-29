@@ -5,6 +5,7 @@
     python -m scripts suite SUITE.toml [-o KEY=VALUE ...] [--list] [--only GLOB ...]
     python -m scripts suite --resume SUITE_DIR
     python -m scripts compare SUITE_DIR [--by environment|experiment] [--baseline NAME]
+    python -m scripts inventory [--build DIR ...] [--no-build] [--table-only]
 
 ``run`` executes one experiment into a new run folder (default
 data/runs/<timestamp>-<name>[-<work>]/, where <work> declares a max run's
@@ -23,6 +24,10 @@ suite that stopped part way.
 ``compare`` plots a suite's runs against each other (see scripts/compare.py):
 each experiment across environments, or the experiments within each
 environment, into SUITE_DIR/compare/.
+
+``inventory`` writes inventory/LOCK_INVENTORY.md: what each registered lock
+is (class, atomics and wait calls in its compiled lock()/unlock(), memory,
+shared state), joined with inventory/catalog.toml (see scripts/inventory.py).
 
 The flag CLI (``python -m scripts.main THREADS SECONDS REPS ...``) still works
 and shares the same validation.
@@ -164,6 +169,23 @@ def _build_parser():
         help="compare only runs whose key, experiment or environment matches; repeatable",
     )
     compare.add_argument("--out", metavar="DIR", help="output folder (default: SUITE_DIR/compare)")
+
+    inventory = commands.add_parser(
+        "inventory",
+        help="describe every registered lock (inventory/LOCK_INVENTORY.md)",
+        description="Probe and disassemble each build folder's lock library, save its facts as "
+                    "inventory/facts/<os>-<arch>.csv, and regenerate inventory/LOCK_INVENTORY.md and "
+                    "lock_inventory.csv from every saved platform and inventory/catalog.toml.",
+    )
+    inventory.add_argument(
+        "--build", action="append", default=[], metavar="DIR",
+        help="build folder to probe and disassemble; repeatable (default: build)",
+    )
+    inventory.add_argument("--no-build", action="store_true", help="do not compile the probe first")
+    inventory.add_argument(
+        "--table-only", action="store_true",
+        help="only regenerate the table from the saved facts and the catalog",
+    )
     return parser
 
 
@@ -289,6 +311,20 @@ def _compare(parser, ns):
     return 0
 
 
+def _inventory(parser, ns):
+    builds = [] if ns.table_only else [os.path.abspath(b) for b in (ns.build or ["build"])]
+    setup()
+    from pathlib import Path
+    from .inventory import InventoryError, inventory
+    try:
+        written = inventory([Path(b) for b in builds], build=not ns.no_build)
+    except InventoryError as exc:
+        parser.error(str(exc))
+    for path in written:
+        print(path)
+    return 0
+
+
 def main(argv=None):
     parser = _build_parser()
     ns = parser.parse_args(argv)
@@ -300,6 +336,8 @@ def main(argv=None):
         return _suite(parser, ns)
     if ns.command == "compare":
         return _compare(parser, ns)
+    if ns.command == "inventory":
+        return _inventory(parser, ns)
     parser.error(f"unknown command {ns.command!r}")  # pragma: no cover
 
 

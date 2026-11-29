@@ -11,43 +11,70 @@
 #include <sanitizer/tsan_interface.h>
 #include <semaphore>
 
+// ─── Fences ──────────────────────────────────────────────────────────────────
+// A lock built from plain loads and stores (no atomic read-modify-write)
+// needs ordering in a few places; each has its own name so every use says
+// why it is there (LOCK_PERFORMANCE_PLAN.md, Phase 3 convention):
+//
+//   Fence()         a write that must be visible before a following read of
+//                   another thread's variable (Dekker-style), or any point
+//                   that needs everything ordered. A full barrier on every
+//                   ISA: x86 lets a store wait in the store buffer while a
+//                   later load goes ahead. x86: a locked add of 0 to the
+//                   thread's own stack (no shared memory is touched);
+//                   arm64: dmb ish.
+//   AcquireFence()  end of lock(): the critical section's loads and stores
+//                   must not happen before the read that granted entry.
+//                   arm64: dmb ishld.
+//   ReleaseFence()  in unlock(), before the store that releases the lock: the
+//                   critical section's loads and stores must be done first.
+//                   arm64: dmb ish.
+//   StoreFence()    a store that must be visible before a later store.
+//                   arm64: dmb ishst.
+//
+// x86 (TSO) keeps load→load, load→store and store→store order by itself, so
+// the last three need no instruction there, only a compiler barrier. Every
+// fence has a "memory" clobber, so the compiler cannot move ordinary
+// (non-volatile) memory accesses across it either; the old Fence() lacked
+// one, which left a critical section's non-volatile data unordered at the
+// compiler level (fixed 2026-11-23).
+#define LockCompilerBarrier() __asm__ __volatile__("" ::: "memory")
+#if defined(__x86_64)
+    #define LockFullFenceAsm()    __asm__ __volatile__("lock; addq $0,128(%%rsp);" ::: "cc", "memory")
+    #define LockAcquireFenceAsm() LockCompilerBarrier()
+    #define LockReleaseFenceAsm() LockCompilerBarrier()
+    #define LockStoreFenceAsm()   LockCompilerBarrier()
+#elif defined(__i386)
+    #define LockFullFenceAsm()    __asm__ __volatile__("lock; addl $0,128(%%esp);" ::: "cc", "memory")
+    #define LockAcquireFenceAsm() LockCompilerBarrier()
+    #define LockReleaseFenceAsm() LockCompilerBarrier()
+    #define LockStoreFenceAsm()   LockCompilerBarrier()
+#elif defined(__ARM_ARCH)
+    #define LockFullFenceAsm()    __asm__ __volatile__("dmb ish" ::: "memory")
+    #define LockAcquireFenceAsm() __asm__ __volatile__("dmb ishld" ::: "memory")
+    #define LockReleaseFenceAsm() __asm__ __volatile__("dmb ish" ::: "memory")
+    #define LockStoreFenceAsm()   __asm__ __volatile__("dmb ishst" ::: "memory")
+#else
+    #error unsupported architecture
+#endif
+
 #if defined(__has_feature)
 #  if __has_feature(thread_sanitizer)
-    // asm fence. ADDED for ThreadSanitizer support. SHOULD NOT WORK, as tsan_acquire and tsan_release require a memory address.
-    #if defined(__x86_64)
-        #define Fence() {\
-        __tsan_acquire(nullptr); \
-        __tsan_release(nullptr); \
-        __asm__ __volatile__ ( "lock; addq $0,128(%%rsp);" ::: "cc" );\
-        }
-    #elif defined(__i386)
-        #define Fence() {\
-            __tsan_acquire(nullptr); \
-            __tsan_release(nullptr); \
-        __asm__ __volatile__ ( "lock; addl $0,128(%%esp);" ::: "cc" );\
-        }
-    #elif defined(__ARM_ARCH)
-        #define Fence() {\
-        __tsan_acquire(nullptr); \
-        __tsan_release(nullptr); \
-        __asm__ __volatile__ ( "DMB ISH" ::: ); \
-        }
-    #else
-        #error unsupported architecture
-    #endif
-# else
-// asm fence
-    #if defined(__x86_64)
-        //#define Fence() __asm__ __volatile__ ( "mfence" )
-        #define Fence() __asm__ __volatile__ ( "lock; addq $0,128(%%rsp);" ::: "cc" )
-    #elif defined(__i386)
-        #define Fence() __asm__ __volatile__ ( "lock; addl $0,128(%%esp);" ::: "cc" )
-    #elif defined(__ARM_ARCH)
-        #define Fence() __asm__ __volatile__ ( "DMB ISH" ::: ) 
-    #else
-        #error unsupported architecture
-    #endif
+#    define LOCK_TSAN_FENCES 1
+#  endif
 #endif
+#if defined(LOCK_TSAN_FENCES)
+    // ThreadSanitizer cannot see asm fences; these annotations without an
+    // address do not really teach it the ordering either (as before).
+    #define Fence() do { __tsan_acquire(nullptr); __tsan_release(nullptr); LockFullFenceAsm(); } while (0)
+    #define AcquireFence() Fence()
+    #define ReleaseFence() Fence()
+    #define StoreFence() Fence()
+#else
+    #define Fence() LockFullFenceAsm()
+    #define AcquireFence() LockAcquireFenceAsm()
+    #define ReleaseFence() LockReleaseFenceAsm()
+    #define StoreFence() LockStoreFenceAsm()
 #endif
 
 
@@ -95,9 +122,14 @@ public:
     // Cleanup any resources used by the mutex
     virtual void destroy() = 0;
 
-    int criticalSection(size_t thread_id) {
+    // Breach check: write our id, then read it back 100 times; another thread
+    // in the critical section at the same time overwrites it. `fence` adds a
+    // full fence after the write. Leave it off when testing a lock's own
+    // ordering: the fence also orders the lock's final read before the
+    // critical section's accesses, so it hides a missing acquire fence.
+    int criticalSection(size_t thread_id, bool fence = true) {
         *currentId=thread_id;
-        Fence();
+        if (fence) Fence();
         for (int i=0; i<100; i++){
             if (*currentId!= thread_id){
                 throw std::runtime_error(name() + " was breached");
@@ -123,6 +155,10 @@ public:
         sched_yield();
     }
 
+    // FIXME: both delay helpers below keep their state in a function-local
+    // static shared by every lock and thread and never reset, so the delay
+    // only grows once per process, not per wait. See TODO(label) in
+    // exp_spin_lock.cpp (the only user).
     inline void spin_delay_exponential() {
         // Same as nsync
         static size_t attempts = 0;

@@ -170,7 +170,8 @@ inline void end_warmup(ThreadResult& r, uint64_t iterations, uint64_t reacquires
 }
 
 // Thread-level loop. kAddedWork = false is the roof: no delay code at all.
-template <bool kAddedWork>
+// kCsFence = true adds the old harness fences (see MaxBenchOptions::cs_fence).
+template <bool kAddedWork, bool kCsFence>
 void count_acquisitions(int i, SoftwareMutex* lock, SharedState& shared,
                         const std::atomic<int>& phase, const Work& critical,
                         const Work& noncritical, ThreadResult& r) {
@@ -185,13 +186,14 @@ void count_acquisitions(int i, SoftwareMutex* lock, SharedState& shared,
             seen = now;
         }
         lock->lock(i);
+        if constexpr (kCsFence) Fence();  // diagnostic: the acquire a lock should provide
         // Critical section
         if (shared.last == i) ++reacquires;
         shared.last = i;
         ++iterations;
-        shared.counter = shared.counter + lock->criticalSection(i);
+        shared.counter = shared.counter + lock->criticalSection(i, kCsFence);
         if constexpr (kAddedWork) critical.run(rng);
-        Fence();
+        if constexpr (kCsFence) Fence();  // diagnostic: the release a lock should provide
         lock->unlock(i);
         if constexpr (kAddedWork) noncritical.run(rng);
     }
@@ -202,7 +204,7 @@ void count_acquisitions(int i, SoftwareMutex* lock, SharedState& shared,
 // Lock-level loop: times each acquisition (lock, critical section, unlock).
 void time_acquisitions(int i, SoftwareMutex* lock, SharedState& shared,
                        const std::atomic<int>& phase, const Work& critical,
-                       const Work& noncritical, ThreadResult& r) {
+                       const Work& noncritical, bool cs_fence, ThreadResult& r) {
     Rng rng(static_cast<uint64_t>(i) + 1);
     uint64_t iterations = 0, reacquires = 0;
     int seen = kWarmup;
@@ -216,11 +218,12 @@ void time_acquisitions(int i, SoftwareMutex* lock, SharedState& shared,
         }
         clock_gettime(CLOCK_MONOTONIC, &begin);
         lock->lock(i);
+        if (cs_fence) Fence();  // diagnostic: the acquire a lock should provide
         // Critical section
         if (shared.last == i) ++reacquires;
         shared.counter = shared.counter + 1;
         shared.last = i;
-        Fence();
+        if (cs_fence) Fence();  // diagnostic: the release a lock should provide
         critical.run(rng);
         lock->unlock(i);
         clock_gettime(CLOCK_MONOTONIC, &end);
@@ -303,16 +306,18 @@ int max_contention_bench(const MaxBenchOptions& o, SoftwareMutex* lock) {
                 }
                 while (phase.load(std::memory_order_acquire) == kWaiting) {}
                 if (added_work) {
-                    count_acquisitions<true>(i, lock, *shared, phase, critical, noncritical, r);
+                    if (o.cs_fence) count_acquisitions<true, true>(i, lock, *shared, phase, critical, noncritical, r);
+                    else count_acquisitions<true, false>(i, lock, *shared, phase, critical, noncritical, r);
                 } else {
-                    count_acquisitions<false>(i, lock, *shared, phase, critical, noncritical, r);
+                    if (o.cs_fence) count_acquisitions<false, true>(i, lock, *shared, phase, critical, noncritical, r);
+                    else count_acquisitions<false, false>(i, lock, *shared, phase, critical, noncritical, r);
                 }
             } else {
                 while (phase.load(std::memory_order_acquire) == kWaiting) {}
                 if (o.low_contention && o.stagger_ms > 0) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(i * o.stagger_ms));
                 }
-                time_acquisitions(i, lock, *shared, phase, critical, noncritical, r);
+                time_acquisitions(i, lock, *shared, phase, critical, noncritical, o.cs_fence, r);
             }
             where_am_i(&r.cpu_end, &r.node_end);
         });
@@ -373,14 +378,14 @@ int max_contention_bench(const MaxBenchOptions& o, SoftwareMutex* lock) {
         if (o.csv) {
             printf("# max_contention_bench mode=%s lock=%s threads=%d warmup_s=%g measured_s=%.6f "
                    "critical_ns=%lld noncritical_ns=%lld legacy_critical_delay=%d "
-                   "legacy_noncritical_delay=%d loops_per_us=%.3f pinned=%d "
+                   "legacy_noncritical_delay=%d loops_per_us=%.3f pinned=%d cs_fence=%d "
                    "acquisitions=%" PRIu64 " reacquires=%" PRIu64 "\n",
                    o.thread_level ? "thread-level" : "lock-level", lock_name.c_str(),
                    o.num_threads, o.warmup_sec, measured_sec,
                    o.critical_ns, o.noncritical_ns,
                    o.thread_level ? 0 : o.legacy_critical_delay,
                    o.thread_level ? 0 : o.legacy_noncritical_delay,
-                   loops_per_ns * 1000.0, o.cpus.empty() ? 0 : 1,
+                   loops_per_ns * 1000.0, o.cpus.empty() ? 0 : 1, o.cs_fence ? 1 : 0,
                    measured_iterations, measured_reacquires);
         } else {
             printf("%s, %d threads: warmup %g s, measured %.6f s, added work: %s\n",
@@ -450,6 +455,7 @@ int main(int argc, char* argv[]) {
     opts.accept_warmup = true;
     opts.accept_work_ns = true;
     opts.accept_cpus = true;
+    opts.accept_cs_fence = true;
 
     BenchCliArgs args;
     if (!parse_bench_cli(argc, argv, opts, args)) {
@@ -457,7 +463,7 @@ int main(int argc, char* argv[]) {
             "Usage: %s <mutex_name> <num_threads> <run_time_s> "
             "[--csv] [--thread-level] [--rusage] [--no-output] [--low-contention] "
             "[--stagger-ms ms] [--warmup s] [--critical-ns N] [--noncritical-ns N] "
-            "[--cpus A,B,...] [--critical-delay N] [--noncritical-delay N]\n",
+            "[--cpus A,B,...] [--cs-fence] [--critical-delay N] [--noncritical-delay N]\n",
             argv[0]
         );
         return 1;
@@ -500,6 +506,7 @@ int main(int argc, char* argv[]) {
     options.legacy_critical_delay = args.critical_delay > 0 ? args.critical_delay : 1;
     options.legacy_noncritical_delay = args.noncritical_delay > 0 ? args.noncritical_delay : 1;
     options.cpus = args.cpus;
+    options.cs_fence = args.cs_fence;
 
     SoftwareMutex *lock = get_mutex(args.mutex_name.c_str(), args.num_threads);
     if (lock == nullptr) {

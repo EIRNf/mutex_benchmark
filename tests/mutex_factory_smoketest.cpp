@@ -94,6 +94,7 @@ static const char *kDefaultNames[] = {
     "tree_cas_elevator_nca",
     "tree_lamport_elevator",
     "tree_lamport_elevator_nca",
+    "unfenced_ticket",
     "wait_spin",
     "wf_bitonic_bakery",
     "wf_bitonic_bl",

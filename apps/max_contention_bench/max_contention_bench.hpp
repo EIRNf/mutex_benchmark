@@ -29,6 +29,15 @@ struct MaxBenchOptions {
     int legacy_noncritical_delay = 1;  // lock-level only: uniform [0, N) busy-loop iterations
 
     std::vector<int> cpus;         // thread i runs on cpus[i % size]; empty = not pinned
+
+    // The critical section has no fences of its own, so the lock alone must
+    // order it: a lock missing its acquire or release fence loses updates on
+    // weakly ordered CPUs (arm64). cs_fence is a diagnostic: full fences
+    // right after lock() and right before unlock() supply that acquire and
+    // release (as the old harness's fences partly did), so a lock that fails
+    // without them and passes with them is missing its own fences, and one
+    // that fails with them has a bug in its protocol.
+    bool cs_fence = false;
 };
 
 /**

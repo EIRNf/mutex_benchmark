@@ -274,7 +274,7 @@ def _label(value) -> str:
 
 # Settings declared by the work tag at the end of an experiment's name rather
 # than by a "<key>-<value>" vary label.
-_WORK_TAG_KEYS = ("workload.critical_ns", "workload.noncritical_ns", "workload.pin")
+_WORK_TAG_KEYS = ("workload.critical_ns", "workload.noncritical_ns", "workload.pin", "workload.cs_fence")
 
 
 def _work_tag_from_data(data: dict) -> str:
@@ -288,7 +288,7 @@ def _work_tag_from_data(data: dict) -> str:
     if var in ("critical_ns", "noncritical_ns"):
         swept[var] = (sweep.get("start"), sweep.get("stop"))
     tag = work_tag(workload.get("critical_ns"), workload.get("noncritical_ns"), workload.get("pin"),
-                   swept=swept)
+                   swept=swept, cs_fence=workload.get("cs_fence"))
     return re.sub(r"[^A-Za-z0-9._+=-]", "_", tag)
 
 

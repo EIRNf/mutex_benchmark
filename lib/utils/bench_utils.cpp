@@ -9,6 +9,7 @@
 #include <string>
 #include <string.h>
 #include <unordered_map>
+#include <algorithm>
 #include <functional>
 #ifdef __linux__
 #include <numa.h>
@@ -45,6 +46,7 @@
 #include "../lock/threadlocal_ticket_lock.cpp"
 #include "../lock/ring_ticket_lock.cpp"
 #include "../lock/null_mutex.cpp"
+#include "../lock/unfenced_ticket_control.cpp"
 #include "../lock/halfnode_lock.cpp"
 #include "../lock/hopscotch_lock.cpp"
 #include "../lock/hopscotch_noncachealigned_lock.cpp"
@@ -288,6 +290,7 @@ static const std::unordered_map<std::string, std::function<SoftwareMutex*()>> kM
     {"threadlocal_ticket", MK(ThreadlocalTicketMutex)},
     {"ring_ticket", MK(RingTicketMutex)},
     {"null", MK(NullMutex)},
+    {"unfenced_ticket", MK(UnfencedTicketControl)},
     {"halfnode", MK(HalfnodeMutex)},
     {"hopscotch", MK(HopscotchMutex)},
     {"hopscotch_nca", MK(HopscotchNonCacheAlignedMutex)},
@@ -363,6 +366,14 @@ static const std::unordered_map<std::string, std::function<SoftwareMutex*()>> kM
 };
 
 #undef MK
+
+std::vector<std::string> mutex_names() {
+    std::vector<std::string> names;
+    names.reserve(kMutexTable.size());
+    for (const auto& entry : kMutexTable) names.push_back(entry.first);
+    std::sort(names.begin(), names.end());
+    return names;
+}
 
 SoftwareMutex *get_mutex(const char *mutex_name, size_t num_threads) {
     (void)num_threads; // May be used in the future

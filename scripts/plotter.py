@@ -218,7 +218,12 @@ def _pin_and_warmup(run):
         warmup = "no warmup recorded"
     else:
         warmup = f"warmup {run.warmup_seconds:g} s"
-    return [pin, warmup]
+    parts = [pin, warmup]
+    if run.cs_fence is None:
+        parts.append("benchmark fenced the critical section (old harness)")
+    elif run.cs_fence:
+        parts.append("benchmark fences the critical section")
+    return parts
 
 
 def _with_workload(title, run):

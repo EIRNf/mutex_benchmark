@@ -81,6 +81,10 @@
 // lw_bitonic_cas
 // duplicates seq_bitonic_cas, lw_bitonic_bakery duplicates
 // wf_bitonic_bakery — benchmarking them adds no information.
+// TODO(label): lw_bitonic_cas and lw_bitonic_bakery are labelled Design A
+// but run Designs B and C. Point them back at WireIndexedBitonicLock once
+// Design A's residual hang is closed, or unregister them. Tracked in
+// LOCK_PERFORMANCE_PLAN.md ("Tracked source notes").
 using LWBitonicCASLock      = SeqBitonicLock<BnCASSync>;      // FALLBACK (== seq_bitonic_cas)
 using LWBitonicBLLock       = WireIndexedBitonicLock<BnBLSync>;
 using LWBitonicLamportLock  = WireIndexedBitonicLock<BnLamportSync>;

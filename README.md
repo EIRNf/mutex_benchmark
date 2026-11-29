@@ -73,7 +73,7 @@ resolved config, which is also a good starting point for a new file.
 | `[locks]` `sets`, `include`, `exclude` | lock selection, as `-s/-i/-x` (champions set) |
 | `[sweep]` `var`, `start`, `stop`, `step` | inclusive sweep of `threads`, `critical_ns` or `noncritical_ns` (max); `critical_delay`/`noncritical_delay` with `capture = latency` only |
 | `[memory]` `placement`, `node` | see below (`none`) |
-| `[workload]` `critical_ns`, `noncritical_ns`, `warmup`, `pin` | max benchmark: added work, warmup, thread pinning (none: the roof; 0.5 s; `none`); see below |
+| `[workload]` `critical_ns`, `noncritical_ns`, `warmup`, `pin`, `cs_fence` | max benchmark: added work, warmup, thread pinning, the benchmark's own critical-section fences (none: the roof; 0.5 s; `none`; `false`); see below |
 | `[workload]` `groups`, `critical_delay`, `noncritical_delay`, `stagger_ms` | other per-benchmark knobs (`critical_delay`/`noncritical_delay`: legacy busy-loop iterations, `capture = latency` only) |
 | `[tigon]` `query`, `protocol`, `partitions`, `partition_ratio`, `warmup_seconds`, `read_write_ratio`, `read_only_ratio`, `cross_ratio`, `cross_partitions`, `keys`, `zipf`, `neworder_dist`, `payment_dist` | Tigon workload (Tigon benches only) |
 | `[plot]` `layout`, `show`, `scatter`, `max_points`, `variability`, `speedup`, `heatmap`, `heatmap_ref`, `stdev`, `averages` | plotting |
@@ -93,7 +93,7 @@ memory. Locks that allocate internally without `ALLOCATE` are not placed. CSV
 and figure names carry `cxl-hw-nodeN` (`locks`) or `membind-nodeN` (`process`).
 
 **The max benchmark's workload** (`[workload]`; `--critical-ns`,
-`--noncritical-ns`, `--warmup`, `--pin` on the flag CLI). Every thread
+`--noncritical-ns`, `--warmup`, `--pin`, `--cs-fence` on the flag CLI). Every thread
 acquires one shared lock in a loop.
 
 - **The roof.** With no added work a thread reacquires the lock the moment
@@ -124,7 +124,13 @@ acquires one shared lock in a loop.
   the thread's assigned CPU and the CPU and NUMA node it actually ran on.
 - **Correctness.** A breach of the critical section aborts the benchmark,
   and a shared counter that disagrees with the completed critical sections
-  (lost updates) exits with status 2. Either way the point is skipped with
+  (lost updates) exits with status 2. The critical section has no fences of
+  its own, so the lock alone must order it: a lock missing its acquire or
+  release fence loses updates on weakly ordered CPUs (arm64; x86 orders these
+  accesses itself, so it cannot show such bugs). `cs_fence = true` restores
+  the two fences the benchmark used to add (after the breach check's write
+  and before `unlock()`); they hid such locks, so use it only to diagnose a
+  failure. Runs recorded before 2026-11-23 always had them, and are titled so. Either way the point is skipped with
   its output in `logs/<point>.failed.txt`, and run.json's
   `data_points.failures` gives each failed point's reason.
 - **Fairness.** Every throughput and latency run writes
@@ -263,6 +269,62 @@ names another. Throughput is each run's total over all threads divided by its
 seconds, so runs of different lengths compare fairly. Only throughput sweeps
 are compared; runs that have not started are skipped, and runs that stopped
 early are included with the points they wrote. Both are reported as notes.
+
+### Lock inventory (`python -m scripts inventory`)
+
+`inventory/LOCK_INVENTORY.md` says what each registered lock is: the class
+behind the name (so aliases show), its family, design, ordering guarantee and
+wait policy, the atomic read-modify-write instructions its compiled `lock()`
+and `unlock()` contain, whether it really yields or blocks, its heap use at
+1 / 8 / 64 threads, any state shared by every instance, and known issues.
+
+```bash
+python3 -m scripts inventory                          # probe and disassemble build/
+python3 -m scripts inventory --build build-x86 --build build   # one column per platform
+python3 -m scripts inventory --table-only             # after editing the catalog
+```
+
+Three sources go in. `apps/lock_inventory` (built with the other apps) runs
+every lock single-threaded in its own process and reports its class, where
+its `lock()`/`unlock()` are, and the heap bytes it asks for (counted by a hook
+on every allocation, macOS and glibc). `objdump` then follows `lock()` and
+`unlock()` through every direct call in the lock library and records the
+atomics, fences, spin hints, calls that yield, sleep, block or allocate, and
+static or `thread_local` data. `inventory/catalog.toml` holds what only the
+source can say; edit it, not the generated files.
+
+Each build folder's facts are saved as `inventory/facts/<os>-<arch>.csv`, and
+the table gets a column per saved platform, so running the command on another
+host (or compiler) adds to it. Results differ by platform: on x86-64 every
+sequentially consistent store compiles to `xchg`, an atomic RMW, while arm64
+uses a plain store. The table's "Checks" section lists disagreements between
+the catalog and the binaries; `tests/test_inventory.py` fails when there are
+any, when a registered lock has no catalog entry, or when the table is stale.
+
+**Writing a software lock** (locks meant to use no atomic read-modify-write;
+`rmw_free = true` in the catalog, which the inventory then enforces):
+
+- Shared lock state is plain memory: `volatile`, word-sized, naturally
+  aligned, inside the lock's `ALLOCATE` region (so `placement = locks` can
+  put it in CXL memory). No `std::atomic` loads and stores: their default
+  ordering makes the compiler add instructions (`xchg` on x86).
+- Ordering comes only from the fences in `lib/lock/lock.hpp`, each named for
+  the place it is needed: `Fence()` after a write that must be visible
+  before a following read of another thread's variable; `AcquireFence()` at
+  the end of `lock()`; `ReleaseFence()` before the store that releases the
+  lock; `StoreFence()` between two stores whose order matters. On x86 only
+  `Fence()` is an instruction; on arm64 each is a `dmb`.
+- Waiting goes through a policy from `lib/lock/wait_policy.hpp`
+  (`template <class Wait> ... Wait w; while (cond) w.pause();`), so the
+  same lock can be measured with different ways of waiting.
+- The critical section in the max benchmark has no fences, so a lock
+  missing its acquire or release fails the lost-update check on arm64 in
+  lock-level mode; `--cs-fence` shows whether fences are what it lacks.
+
+Known problems are also tagged in the lock sources: `TODO(label)` where an
+implementation does not match its name, `FIXME(cohort)` where a cohort lock is
+incomplete, `TODO(topology)` where a hierarchical lock uses a made-up machine
+layout. `LOCK_PERFORMANCE_PLAN.md` lists them.
 
 ### Flag CLI (`python -m scripts.main`)
 

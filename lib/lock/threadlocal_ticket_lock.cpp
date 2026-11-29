@@ -2,6 +2,14 @@
 #include <stdexcept>
 #include <atomic>
 
+// TODO(label): registered as "threadlocal_ticket", but this is not a ticket
+// lock: nothing hands out tickets. Each waiter publishes a pointer to its
+// thread_local flag in a shared array (guarded by an exchange-based inner
+// lock), and unlock() scans that array round-robin from the last holder, so
+// service order is by thread id, not by arrival. name() returns "djikstra"
+// (a copy-paste leftover). All state is static: one lock per process.
+// Rename it (e.g. round_robin_flags) and fix name(). Tracked in
+// LOCK_PERFORMANCE_PLAN.md ("Tracked source notes") and inventory/LOCK_INVENTORY.md.
 class ThreadlocalTicketMutex : public virtual SoftwareMutex {
 public:
     void init(size_t num_threads) override {

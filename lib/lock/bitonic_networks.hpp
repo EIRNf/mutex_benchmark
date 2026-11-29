@@ -6,6 +6,8 @@
 #include "lock.hpp"
 #include "burns_lamport_lock.hpp"
 #include "lamport_lock.hpp"
+#include "bakery_mutex.cpp"
+#include "wait_policy.hpp"
 #include "../utils/cxl_utils.hpp"
 #include <cstring>
 #include <cstdlib>
@@ -127,11 +129,9 @@ struct BnBLSync {
     }
 
     size_t traverse(size_t tid) {
-        mtx.lock(tid);
-        Fence();  // acquire: ensure visibility of previous holder's counter write
+        mtx.lock(tid);  // its acquire and release fences order the counter
         size_t val = counter;
         counter = val + 1;
-        Fence();  // release: ensure counter write visible before unlock
         mtx.unlock(tid);
         return val;
     }
@@ -153,11 +153,9 @@ struct BnLamportSync {
     }
 
     size_t traverse(size_t tid) {
-        mtx.lock(tid);
-        Fence();  // acquire: ensure visibility of previous holder's counter write
+        mtx.lock(tid);  // its acquire and release fences order the counter
         size_t val = counter;
         counter = val + 1;
-        Fence();  // release: ensure counter write visible before unlock
         mtx.unlock(tid);
         return val;
     }
@@ -248,66 +246,23 @@ struct BnElevatorSync {
 //    This is the most portable but slowest option — O(N) doorway per
 //    balancer access.
 struct BnBakerySync {
-    // Inline minimal bakery for 2 "threads" (the two wires entering
-    // this balancer aren't thread IDs — any thread can arrive on
-    // either wire).  We need full N-thread bakery since the balancer
-    // can be accessed by any of N threads.
-    volatile bool* choosing = nullptr;
-    volatile size_t* number = nullptr;
+    // A bakery lock guarding the toggle: the one bakery implementation
+    // (bakery_mutex.cpp; this used to be a separate copy). Its own acquire and
+    // release fences order the counter.
+    BasicBakery<lockwait::Hint> mtx;
     volatile size_t counter = 0;
-    size_t n = 0;
-
     void init(size_t num_threads) {
-        n = num_threads;
-        choosing = new volatile bool[n]();
-        number = new volatile size_t[n]();
+        mtx.init(num_threads);
         counter = 0;
     }
-
     size_t traverse(size_t tid) {
-        // Doorway
-        choosing[tid] = true;
-        Fence();
-        size_t max_num = 0;
-        for (size_t i = 0; i < n; i++) {
-            size_t v = number[i];
-            if (v > max_num) max_num = v;
-        }
-        number[tid] = max_num + 1;
-        Fence();
-        choosing[tid] = false;
-        Fence();
-
-        // Wait
-        for (size_t j = 0; j < n; j++) {
-            if (j == tid) continue;
-            while (choosing[j]) { BnSpinHint(); }
-            Fence();
-            while (number[j] != 0 &&
-                   (number[j] < number[tid] ||
-                    (number[j] == number[tid] && j < tid))) {
-                BnSpinHint();
-            }
-        }
-        Fence();  // acquire: ensure visibility of previous holder's counter write
-
+        mtx.lock(tid);
         size_t val = counter;
         counter = val + 1;
-        Fence();
-
-        // Release
-        number[tid] = 0;
-        Fence();
+        mtx.unlock(tid);
         return val;
     }
-
-    void destroy() {
-        delete[] choosing;
-        delete[] number;
-        choosing = nullptr;
-        number = nullptr;
-    }
-
+    void destroy() { mtx.destroy(); }
     static const char* sync_name() { return "bakery"; }
 };
 
@@ -709,47 +664,8 @@ public:
 // =============================================================================
 
 // ── Designated-waker lock (reused across network lock variants) ──────────────
-struct BnWakerLock {
-    volatile bool* in_contention = nullptr;
-    volatile bool fast = false;
-    size_t num_threads_ = 0;
-
-    void init(volatile bool* mem, size_t n) {
-        in_contention = mem;
-        for (size_t i = 0; i < n; i++) in_contention[i] = false;
-        fast = false;
-        num_threads_ = n;
-    }
-
-    bool trylock(size_t tid) {
-        in_contention[tid] = true;
-        Fence();
-        for (size_t h = 0; h < tid; h++) {
-            if (in_contention[h]) {
-                in_contention[tid] = false;
-                return false;
-            }
-        }
-        for (size_t l = tid + 1; l < num_threads_; l++) {
-            while (in_contention[l]) { BnSpinHint(); }
-        }
-        Fence();
-        bool leader;
-        if (!fast) {
-            fast = true;
-            leader = true;
-        } else {
-            leader = false;
-        }
-        Fence();
-        in_contention[tid] = false;
-        return leader;
-    }
-
-    void unlock() {
-        fast = false;
-    }
-};
+// (BnWakerLock, a second copy of Burns-Lamport, was replaced by BurnsLamportMutex
+// on 2026-11-23; see LOCK_PERFORMANCE_PLAN.md, Phase 3.)
 
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -777,7 +693,7 @@ public:
 
         // Per-thread metadata (cache-line padded)
         size_t meta_bytes   = CL * num_threads;
-        size_t waker_bytes  = sizeof(volatile bool) * num_threads;
+        size_t waker_bytes  = BurnsLamportMutex::get_cxl_region_size(num_threads);
         size_t flag_bytes   = CL;
         region_size_ = flag_bytes + meta_bytes + waker_bytes;
         region_ = (volatile char*)ALLOCATE(region_size_);
@@ -786,7 +702,7 @@ public:
         size_t off = 0;
         waker_flag_ = (volatile bool*)&region_[off]; off += flag_bytes;
         meta_base_  = &region_[off];                 off += meta_bytes;
-        volatile bool* waker_mem = (volatile bool*)&region_[off];
+        volatile char* waker_mem = &region_[off];
 
         for (size_t i = 0; i < num_threads; i++) {
             auto* m = get_meta(i);
@@ -798,7 +714,7 @@ public:
 
         *waker_flag_ = true;
         next_wire_ = 0;
-        waker_lock_.init(waker_mem, num_threads);
+        waker_lock_.region_init(num_threads, waker_mem);
         initialized_ = true;
     }
 
@@ -824,11 +740,12 @@ public:
             while (!local_grant && !*waker_flag_) { BnSpinWait(spins); }
             *waker_flag_ = false;
             Fence();
-            waker_lock_.unlock();
+            waker_lock_.unlock(thread_id);
         } else {
             unsigned spins = 0;
             while (!local_grant) { BnSpinWait(spins); }
         }
+        AcquireFence();  // the critical section starts after the grant is seen
     }
 
     void unlock(size_t thread_id) override {
@@ -868,7 +785,7 @@ private:
     size_t region_size_ = 0;
     volatile bool* waker_flag_ = nullptr;
     volatile char* meta_base_ = nullptr;
-    BnWakerLock waker_lock_;
+    BurnsLamportMutex waker_lock_;
     size_t next_wire_ = 0;
     bool initialized_ = false;
 
@@ -943,7 +860,7 @@ public:
         network_.build(width_, num_threads);
 
         size_t meta_bytes   = CL * num_threads;
-        size_t waker_bytes  = sizeof(volatile bool) * num_threads;
+        size_t waker_bytes  = BurnsLamportMutex::get_cxl_region_size(num_threads);
         size_t flag_bytes   = CL;
         region_size_ = flag_bytes + meta_bytes + waker_bytes;
         region_ = (volatile char*)ALLOCATE(region_size_);
@@ -952,7 +869,7 @@ public:
         size_t off = 0;
         waker_flag_ = (volatile bool*)&region_[off]; off += flag_bytes;
         meta_base_  = &region_[off];                 off += meta_bytes;
-        volatile bool* waker_mem = (volatile bool*)&region_[off];
+        volatile char* waker_mem = &region_[off];
 
         for (size_t i = 0; i < num_threads; i++) {
             auto* m = get_meta(i);
@@ -964,7 +881,7 @@ public:
 
         *waker_flag_ = true;
         next_wire_ = 0;
-        waker_lock_.init(waker_mem, num_threads);
+        waker_lock_.region_init(num_threads, waker_mem);
         initialized_ = true;
     }
 
@@ -990,11 +907,12 @@ public:
             while (!local_grant && !*waker_flag_) { BnSpinWait(spins); }
             *waker_flag_ = false;
             Fence();
-            waker_lock_.unlock();
+            waker_lock_.unlock(thread_id);
         } else {
             unsigned spins = 0;
             while (!local_grant) { BnSpinWait(spins); }
         }
+        AcquireFence();  // the critical section starts after the grant is seen
     }
 
     void unlock(size_t thread_id) override {
@@ -1034,7 +952,7 @@ private:
     size_t region_size_ = 0;
     volatile bool* waker_flag_ = nullptr;
     volatile char* meta_base_ = nullptr;
-    BnWakerLock waker_lock_;
+    BurnsLamportMutex waker_lock_;
     size_t next_wire_ = 0;
     bool initialized_ = false;
 

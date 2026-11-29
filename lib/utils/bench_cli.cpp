@@ -116,6 +116,8 @@ bool parse_bench_cli(int argc, char* argv[], const BenchCliOptions& opts, BenchC
                 return false;
             }
             if (!parse_cpu_list(arg, argv[++i], out.cpus)) return false;
+        } else if (opts.accept_cs_fence && strcmp(arg, "--cs-fence") == 0) {
+            out.cs_fence = true;
         } else if (is_flag(arg)) {
             fprintf(stderr, "Unrecognized flag: %s\n", arg);
             return false;

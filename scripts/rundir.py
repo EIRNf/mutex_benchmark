@@ -142,6 +142,9 @@ def workload_record(run) -> dict | None:
         "roof": not (run.critical_ns or run.noncritical_ns or swept),
         "warmup_s": run.warmup_seconds,
         "pin": run.pin,
+        # true: the benchmark fenced the critical section itself, which hides a lock's
+        # missing acquire/release fences; null: a run from before the setting (it did)
+        "cs_fence": run.cs_fence,
         "tag": run_work_tag(run.cfg) or None,
     }
     if run.critical_delay != -1 or run.noncritical_delay != -1:

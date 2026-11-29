@@ -15,6 +15,11 @@
 // =============================================================================
 // DESIGN D — Skew-Filter Counting Lock            (skew_bitonic_*, skew_periodic_*)
 //
+// TODO(label): registered as skew_bitonic_cas / skew_periodic_cas ("skew
+// filter"), but they run as ticket locks plus measured overhead (see the
+// status note below). Read their results as "ticket + filter cost", not as
+// a skew filter. Tracked in LOCK_PERFORMANCE_PLAN.md ("Tracked source notes").
+//
 // ⚠ IMPLEMENTATION STATUS — the Skew filter here is an OVERHEAD MODEL, not
 // the Herlihy-Shavit-Waarts §4.1 construction. lock() runs the filter-shaped
 // traversal (one fetch_add per layer against a w×d toggle grid, row walk

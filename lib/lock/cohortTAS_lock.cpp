@@ -73,6 +73,17 @@ static void ctas_release(cohort_tas* c, size_t thread_id) {
     c->lnodes[node].llock.clear(std::memory_order_release);
 }
 
+// FIXME(cohort): incomplete cohort lock; in effect two test-and-set locks
+// taken in sequence. ctas_release() drops the global lock on every unlock,
+// so the lock is never passed within a cohort, which is the point of
+// cohorting (Dice, Marathe, Shavit 2012). A test-and-set local lock also
+// cannot tell whether a cohort sibling is waiting.
+// TODO(cohort): give each local lock a "successor waiting" flag that waiters
+// set; on unlock, if it is set and fewer than a threshold of local handoffs
+// have happened, keep the global lock and release only the local one
+// (record that the cohort holds the global lock); otherwise release both.
+// TODO(label): until then the name promises a cohort lock it is not.
+// Tracked in LOCK_PERFORMANCE_PLAN.md ("Tracked source notes") and inventory/LOCK_INVENTORY.md.
 class CohortTASLock : public SoftwareMutex {
     cohort_tas* lock_;
     

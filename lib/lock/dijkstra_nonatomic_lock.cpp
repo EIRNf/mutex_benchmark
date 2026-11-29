@@ -2,10 +2,24 @@
 #include "../utils/region_layout.hpp"
 
 #include "lock.hpp"
+#include "wait_policy.hpp"
 #include <stdexcept>
 #include "../utils/bench_utils.hpp"
 
-class DijkstraNonatomicMutex : public virtual SoftwareMutex {
+#ifndef LOCK_DIJKSTRA_CPP
+#define LOCK_DIJKSTRA_CPP
+
+// Dijkstra (1965): a turn variable k, plus per-thread flags unlocking[] and
+// c[]; a thread takes the turn when its holder is unlocking, then wins if no
+// other thread has c[j] = false. Deadlock-free, not starvation-free.
+//
+// The one Dijkstra implementation (LOCK_PERFORMANCE_PLAN.md, Phase 3): "dijkstra"
+// (formerly a std::atomic copy, every store an xchg on x86) and
+// "dijkstra_nonatomic" both run it. Plain loads and stores with fences;
+// 2026-11-23: release fence added to unlock() (lost updates on arm64 without
+// it). Thread ids are 1-based inside (k = 0 means no turn).
+template <class Wait = lockwait::Spin>
+class BasicDijkstra : public virtual SoftwareMutex {
 public:
     void init(size_t num_threads) override {
         RegionLayout layout;
@@ -29,39 +43,45 @@ public:
     }
 
     void lock(size_t thread_id) override {
-        // TODO refactor and remove goto
-        unlocking[thread_id+1] = false;
+        const size_t me = thread_id + 1;
+        unlocking[me] = false;
     try_again:
-        c[thread_id+1] = true;
-        FENCE();
-        if (*k != thread_id+1) {
-            while (!unlocking[*k]) {}
-            *k = thread_id+1;
-            FENCE();
-
+        c[me] = true;
+        Fence();  // c[me] is visible before we read k
+        if (*k != me) {
+            {
+                Wait wait;
+                while (!unlocking[*k]) wait.pause();  // wait for the turn's holder to unlock
+            }
+            *k = me;
+            Fence();  // our claim on the turn is visible before we look again
             goto try_again;
         }
-        c[thread_id+1] = false;
-        FENCE();
-        for (size_t j = 1; j < num_threads+1; j++) {
-            if (j != thread_id+1 && !c[j]) {
+        c[me] = false;
+        Fence();  // c[me] = false is visible before we read everyone else's c
+        for (size_t j = 1; j < num_threads + 1; j++) {
+            if (j != me && !c[j]) {
                 goto try_again;
             }
         }
-        Fence();
+        AcquireFence();  // the critical section starts after the reads that let us in
+    }
 
-    }
     void unlock(size_t thread_id) override {
-        *k=0;
-        unlocking[thread_id+1] = true;
-        c[thread_id+1] = true;
+        const size_t me = thread_id + 1;
+        ReleaseFence();  // the critical section finishes before we give up the turn
+        *k = 0;
+        unlocking[me] = true;
+        c[me] = true;
+        Wait::notify(&unlocking[me]);
     }
+
     void destroy() override {
         FREE((void*)this->_cxl_region, this->_cxl_region_size);
     }
 
     std::string name() override {
-        return "djikstra";
+        return "dijkstra";
     }
 
 private:
@@ -72,3 +92,7 @@ private:
     volatile size_t *k;
     size_t num_threads;
 };
+
+using DijkstraNonatomicMutex = BasicDijkstra<>;
+
+#endif // LOCK_DIJKSTRA_CPP

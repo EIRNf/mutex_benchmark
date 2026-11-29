@@ -9,6 +9,7 @@
 #include <memory>
 #include <atomic>
 #include <chrono>
+#include <string>
 #include <vector>
 
 #include "../lock/lock.hpp"
@@ -53,6 +54,8 @@ void report_thread_latency(struct per_thread_stats *stats, bool csv, bool thread
 
 void busy_sleep(size_t iterations);
 SoftwareMutex *get_mutex(const char *mutex_name, size_t num_threads);
+// Every name get_mutex() accepts in this build, sorted.
+std::vector<std::string> mutex_names();
 #ifdef __linux__
 void numa_delete(SoftwareMutex* ptr);
 #endif

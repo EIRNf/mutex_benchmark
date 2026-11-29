@@ -1,8 +1,22 @@
+#ifndef LOCK_YANG_LOCK_CPP
+#define LOCK_YANG_LOCK_CPP
+
 #include "lock.hpp"
+#include "wait_policy.hpp"
+#include "../utils/cxl_utils.hpp"
 #include <stdexcept>
-#include <mutex>
 #include <cstring>
 
+// Yang and Anderson (1995): a binary tree of two-thread locks; a thread wins
+// its way up from its leaf, spinning only on its own spinners[] slot.
+// Starvation-free.
+//
+// Plain loads and stores with fences (LOCK_PERFORMANCE_PLAN.md, Phase 3);
+// the fences restore the sequential consistency the proof assumes (read-side
+// fences added 2026-07-14). 2026-11-23: each node's shared state is in one
+// ALLOCATE region (it was malloc'd, so `placement = locks` could not place
+// it), waiting goes through Wait, and nodes are freed with delete.
+template <class Wait>
 class YangMutexHelper
 {
 public:
@@ -16,13 +30,17 @@ public:
         // announced in competitors[] may not have reset its slot yet — with
         // malloc garbage that first-round read took the skip-ack path on
         // values that were never written.
-        this->spinners = (volatile size_t *)malloc(sizeof(size_t) * num_threads);
-        memset((void *)this->spinners, 0, sizeof(size_t) * num_threads);
-
-        this->competitors = (volatile int *)malloc(sizeof(volatile int) * 2);
+        region_size = sizeof(size_t) * num_threads + sizeof(int) * 3;
+        region = (volatile char *)ALLOCATE(region_size);
+        if (region == nullptr) {
+            throw std::bad_alloc();
+        }
+        memset((void *)region, 0, region_size);
+        this->spinners = (volatile size_t *)region;
+        this->competitors = (volatile int *)(region + sizeof(size_t) * num_threads);
         (competitors)[0] = -1;
         (competitors)[1] = -1;
-        tiebreaker= (volatile int *)malloc(sizeof(volatile int));
+        tiebreaker = competitors + 2;
         *tiebreaker=-1;
         this->setup=true;
 
@@ -31,6 +49,8 @@ public:
         
         right = new YangMutexHelper();
         left = new YangMutexHelper();
+        right->setup = false;
+        left->setup = false;
         if (num_threads - (int)(num_threads / 2) > 1)
         {
             right->init(num_threads - (int)(num_threads / 2), starting_thread_id + num_threads / 2);
@@ -87,10 +107,10 @@ public:
                 // with more runnable threads than cores a raw spinner burns
                 // the cycles its rival needs to reach its own store, stalling
                 // whole runs (observed multi-second hangs at 12T on 8 cores).
-                unsigned spins = 0;
+                Wait wait;
                 while (spinners[thread_id-starting_thread_id] == 0)
                 {
-                    LockSpinWait(spins);
+                    wait.pause();
                 } // wait until rival either says they updated tiebreaker or they have finished crit section
                 Fence();
 
@@ -98,7 +118,7 @@ public:
                 { // we were later in setting tiebreaker
                     while (spinners[thread_id-starting_thread_id] !=2)
                     {
-                        LockSpinWait(spins);
+                        wait.pause();
                     } // wait for rival to unlock
 
                 }
@@ -136,13 +156,15 @@ public:
         }
     }
     void destroy() {
-        free((void *)competitors);
-        free((void *)tiebreaker);
-        free((void *)spinners);
+        if (region) {
+            FREE((void *)region, region_size);
+            region = nullptr;
+        }
         if (left){left->destroy();}
         if (right){right->destroy();}
-        free((void *)left);
-        free((void *)right);
+        delete left;
+        delete right;
+        left = right = nullptr;
     };
 
 private:
@@ -155,29 +177,28 @@ private:
         return 1;
     }
 
-    volatile size_t *spinners;
-    volatile int *competitors;
-    volatile int *tiebreaker;
-
-
-    std::mutex mutex_left_;
-    std::mutex mutex_right_;
+    volatile char *region = nullptr;
+    size_t region_size = 0;
+    volatile size_t *spinners = nullptr;
+    volatile int *competitors = nullptr;
+    volatile int *tiebreaker = nullptr;
 
     size_t num_threads;
     size_t starting_thread_id;
-    YangMutexHelper *left;
-    YangMutexHelper *right;
-    bool setup;
+    YangMutexHelper *left = nullptr;
+    YangMutexHelper *right = nullptr;
+    bool setup = false;
 };
 
-class YangMutex : public virtual SoftwareMutex
+template <class Wait = lockwait::SpinThenYield>
+class BasicYang : public virtual SoftwareMutex
 {
 public:
     void init(size_t num_threads) override
     {
         //maybe use something of smaller size
         this->num_threads = num_threads;
-        helper_ = new YangMutexHelper();
+        helper_ = new YangMutexHelper<Wait>();
         helper_->init(num_threads, 0);
     }
 
@@ -198,5 +219,9 @@ public:
 
 private:
     size_t num_threads;
-    YangMutexHelper* helper_;
+    YangMutexHelper<Wait>* helper_;
 };
+
+using YangMutex = BasicYang<>;
+
+#endif // LOCK_YANG_LOCK_CPP

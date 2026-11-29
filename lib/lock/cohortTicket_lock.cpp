@@ -90,6 +90,16 @@ public:
         }
     }
 
+    // FIXME(cohort): incomplete cohort lock: no cap on local handoffs. The
+    // global lock is released only when no local waiter remains, so a cohort
+    // with two or more busy threads keeps it indefinitely and the other
+    // cohorts starve. Measured 2026-11-23 (macOS, roof, 8 threads = 2 per
+    // cohort): per-thread acquisitions 92K to 2.2M across cohorts, equal
+    // within a cohort; cohortPTicket, which caps handoffs, stays even.
+    // TODO(cohort): count local handoffs per global acquisition (reset when
+    // the cohort takes the global lock) and release the global lock once
+    // the count reaches a threshold, as cohortPTicket (64) and cohortMCS
+    // (max_batch = 10) do. Tracked in LOCK_PERFORMANCE_PLAN.md ("Tracked source notes").
     void unlock(size_t thread_id) override {
         size_t cohort_id = get_cohort(thread_id);
         auto& cohort = *cohorts[cohort_id];

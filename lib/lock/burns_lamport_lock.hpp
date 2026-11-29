@@ -5,13 +5,22 @@
 
 #include "lock.hpp"
 #include "trylock.hpp"
+#include "wait_policy.hpp"
 #include "../utils/region_layout.hpp"
 #include <atomic>
 #include <time.h>
 #include <stdexcept>
 #include <string.h>
 
-class BurnsLamportMutex : public virtual TryLock {
+// Burns and Lamport's one-bit mutual exclusion with a "fast" flag: threads
+// announce themselves in in_contention[], defer to lower ids, wait out higher
+// ids, and the survivor of that doorway takes `fast` if it is free.
+// Plain loads and stores with fences (LOCK_PERFORMANCE_PLAN.md, Phase 3):
+// no atomic read-modify-write. Wait is how lock() waits between attempts.
+// Also the waker lock of the *_bl elevators and of the counting-network
+// locks, and the balancer lock of the *_bl network locks.
+template <class Wait = lockwait::Spin>
+class BasicBurnsLamport : public virtual TryLock {
 public:
     void init(size_t num_threads) override {
         _cxl_region_size = get_cxl_region_size(num_threads);
@@ -37,7 +46,7 @@ public:
 
     bool trylock(size_t thread_id) override {
         in_contention[thread_id] = true;
-        Fence();
+        Fence();  // our flag is visible before we read anyone else's
         for (size_t higher_priority_thread = 0; higher_priority_thread < thread_id; higher_priority_thread += 1) {
             if (in_contention[higher_priority_thread]) {
                 in_contention[thread_id] = false;
@@ -49,15 +58,9 @@ public:
                 // Busy wait for lower-priority thread to give up.
             }
         }
-        // Fence between the doorway (in_contention scan) and the fast-flag
-        // read-modify-write, and again before publishing our doorway exit.
-        // Without these, a weakly-ordered CPU (ARM) can reorder the *fast
-        // read above the final in_contention reads (two threads both see
-        // fast == false and both become leader) or sink the *fast write
-        // below the in_contention[thread_id] = false store. The hardened
-        // sibling of this algorithm, BnWakerLock::trylock() in
-        // bitonic_networks.hpp, has carried both fences all along.
-        Fence();
+        // The doorway's reads finish before we read `fast`: otherwise (arm64)
+        // two threads can both read fast == false and both become leader.
+        AcquireFence();
         bool leader;
         if (!*fast) {
             *fast = true;
@@ -65,20 +68,26 @@ public:
         } else {
             leader = false;
         }
-        Fence();
+        // Reading and setting `fast` finish before the doorway reopens, and
+        // before the leader's critical section (dmb ish on arm64 orders both;
+        // x86 keeps both orders by itself).
+        ReleaseFence();
         in_contention[thread_id] = false;
         return leader;
     }
 
     void lock(size_t thread_id) override {
+        Wait wait;
         while (!trylock(thread_id)) {
-            // Busy wait
+            wait.pause();
         }
     }
 
     void unlock(size_t thread_id) override {
-        (void)thread_id; // This parameter is not used
+        (void)thread_id;
+        ReleaseFence();  // the critical section finishes before the lock is free
         *fast = false;
+        Wait::notify(fast);
     }
 
     void destroy() override {
@@ -113,5 +122,7 @@ private:
     volatile bool *in_contention;
     size_t num_threads;
 };
+
+using BurnsLamportMutex = BasicBurnsLamport<>;
 
 #endif // LOCK_BURNSLAMPORTLOCK_HPP

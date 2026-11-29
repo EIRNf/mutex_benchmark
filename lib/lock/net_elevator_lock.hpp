@@ -4,6 +4,7 @@
 #pragma once
 
 #include "lock.hpp"
+#include "burns_lamport_lock.hpp"
 #include "../utils/cxl_utils.hpp"
 #include <cstring>
 #include <cstdlib>
@@ -70,56 +71,8 @@ public:
     // This is a simplified inline BurnsLamport trylock. We embed it to keep
     // all state in one contiguous allocation and avoid TryLock virtual calls.
     // =========================================================================
-    struct WakerLock {
-        volatile bool* in_contention;  // [num_threads]
-        volatile bool  fast;
-        size_t num_threads;
-
-        void init(volatile bool* mem, size_t n) {
-            in_contention = mem;
-            for (size_t i = 0; i < n; i++) in_contention[i] = false;
-            fast = false;
-            num_threads = n;
-        }
-
-        bool trylock(size_t tid) {
-            in_contention[tid] = true;
-            Fence();
-            // Higher-priority (lower id) threads preempt us
-            for (size_t h = 0; h < tid; h++) {
-                if (in_contention[h]) {
-                    in_contention[tid] = false;
-                    return false;
-                }
-            }
-            // Wait for lower-priority threads to drop out
-            for (size_t l = tid + 1; l < num_threads; l++) {
-                while (in_contention[l]) { /* busy wait */ }
-            }
-            // Ensure all in_contention reads complete before reading fast.
-            // Without this, ARM can speculatively load fast before the spin
-            // loops finish, seeing a stale value.
-            Fence();
-            bool leader;
-            if (!fast) {
-                fast = true;
-                leader = true;
-            } else {
-                leader = false;
-            }
-            // Ensure fast write is visible before clearing in_contention.
-            // Without this, ARM can reorder fast=true after in_contention=false,
-            // allowing another thread to exit its spin, read stale fast=false,
-            // and also claim leader=true.
-            Fence();
-            in_contention[tid] = false;
-            return leader;
-        }
-
-        void unlock() {
-            fast = false;
-        }
-    };
+    // (Its own copy of Burns-Lamport, WakerLock, was replaced by BurnsLamportMutex
+    // on 2026-11-23; see LOCK_PERFORMANCE_PLAN.md, Phase 3.)
 
     // =========================================================================
     // Bitonic network stage info (pre-computed)
@@ -136,7 +89,7 @@ private:
 
     Balancer*     balancers_;     // [num_stages_ * width_/2]
     StageInfo*    stage_infos_;   // [num_stages_]
-    WakerLock     waker_lock_;    // Designated-waker trylock
+    BurnsLamportMutex waker_lock_;  // Designated-waker trylock
 
     // Per-thread grant flags, cache-line padded.
     // Slot [num_threads_] is the designated-waker flag.
@@ -296,7 +249,7 @@ public:
         size_t flags_bytes     = CL * (num_threads + 1); // +1 for designated waker
         size_t meta_bytes      = sizeof(ThreadMeta)   * num_threads;
         size_t ticket_bytes    = sizeof(size_t)        * num_threads;
-        size_t waker_bytes     = sizeof(volatile bool) * num_threads; // in_contention array
+        size_t waker_bytes     = BurnsLamportMutex::get_cxl_region_size(num_threads);
 
         cxl_region_size_ = balancer_bytes + stage_bytes + flags_bytes
                          + meta_bytes + ticket_bytes + waker_bytes + 256;
@@ -321,7 +274,7 @@ public:
         ticket_counters_ = (size_t*)&cxl_region_[off];
         off += ticket_bytes;
 
-        volatile bool* waker_mem = (volatile bool*)&cxl_region_[off];
+        volatile char* waker_mem = &cxl_region_[off];
 
         // --- Initialize ---
         // Use placement new for Balancer because it contains std::atomic
@@ -344,7 +297,7 @@ public:
         current_floor_ = 0;
         direction_ = 1;
 
-        waker_lock_.init(waker_mem, num_threads);
+        waker_lock_.region_init(num_threads, waker_mem);
     }
 
     void lock(size_t thread_id) override {
@@ -383,7 +336,7 @@ public:
             // and see the stale waker_flag==true.
             *waker_flag = false;
             Fence();
-            waker_lock_.unlock();
+            waker_lock_.unlock(thread_id);
         } else {
             // Not the waker — just spin on our own grant flag
             unsigned spins = 0;
@@ -393,6 +346,10 @@ public:
         }
         // Consume our grant flag
         *my_flag = false;
+        // The critical section starts after the grant is seen (missing until
+        // 2026-11-23: lost updates on arm64 under load; LOCK_PERFORMANCE_PLAN.md
+        // Phase 2).
+        AcquireFence();
     }
 
     void unlock(size_t thread_id) override {

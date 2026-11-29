@@ -112,6 +112,23 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(get_data_file_name(run, "ticket", 0, noncritical_ns=500),
                          "d/ticket-max-throughput-rep0-noncritical_ns=500.csv")
 
+    def test_the_critical_section_is_unfenced_unless_asked(self):
+        self.assertIs(with_run_defaults(config()).workload.cs_fence, False)
+        self.assertNotIn("--cs-fence", get_command(new_run(), "ticket", threads=2, thread_level=True))
+        fenced = new_run("workload.cs_fence=true")
+        self.assertIn("--cs-fence", get_command(fenced, "ticket", threads=2, thread_level=True))
+        self.assertEqual(get_data_file_name(fenced, "ticket", 0, threads=2),
+                         "d/ticket-max-throughput-csfence-rep0-threads=2.csv")
+        self.assertIn("benchmark fences the critical section", describe_workload(fenced))
+        # A run recorded before the setting existed had the fences; its files keep their names.
+        old = resolve_run(config(), RunPaths(data="d", plots="p", logs="l", reuse=True))
+        self.assertIsNone(old.cs_fence)
+        self.assertIn("fenced the critical section (old harness)", describe_workload(old))
+        self.assertEqual(get_data_file_name(old, "ticket", 0, threads=2),
+                         "d/ticket-max-throughput-rep0-threads=2.csv")
+        with self.assertRaisesRegex(ConfigError, "only applies to bench max"):
+            load_config(None, ["bench=min", "workload.cs_fence=true"])
+
     def test_the_timeout_allows_for_the_warmup(self):
         self.assertEqual(_bench_timeout(new_run("seconds=10", "workload.warmup=2")), 135)
 

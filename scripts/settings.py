@@ -61,6 +61,7 @@ class RunSettings:
     noncritical_ns: int             # added work (mean); 0 = none
     warmup_seconds: float | None    # None = not recorded (a run from before warmup existed)
     pin: str                        # none | compact | scatter
+    cs_fence: bool | None           # benchmark fences the critical section; None = old run (it did)
     work_tag: str                   # data file fragment declaring added work and pinning
     stagger_ms: int
     low_contention: bool
@@ -167,6 +168,7 @@ def resolve_run(cfg: ExperimentConfig, paths: RunPaths | None = None, *,
         noncritical_ns=w.noncritical_ns or 0,
         warmup_seconds=w.warmup,
         pin=w.pin or "none",
+        cs_fence=w.cs_fence,
         work_tag=run_work_tag(cfg, with_sweep=False),
         stagger_ms=stagger_ms,
         low_contention=stagger_ms > 0,

@@ -54,6 +54,13 @@ private:
     size_t num_nodes = 2;   // simulated NUMA cohorts
     int max_batch = 10;     // local handoffs before yielding the global lock
 
+    // FIXME(cohort): the local queue node is one static thread_local per
+    // thread, shared by every CMCSLock instance. A thread that holds two
+    // cohortMCS locks at once (nested) enqueues the same node twice and
+    // corrupts both queues. The cohort algorithm itself is complete (local
+    // handoff capped at max_batch, global node passed with the cohort).
+    // TODO(cohort): keep per-thread local nodes in the instance, indexed by
+    // thread_id, as mcs does. Tracked in LOCK_PERFORMANCE_PLAN.md ("Tracked source notes").
     static thread_local LocalQNode local_qnode;
 
     // TODO(topology): the cohort is thread_id % num_nodes with num_nodes fixed at 2, not the

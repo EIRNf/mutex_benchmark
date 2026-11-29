@@ -106,6 +106,10 @@ class Workload:
     noncritical_ns: int | None = None     # random work between acquisitions, mean ns (uniform 0-2x)
     warmup: float | None = None           # seconds run before measuring; new runs default to 0.5
     pin: str | None = None                # none | compact | scatter (Linux); new runs default to none
+    # The benchmark's own fences around the critical section. New runs default
+    # to false: the lock alone must order the critical section. Runs recorded
+    # before 2026-11-23 have no value and always had them.
+    cs_fence: bool | None = None
     critical_delay: int | None = None     # max, capture = latency only: legacy busy-loop iterations
     noncritical_delay: int | None = None  # max, capture = latency only: legacy busy-loop iterations
     stagger_ms: int | None = None         # max/min only
@@ -576,7 +580,7 @@ def validate(cfg: ExperimentConfig):
 
 def _validate_max_workload(cfg: ExperimentConfig):
     w, sweep = cfg.workload, cfg.sweep
-    for name in ("critical_ns", "noncritical_ns", "warmup", "pin", *LEGACY_DELAYS):
+    for name in ("critical_ns", "noncritical_ns", "warmup", "pin", "cs_fence", *LEGACY_DELAYS):
         _require(getattr(w, name) is None or cfg.bench == "max",
                  f"`workload.{name}` only applies to bench max")
     for name in ("critical_ns", "noncritical_ns"):
@@ -739,20 +743,25 @@ def with_run_defaults(cfg: ExperimentConfig) -> ExperimentConfig:
     a warmup that never ran.
     """
     w = cfg.workload
-    if cfg.bench != "max" or (w.warmup is not None and w.pin is not None):
+    if cfg.bench != "max" or (w.warmup is not None and w.pin is not None and w.cs_fence is not None):
         return cfg
     cfg = copy.deepcopy(cfg)
     if cfg.workload.warmup is None:
         cfg.workload.warmup = DEFAULT_WARMUP_SECONDS
     if cfg.workload.pin is None:
         cfg.workload.pin = "none"
+    if cfg.workload.cs_fence is None:
+        cfg.workload.cs_fence = False
     return cfg
 
 
-def work_tag(critical_ns=None, noncritical_ns=None, pin=None, *, swept: dict | None = None) -> str:
+def work_tag(critical_ns=None, noncritical_ns=None, pin=None, *, swept: dict | None = None,
+             cs_fence=None) -> str:
     """Name fragment declaring a max run's added work and pinning ('' for the unpinned roof).
 
     critical_ns=200, noncritical_ns=1000, pin="compact" -> "cs200ns-ncs1000ns-pin-compact".
+    cs_fence=True (the benchmark fences the critical section itself) adds "csfence"; an
+    unrecorded value (runs before 2026-11-23) adds nothing, so their file names stay valid.
     swept maps a swept work variable to its (start, stop), e.g. {"critical_ns": (0, 2000)}
     -> "cs0-2000ns".
     """
@@ -766,6 +775,8 @@ def work_tag(critical_ns=None, noncritical_ns=None, pin=None, *, swept: dict | N
             parts.append(f"{prefix}{value}ns")
     if pin and pin != "none":
         parts.append(f"pin-{pin}")
+    if cs_fence:
+        parts.append("csfence")
     return "-".join(parts)
 
 
@@ -777,7 +788,7 @@ def run_work_tag(cfg: ExperimentConfig, *, with_sweep: bool = True) -> str:
     if with_sweep and cfg.sweep is not None and cfg.sweep.var in ("critical_ns", "noncritical_ns"):
         swept[cfg.sweep.var] = (cfg.sweep.start, cfg.sweep.stop)
     w = cfg.workload
-    return work_tag(w.critical_ns, w.noncritical_ns, w.pin, swept=swept)
+    return work_tag(w.critical_ns, w.noncritical_ns, w.pin, swept=swept, cs_fence=w.cs_fence)
 
 
 def run_title(cfg: ExperimentConfig) -> str:
