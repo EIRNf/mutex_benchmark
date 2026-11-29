@@ -1,0 +1,536 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 88460d5..5e891c3 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -25,7 +25,7 @@ if(NOT DEFINED CMAKE_EXE_LINKER_FLAGS)
+     endif()
+ endif()
+ 
+-option(TIGON_USE_PTHREAD_MUTEX "Redirect spinlocks to pthread_mutex_t for LD_PRELOAD interposition" ON)
++option(TIGON_USE_PTHREAD_MUTEX "Lock-injection sites for mutex_benchmark's LD_PRELOAD shim (TIGON_LOCK_SITES chooses them at run time)" ON)
+ if(TIGON_USE_PTHREAD_MUTEX)
+     add_compile_definitions(TIGON_USE_PTHREAD_MUTEX)
+     add_compile_options(-include ${CMAKE_SOURCE_DIR}/common/tigon_latch.h)
+@@ -45,11 +45,11 @@ add_library(misc_cpp STATIC ${MISC_CPP_FILES})
+ 
+ # TPCC benchmark
+ add_executable(bench_tpcc bench_tpcc.cpp)
+-target_link_libraries(bench_tpcc misc_cpp ${CMAKE_SOURCE_DIR}/dependencies/cxlalloc/libcxlalloc_static.a ${jemalloc_lib} glog gflags)
++target_link_libraries(bench_tpcc misc_cpp ${CMAKE_SOURCE_DIR}/dependencies/cxlalloc/libcxlalloc_static.a ${jemalloc_lib} glog gflags ${CMAKE_DL_LIBS})
+ 
+ # YCSB benchmark
+ add_executable(bench_ycsb bench_ycsb.cpp)
+-target_link_libraries(bench_ycsb misc_cpp ${CMAKE_SOURCE_DIR}/dependencies/cxlalloc/libcxlalloc_static.a ${jemalloc_lib} glog gflags)
++target_link_libraries(bench_ycsb misc_cpp ${CMAKE_SOURCE_DIR}/dependencies/cxlalloc/libcxlalloc_static.a ${jemalloc_lib} glog gflags ${CMAKE_DL_LIBS})
+ 
+ # # SmallBank benchmark
+ # add_executable(bench_smallbank bench_smallbank.cpp)
+diff --git a/common/SpinLock.h b/common/SpinLock.h
+index eccd7f6..92dfb54 100644
+--- a/common/SpinLock.h
++++ b/common/SpinLock.h
+@@ -8,18 +8,29 @@
+ #include <ostream>
+ #include <pthread.h>
+ 
++#if defined(TIGON_USE_PTHREAD_MUTEX)
++#include "common/tigon_lock_sites.h"
++#endif
++
+ namespace star
+ {
+ class SpinLock {
+     public:
+ #if defined(TIGON_USE_PTHREAD_MUTEX)
++	// mutex_benchmark: part of the latch site (common/tigon_lock_sites.h).
++	// On, a pthread mutex registered with the preload shim; off, the
++	// original spinlock. The layout is the same either way.
+ 	SpinLock()
+ 	{
+-		pthread_mutex_init(&mutex_, nullptr);
++		if (tigon_sites::latch()) {
++			tigon_sites::mutex_init(&mutex_, "latch");
++		}
+ 	}
+ 	~SpinLock()
+ 	{
+-		pthread_mutex_destroy(&mutex_);
++		if (tigon_sites::latch()) {
++			pthread_mutex_destroy(&mutex_);
++		}
+ 	}
+ 
+ 	SpinLock(const SpinLock &) = delete;
+@@ -27,16 +38,28 @@ class SpinLock {
+ 
+ 	void lock()
+ 	{
+-		pthread_mutex_lock(&mutex_);
++		if (tigon_sites::latch()) {
++			pthread_mutex_lock(&mutex_);
++			return;
++		}
++		while (lock_.test_and_set(std::memory_order_acquire))
++			;
+ 	}
+ 
+ 	void unlock()
+ 	{
+-		pthread_mutex_unlock(&mutex_);
++		if (tigon_sites::latch()) {
++			pthread_mutex_unlock(&mutex_);
++			return;
++		}
++		lock_.clear(std::memory_order_release);
+ 	}
+ 
++	friend std::ostream &operator<<(std::ostream &, const SpinLock &);
++
+     private:
+ 	pthread_mutex_t mutex_;
++	std::atomic_flag lock_ = ATOMIC_FLAG_INIT;
+ #else
+ 	// constructors
+ 	SpinLock() = default;
+diff --git a/common/btree_olc/BTreeOLC.cpp b/common/btree_olc/BTreeOLC.cpp
+index 365ccb0..e8cb34f 100644
+--- a/common/btree_olc/BTreeOLC.cpp
++++ b/common/btree_olc/BTreeOLC.cpp
+@@ -11,4 +11,8 @@ uint32_t AllocateRWSpinLatchThreadId()
+ 
+ thread_local uint32_t RWSpinLatchThreadId = AllocateRWSpinLatchThreadId();
+ 
++#if defined(TIGON_USE_PTHREAD_MUTEX)
++thread_local uint32_t NodeMutexesHeld = 0;
++#endif
++
+ }
+\ No newline at end of file
+diff --git a/common/btree_olc/BTreeOLC.h b/common/btree_olc/BTreeOLC.h
+index d4efe84..b839606 100644
+--- a/common/btree_olc/BTreeOLC.h
++++ b/common/btree_olc/BTreeOLC.h
+@@ -20,11 +20,22 @@
+ 
+ #include "glog/logging.h"
+ 
++#if defined(TIGON_USE_PTHREAD_MUTEX)
++#include <pthread.h>
++
++#include "common/tigon_lock_sites.h"
++#endif
++
+ namespace btreeolc
+ {
+ 
+ extern thread_local uint32_t RWSpinLatchThreadId;
+ 
++#if defined(TIGON_USE_PTHREAD_MUTEX)
++// Node mutexes this thread holds (the btree lock site, see NodeLock).
++extern thread_local uint32_t NodeMutexesHeld;
++#endif
++
+ constexpr float kMergeThreshold = 0.4;
+ constexpr uint64_t kPageSize = 4096;
+ constexpr uint64_t kLeafPageSize = 4096;
+@@ -178,6 +189,25 @@ class BPlusTree {
+ 	 * @brief NodeLock could either be a optimistc lock or a read-read spin lock.
+ 	 * Its functionality is determined by the @RWLock parameter at construction.
+ 	 */
++	//
++	// mutex_benchmark: the btree lock site (common/tigon_lock_sites.h). With
++	// the site on, a pthread mutex per node, which the preload shim replaces
++	// with the lock under test, carries the exclusion between writers and
++	// every wait for a write-locked node; the version word stays exactly as
++	// before, because optimistic readers and scans validate against it:
++	//  - a writer takes the node's mutex, then sets the lock bit with the
++	//    same compare-and-swap as before (so a version that moved since the
++	//    writer read the node still sends it back to restart), and clears
++	//    the bit before it releases the mutex;
++	//  - a thread that finds the lock bit set waits for the writer in the
++	//    mutex (takes and releases it) and then restarts, where it used to
++	//    restart at once and keep spinning through restarts;
++	//  - uncontended reads never touch the mutex: they stay optimistic.
++	// A thread that already holds a node mutex only tries the next one and
++	// restarts if it is taken, which is what OLC does, so no wait cycle can
++	// form whatever order the tree takes nodes in (it takes them
++	// parent-first, but leaf to previous leaf and sibling orders too).
++	// With the site off the mutex is unused and the tree is the original.
+ 	struct NodeLock : public LatchBase {
+ 		// bool isRWLock = false;
+ 	    public:
+@@ -189,8 +219,22 @@ class BPlusTree {
+ 			// } else {
+ 			word = kLockMask * 2; // Optimistic Lock Initialzation
+ 			//}
++#if defined(TIGON_USE_PTHREAD_MUTEX)
++			if (tigon_sites::btree()) {
++				tigon_sites::mutex_init(&mutex_, "btree");
++			}
++#endif
+ 		}
+ 
++#if defined(TIGON_USE_PTHREAD_MUTEX)
++		~NodeLock()
++		{
++			if (tigon_sites::btree()) {
++				pthread_mutex_destroy(&mutex_);
++			}
++		}
++#endif
++
+ 		bool isLocked(uint64_t version)
+ 		{
+ 			// assert(!isRWLock);
+@@ -211,10 +255,22 @@ class BPlusTree {
+ 			//     return 0;
+ 			// } else {
+ 			uint64_t version;
+-			version = word.load(std::memory_order_relaxed);
++			// mutex_benchmark: acquire, not relaxed. The node reads that the
++			// caller validates against this version must come after it; with
++			// relaxed, the compiler (and an arm64 CPU) may do them first, and
++			// a writer's insert can then use a stale count. In an arm64
++			// stress test of concurrent inserts, 5 of 277 runs inserted into a
++			// full leaf or lost a key; 0 of 276 with acquire. On x86 it is the
++			// same mov.
++			version = word.load(std::memory_order_acquire);
+ 			if (isLocked(version)) {
+ 				// acquire read lock fail
+ 				needRestart = true;
++#if defined(TIGON_USE_PTHREAD_MUTEX)
++				if (waitForWriter(version)) {
++					return version;
++				}
++#endif
+ 				_mm_pause();
+ 			}
+ 			return version;
+@@ -229,10 +285,15 @@ class BPlusTree {
+ 			//     assert(getReaderCount(word.load()) < 20);
+ 			// } else {
+ 			uint64_t version;
+-			version = word.load(std::memory_order_relaxed);
++			version = word.load(std::memory_order_acquire); // see readLockOrRestart
+ 			if (isLocked(version)) {
+ 				// acquire read lock fail
+ 				needRestart = true;
++#if defined(TIGON_USE_PTHREAD_MUTEX)
++				if (waitForWriter(version)) {
++					return;
++				}
++#endif
+ 				_mm_pause();
+ 				return;
+ 			}
+@@ -282,6 +343,26 @@ class BPlusTree {
+ 				needRestart = true;
+ 				return;
+ 			}
++#if defined(TIGON_USE_PTHREAD_MUTEX)
++			if (tigon_sites::btree()) {
++				if (NodeMutexesHeld == 0) {
++					pthread_mutex_lock(&mutex_);
++				} else if (pthread_mutex_trylock(&mutex_) != 0) {
++					needRestart = true;
++					return;
++				}
++				// No other writer can move the version now; a scan's reader
++				// count still can, so this stays a compare-and-swap.
++				if (word.compare_exchange_strong(version, version + kLockMask)) {
++					version = version + kLockMask;
++					NodeMutexesHeld++;
++				} else {
++					pthread_mutex_unlock(&mutex_);
++					needRestart = true;
++				}
++				return;
++			}
++#endif
+ 			if (word.compare_exchange_strong(version, version + kLockMask)) {
+ 				version = version + kLockMask;
+ 			} else {
+@@ -300,6 +381,9 @@ class BPlusTree {
+ 			// } else {
+ 			version = word.fetch_add(kLockMask);
+ 			version += kLockMask;
++#if defined(TIGON_USE_PTHREAD_MUTEX)
++			releaseMutex();
++#endif
+ 			//}
+ 		}
+ 
+@@ -312,6 +396,9 @@ class BPlusTree {
+ 			//     assert(getReaderCount(word.load()) < 20);
+ 			// } else {
+ 			word.fetch_add(kLockMask);
++#if defined(TIGON_USE_PTHREAD_MUTEX)
++			releaseMutex();
++#endif
+ 			//}
+ 		}
+ 
+@@ -477,6 +564,34 @@ class BPlusTree {
+ 		static constexpr uint64_t kReaderCountMask = 0xffffffff;
+ 		static constexpr uint64_t kWriterIdOffset = 32;
+ 		static constexpr uint64_t kWriterIdMask = 0xffffffff;
++
++#if defined(TIGON_USE_PTHREAD_MUTEX)
++	    private:
++		// The writer holding this node: wait for it in the node's mutex,
++		// when this thread holds no node mutex (otherwise it only restarts).
++		// Returns whether it waited. A deallocated node is all ones
++		// (Deallocator), its mutex included: never wait on one.
++		bool waitForWriter(uint64_t version)
++		{
++			if (!tigon_sites::btree() || NodeMutexesHeld != 0 || version == ~0ull) {
++				return false;
++			}
++			pthread_mutex_lock(&mutex_);
++			pthread_mutex_unlock(&mutex_);
++			return true;
++		}
++
++		// After the lock bit is cleared.
++		void releaseMutex()
++		{
++			if (tigon_sites::btree()) {
++				NodeMutexesHeld--;
++				pthread_mutex_unlock(&mutex_);
++			}
++		}
++
++		pthread_mutex_t mutex_;
++#endif
+ 	};
+ 
+ 	/**
+@@ -1474,6 +1589,16 @@ class BPlusTree {
+ 
+ 	void yield(int count, bool wait = false)
+ 	{
++#if defined(TIGON_USE_PTHREAD_MUTEX)
++		// mutex_benchmark: with the btree site on, a restart that had to wait
++		// for a writer already waited in the node's lock (NodeLock); backing
++		// off here as well would mix Tigon's yields and sleeps into the lock
++		// under test.
++		if (tigon_sites::btree()) {
++			_mm_pause();
++			return;
++		}
++#endif
+ 		if (count > 10 && wait) { // too many collisions/contention, switch to randomized waits (TODO: exponential back-off)
+ #ifndef WINDOWS
+ 			auto us = intRand(0, 20);
+diff --git a/common/tigon_latch.h b/common/tigon_latch.h
+index 07a2ff6..a72e538 100644
+--- a/common/tigon_latch.h
++++ b/common/tigon_latch.h
+@@ -3,27 +3,79 @@
+ #include <pthread.h>
+ 
+ #if defined(TIGON_USE_PTHREAD_MUTEX)
+-// Transparent redirection of pthread spinlocks to pthread mutexes.
++// Tigon's pthread spinlocks, made replaceable (mutex_benchmark).
+ //
+-// Motivation:
+-// In glibc, sizeof(pthread_spinlock_t) == 4 bytes (a 32-bit integer).
+-// The repo's preload interposer (preload/pthread_lock_shim.cpp) claims mutexes
+-// in-place by overwriting their first 16 bytes with a ClaimedHeader (magic + ShimMutex*),
+-// which requires pthread_mutex_t (40 bytes on glibc, 64 on macOS).
++// glibc's pthread_spinlock_t is a 4-byte integer, too small for the preload
++// shim (preload/pthread_lock_shim.cpp), which claims a mutex in place by
++// writing a 16-byte header over it. So every pthread_spinlock_t becomes a
++// pthread_mutex_t-sized latch, and pthread_spin_* go through the functions
++// below, which pick at run time (TIGON_LOCK_SITES, see tigon_lock_sites.h):
+ //
+-// By mapping pthread_spinlock_t -> pthread_mutex_t and routing pthread_spin_*
+-// through pthread_mutex_*, all Tigon bucket and record latches become valid
+-// pthread_mutex_t objects that the preload shim seamlessly claims and measures,
+-// without altering any algorithmic code in Tigon.
++//   latch site on:  a pthread mutex, registered with the shim as "latch".
++//                   Always process-private, so that the shim, which skips
++//                   PTHREAD_PROCESS_SHARED mutexes, claims it; a latch placed
++//                   in CXL memory therefore only works within one process.
++//   latch site off: the original pthread spinlock (in the first bytes),
++//                   with the pshared value Tigon asked for.
+ //
+-// All latches are initialized with NULL attr (process-private) so that the
+-// shim's PTHREAD_PROCESS_SHARED filter does not ignore them.
++// Both modes have the same layout, so turning the site on or off changes
++// nothing else about the run.
+ 
++#include "tigon_lock_sites.h"
++
++static_assert(sizeof(pthread_spinlock_t) <= sizeof(pthread_mutex_t), "a spinlock must fit in a latch");
++
++inline pthread_spinlock_t *tigon_latch_as_spin(pthread_mutex_t *latch)
++{
++	return reinterpret_cast<pthread_spinlock_t *>(latch);
++}
++
++inline int tigon_latch_init(pthread_mutex_t *latch, int pshared)
++{
++	if (tigon_sites::latch()) {
++		return tigon_sites::mutex_init(latch, "latch");
++	}
++	return pthread_spin_init(tigon_latch_as_spin(latch), pshared);
++}
++
++inline int tigon_latch_destroy(pthread_mutex_t *latch)
++{
++	if (tigon_sites::latch()) {
++		return pthread_mutex_destroy(latch);
++	}
++	return pthread_spin_destroy(tigon_latch_as_spin(latch));
++}
++
++inline int tigon_latch_lock(pthread_mutex_t *latch)
++{
++	if (tigon_sites::latch()) {
++		return pthread_mutex_lock(latch);
++	}
++	return pthread_spin_lock(tigon_latch_as_spin(latch));
++}
++
++inline int tigon_latch_trylock(pthread_mutex_t *latch)
++{
++	if (tigon_sites::latch()) {
++		return pthread_mutex_trylock(latch);
++	}
++	return pthread_spin_trylock(tigon_latch_as_spin(latch));
++}
++
++inline int tigon_latch_unlock(pthread_mutex_t *latch)
++{
++	if (tigon_sites::latch()) {
++		return pthread_mutex_unlock(latch);
++	}
++	return pthread_spin_unlock(tigon_latch_as_spin(latch));
++}
++
++// From here on, Tigon's spinlock code means the latch above.
+ #define pthread_spinlock_t pthread_mutex_t
+-#define pthread_spin_init(lock, pshared) pthread_mutex_init((lock), nullptr)
+-#define pthread_spin_destroy(lock) pthread_mutex_destroy((lock))
+-#define pthread_spin_lock(lock) pthread_mutex_lock((lock))
+-#define pthread_spin_trylock(lock) pthread_mutex_trylock((lock))
+-#define pthread_spin_unlock(lock) pthread_mutex_unlock((lock))
++#define pthread_spin_init(lock, pshared) tigon_latch_init((lock), (pshared))
++#define pthread_spin_destroy(lock) tigon_latch_destroy((lock))
++#define pthread_spin_lock(lock) tigon_latch_lock((lock))
++#define pthread_spin_trylock(lock) tigon_latch_trylock((lock))
++#define pthread_spin_unlock(lock) tigon_latch_unlock((lock))
+ 
+ #endif // TIGON_USE_PTHREAD_MUTEX
+diff --git a/common/tigon_lock_sites.h b/common/tigon_lock_sites.h
+new file mode 100644
+index 0000000..5cac3d3
+--- /dev/null
++++ b/common/tigon_lock_sites.h
+@@ -0,0 +1,105 @@
++#pragma once
++
++// Tigon's lock-injection sites (mutex_benchmark). A site that is on uses a
++// pthread mutex, which mutex_benchmark's preload shim
++// (preload/pthread_lock_shim.cpp) can replace with one of its locks; a site
++// that is off keeps Tigon's own synchronization, unchanged.
++//
++//   latch  every pthread spinlock (the per-record latches of TwoPL, Sundial
++//          and the Pasha protocols, CCHashTable's buckets, the Pasha page
++//          policies) and star::SpinLock (HashMap's stripes)
++//   btree  the write latch of every B+-tree node (common/btree_olc); readers
++//          stay optimistic, see NodeLock in BTreeOLC.h
++//
++// TIGON_LOCK_SITES chooses them when the process starts: a comma-separated
++// list of site names, "none", or "all". Unset means "latch", which is what
++// every build before the B+-tree site did. An unknown name stops the
++// program, so a typo cannot silently run the wrong experiment.
++//
++// Each mutex a site creates is registered with the shim when the shim is
++// preloaded (mutex_shim_register): the shim then claims it at once, outside
++// the measured window when Tigon creates it while loading, and counts its
++// use per site. Without the shim, registering does nothing.
++
++#include <dlfcn.h>
++#include <pthread.h>
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++namespace tigon_sites
++{
++
++enum : unsigned { kLatch = 1u, kBTree = 2u, kAll = kLatch | kBTree };
++
++inline unsigned parse_sites(const char *text)
++{
++	if (text == nullptr) {
++		return kLatch;
++	}
++	unsigned sites = 0;
++	const char *p = text;
++	while (*p != '\0') {
++		const char *end = std::strchr(p, ',');
++		size_t n = end != nullptr ? (size_t)(end - p) : std::strlen(p);
++		if (n == 5 && std::strncmp(p, "latch", 5) == 0) {
++			sites |= kLatch;
++		} else if (n == 5 && std::strncmp(p, "btree", 5) == 0) {
++			sites |= kBTree;
++		} else if (n == 3 && std::strncmp(p, "all", 3) == 0) {
++			sites |= kAll;
++		} else if (n == 4 && std::strncmp(p, "none", 4) == 0) {
++			// nothing
++		} else if (n != 0) {
++			std::fprintf(stderr, "TIGON_LOCK_SITES=%s: unknown site '%.*s' (use latch, btree, all or none)\n", text, (int)n, p);
++			std::abort();
++		}
++		p += n;
++		if (*p == ',') {
++			p++;
++		}
++	}
++	return sites;
++}
++
++// Read once; the answer cannot change while latches exist.
++inline unsigned sites()
++{
++	static const unsigned value = parse_sites(std::getenv("TIGON_LOCK_SITES"));
++	return value;
++}
++
++inline bool latch()
++{
++	return (sites() & kLatch) != 0;
++}
++
++inline bool btree()
++{
++	return (sites() & kBTree) != 0;
++}
++
++typedef int (*register_fn)(pthread_mutex_t *, const char *);
++
++// The shim's registration hook, or null when the shim is not preloaded.
++// Looked up at run time: a weak reference would be resolved to null when the
++// (non-PIE) executable is linked.
++inline register_fn shim_register()
++{
++	static const register_fn fn = reinterpret_cast<register_fn>(dlsym(RTLD_DEFAULT, "mutex_shim_register"));
++	return fn;
++}
++
++// pthread_mutex_init for a site's mutex, registered with the shim.
++inline int mutex_init(pthread_mutex_t *m, const char *site)
++{
++	int rc = pthread_mutex_init(m, nullptr);
++	register_fn fn = shim_register();
++	if (rc == 0 && fn != nullptr) {
++		fn(m, site);
++	}
++	return rc;
++}
++
++} // namespace tigon_sites
