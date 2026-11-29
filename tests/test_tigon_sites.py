@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts import shim
+from scripts import shim, tigon_stats
 from scripts.config import ConfigError, RunPaths, load_config, with_run_defaults
 from scripts.rundir import RunRecord, read_record
 from scripts.runner import get_command, get_data_file_name
@@ -59,6 +59,12 @@ class SiteSettingsTests(unittest.TestCase):
     def test_uninjected_is_a_tigon_only_pseudo_lock(self):
         with self.assertRaisesRegex(ConfigError, "only applies to the Tigon benches"):
             load_config(None, ["bench=max", "locks.include=uninjected"])
+        with self.assertRaisesRegex(ConfigError, "only applies to the Tigon benches"):
+            load_config(None, ["bench=max", "locks.include=tigon_baseline"])
+
+    def test_the_baseline_may_be_the_only_lock_without_sites(self):
+        load_config(None, [*BASE, "tigon.sites=none", "locks.include=tigon_baseline"])
+        load_config(None, [*BASE, "tigon.sites=none", "locks.include=tigon_baseline,uninjected"])
 
 
 class CommandTests(unittest.TestCase):
@@ -77,7 +83,7 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(flag(get_command(run, "boulangerie", threads=4), "-F"), "0")
         self.assertEqual(flag(get_command(run, "dijkstra_nonatomic_sleeper", threads=4), "-F"), "1")
         self.assertEqual(flag(get_command(run, "hbo", threads=4), "-F"), "1")       # hangs
-        self.assertEqual(flag(get_command(run, "futex", threads=4), "-F"), "1")     # never checked
+        self.assertEqual(flag(get_command(run, "umwait", threads=4), "-F"), "1")    # never checked
         forced = tigon_run("locks.include=ticket", "tigon.shim_fence=on")
         self.assertEqual(flag(get_command(forced, "ticket", threads=4), "-F"), "1")
         off = tigon_run("locks.include=ticket", "tigon.shim_fence=off")
@@ -89,6 +95,13 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(command[:2], ["env", "TIGON_LOCK_SITES=btree"])
         self.assertNotIn("./scripts/with_lock.sh", command)
         self.assertTrue(command[2].endswith("apps/tigon_db_bench/bench_ycsb"))
+
+    def test_tigon_baseline_runs_tigon_as_written_whatever_the_sites(self):
+        run = tigon_run("locks.include=ticket,tigon_baseline", "tigon.sites=latch,btree")
+        command = get_command(run, "tigon_baseline", threads=4)
+        self.assertEqual(command[:2], ["env", "TIGON_LOCK_SITES=none"])
+        self.assertNotIn("./scripts/with_lock.sh", command)
+        self.assertIn("--threads=4", command)
 
     def test_recorded_runs_keep_their_command_and_file_names(self):
         old = tigon_run("locks.include=ticket", reuse=True)
@@ -112,6 +125,12 @@ class InstanceTests(unittest.TestCase):
             self.assertEqual(run.mutex_names, ["ticket"])
             self.assertIn("class-level", run.refused_locks["mcs_malloc"])
             self.assertIn("per-thread", run.refused_locks["cohortMCS"])
+
+    def test_the_network_locks_stay_off_the_btree_site(self):
+        self.assertIsNone(shim.tigon_unusable("bitonic_cas", ["latch"]))
+        self.assertIn("B+-tree site", shim.tigon_unusable("bitonic_cas", ["btree"]))
+        self.assertIn("B+-tree site", shim.tigon_unusable("periodic_bl", ["latch", "btree"]))
+        self.assertIsNone(shim.tigon_unusable("wf_bitonic_bl", ["btree"]))
 
     def test_a_function_local_static_does_not_make_one_lock(self):
         self.assertIsNone(shim.tigon_unusable("exp_spin", ["latch", "btree"]))
@@ -146,29 +165,90 @@ class StatsTests(unittest.TestCase):
             data_file = get_data_file_name(run, "ticket", 0, threads=4)
             with open(shim.stats_path(run.logs_folder, data_file), "w") as handle:
                 handle.write(self.TEXT)
+            tigon_stats.save(tigon_stats.parse(TigonSummaryTests.OUTPUT), tigon_stats.path(run.logs_folder, data_file))
             record.finish("complete")
             data = read_record(run_dir)
+            with open(os.path.join(run_dir, tigon_stats.CSV_FILE)) as handle:
+                rows = list(__import__("csv").DictReader(handle))
         injection = data["tigon_injection"]
         self.assertEqual(injection["sites"], ["latch", "btree"])
         self.assertEqual(injection["shim_scope"], "registered")
         self.assertIn("mcs_malloc", injection["refused_locks"])
         self.assertEqual(injection["locks"]["ticket"]["shim_fence"], False)
         self.assertEqual(injection["locks"]["ticket"]["fence_check"]["result"], "passed")
-        self.assertEqual(injection["locks"]["uninjected"], {"injected": False})
+        self.assertEqual(injection["locks"]["uninjected"], {"injected": False, "sites": ["latch", "btree"]})
         point = data["shim_stats"][os.path.basename(data_file)]
         self.assertEqual(point["sites"]["btree"]["claimed"], 973)
+        tigon = data["tigon_stats"][os.path.basename(data_file)]
+        self.assertEqual(tigon["aborts_per_s"]["lock"], 2244.75)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["lock"], rows[0]["threads"], rows[0]["rep"]), ("ticket", "4", "0"))
+        self.assertEqual(rows[0]["latch_contended"], "400")
+        self.assertEqual(rows[0]["shim_latch_found_held"], "9115")
         json.dumps(data)
 
 
+class TigonSummaryTests(unittest.TestCase):
+    OUTPUT = (
+        "I1129 coordinator.h:310] commit: 1000 abort: 50 (10/40/0), persistence latency 0\n"
+        "I1129 coordinator.h:348] average commit: 123456.5 abort: 2345.25 (100.5/2244.75/0), abort_rate: 0.0178, "
+        "network size: 0, avg network size: 0\n"
+        "site_stats: sites=latch,btree measured_s=4.000 latch.acquisitions=4000 latch.contended=400 "
+        "btree.write_locks=100 btree.lock_waits=25 btree.upgrade_failures=3 btree.restarts=30\n"
+    )
+
+    def test_parse(self):
+        summary = tigon_stats.parse(self.OUTPUT)
+        self.assertEqual(summary["commits_per_s"], 123456.5)
+        self.assertEqual(summary["aborts_per_s"], {"total": 2345.25, "no_retry": 100.5, "lock": 2244.75,
+                                                   "read_validation": 0.0})
+        self.assertEqual(summary["abort_rate"], 0.0178)
+        sites = summary["site_stats"]
+        self.assertEqual(sites["sites_on"], "latch,btree")
+        self.assertEqual(sites["measured_s"], 4.0)
+        self.assertEqual(sites["latch"]["contended"], 400)
+        self.assertAlmostEqual(sites["latch"]["contended_share"], 0.1)
+        self.assertEqual(sites["btree"]["restarts"], 30)
+        self.assertAlmostEqual(sites["btree"]["lock_waits_per_write_lock"], 0.25)
+        self.assertEqual(tigon_stats.parse("nothing here"), {})
+
+    def test_the_runner_saves_each_points_summary(self):
+        from unittest.mock import patch
+        import subprocess as sp
+        from scripts.runner import _run_command_to_csv
+        run = tigon_run("locks.include=ticket", "tigon.sites=latch")
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "point.tigon.json")
+            done = sp.CompletedProcess([], 0, stdout=b"total_commit: 99\n", stderr=self.OUTPUT.encode())
+            with patch("scripts.runner.subprocess.run", return_value=done):
+                _run_command_to_csv(run, ["x"], 10, threads=2, seconds=5, tigon_summary_file=target)
+            with open(target) as handle:
+                self.assertEqual(json.load(handle)["site_stats"]["btree"]["write_locks"], 100)
+
+
 class SuiteTests(unittest.TestCase):
-    def test_the_sites_suite_runs_each_site_alone_together_and_none(self):
+    def test_the_sites_suite_runs_each_site_alone_and_together_with_the_baseline(self):
         suite = load_suite(str(ROOT / "experiments" / "suites" / "tigon_sites.toml"))
         names = [run.key for run in suite.runs]
         for name in ["ycsb-sites-latch-zipf-0", "ycsb-sites-btree-zipf-0.99", "ycsb-sites-latch+btree-zipf-0",
-                     "ycsb-sites-none-zipf-0", "tpcc-sites-btree-partition_ratio-quarter",
-                     "tpcc-sites-none-partition_ratio-threads"]:
+                     "tpcc-sites-btree-partition_ratio-quarter", "tpcc-sites-latch-partition_ratio-threads"]:
             self.assertIn(name, names)
-        self.assertEqual(len(names), 16)
+        self.assertEqual(len(names), 12)
+        self.assertTrue(all("tigon_baseline" in run.cfg.locks.include for run in suite.runs))
+
+    def test_the_cxl_matrix_runs_every_site_set_in_both_environments(self):
+        suite = load_suite(str(ROOT / "experiments" / "suites" / "tigon_cxl.toml"))
+        names = [run.key for run in suite.runs]
+        self.assertEqual(len(names), 36)
+        for env in ("dram", "cxl"):
+            for workload in ("ycsb-uniform", "ycsb-hot", "ycsb-index", "tpcc-neworder", "tpcc-payment", "tpcc-mixed"):
+                for sites in ("latch", "btree", "latch+btree"):
+                    self.assertIn(f"{env}/{workload}-sites-{sites}", names)
+        for run in suite.runs:
+            locks = run.cfg.locks.include
+            self.assertTrue({"tigon_baseline", "uninjected", "system"} <= set(locks), run.key)
+            self.assertEqual(run.cfg.plot.speedup, "tigon_baseline")
+            self.assertEqual(run.cfg.memory.placement, "process")
 
 
 if __name__ == "__main__":

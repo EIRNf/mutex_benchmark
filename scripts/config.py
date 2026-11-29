@@ -62,10 +62,16 @@ TIGON_TPCC_FIELDS = ("neworder_dist", "payment_dist")
 # Tigon's lock-injection sites (apps/tigon_db_bench/tigon/common/tigon_lock_sites.h).
 TIGON_SITES = ("latch", "btree")
 TIGON_SHIM_FENCES = ("auto", "on", "off")
-# Pseudo-lock for the Tigon benches: the shim is not loaded, so each site
-# keeps whatever it is without injection (Tigon's own code for a site that
-# is off, a glibc pthread mutex for a site that is on).
+# Pseudo-locks for the Tigon benches; neither loads the shim.
+# uninjected: the run's sites as configured, so a site that is on is a glibc
+#   pthread mutex (and a site that is off Tigon's own code).
+# tigon_baseline: every site off, whatever the run's sites: Tigon's own
+#   synchronization as written (its spinlocks, its optimistic B+-tree). Listed
+#   in a run, it is measured interleaved with the other locks, so every run
+#   carries the baseline for its own environment.
 UNINJECTED_LOCK = "uninjected"
+TIGON_BASELINE_LOCK = "tigon_baseline"
+TIGON_PSEUDO_LOCKS = (UNINJECTED_LOCK, TIGON_BASELINE_LOCK)
 
 
 class ConfigError(ValueError):
@@ -536,9 +542,10 @@ def _validate_tigon(cfg: ExperimentConfig):
                  '`tigon.sites`: "none" cannot be combined with other sites')
         if t.sites == ["none"]:
             names = resolve_lock_names(cfg.locks)
-            _require(names == [UNINJECTED_LOCK],
-                     f'`tigon.sites = ["none"]` injects no lock, so its only lock can be '
-                     f'"{UNINJECTED_LOCK}" (`locks.include = ["{UNINJECTED_LOCK}"]`); got {", ".join(names)}')
+            _require(bool(names) and all(name in TIGON_PSEUDO_LOCKS for name in names),
+                     f'`tigon.sites = ["none"]` injects no lock, so its locks can only be '
+                     f'{" or ".join(TIGON_PSEUDO_LOCKS)}; got {", ".join(names)}. (Listing '
+                     f'"{TIGON_BASELINE_LOCK}" in an injected run measures the same baseline.)')
     _require(t.partitions is None or t.partitions >= 1, "`tigon.partitions` must be >= 1")
     _require(t.partitions is None or t.partition_ratio is None,
              "`tigon.partitions` and `tigon.partition_ratio` cannot be used together")
@@ -572,8 +579,9 @@ def validate(cfg: ExperimentConfig):
     _require(cfg.seconds > 0, "`seconds` must be > 0")
     _require(cfg.repetitions >= 1, "`repetitions` must be >= 1")
     lock_names = resolve_lock_names(cfg.locks)  # rejects unknown sets
-    _require(UNINJECTED_LOCK not in lock_names or cfg.bench.startswith("tigon"),
-             f'"{UNINJECTED_LOCK}" (no lock injected) only applies to the Tigon benches')
+    for pseudo in TIGON_PSEUDO_LOCKS:
+        _require(pseudo not in lock_names or cfg.bench.startswith("tigon"),
+                 f'"{pseudo}" (no lock injected) only applies to the Tigon benches')
 
     sweep = cfg.sweep
     if sweep is not None:

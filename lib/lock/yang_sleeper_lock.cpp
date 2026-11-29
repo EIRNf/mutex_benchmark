@@ -1,4 +1,5 @@
 #include "lock.hpp"
+#include <semaphore>
 #include <stdexcept>
 #include <mutex>
 

@@ -10,8 +10,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-// Names guaranteed present regardless of optional inc_futex/inc_boost/
-// inc_nsync/inc_umwait build flags (those four are tested separately,
+// Names guaranteed present regardless of optional inc_boost/inc_nsync/
+// inc_umwait build flags (those three are tested separately,
 // gated the same way, since they require extra libraries to link).
 static const char *kDefaultNames[] = {
     "bakery",
@@ -108,9 +108,6 @@ static const char *kDefaultNames[] = {
 // Only reachable when the build was configured with the matching
 // -Dinc_<name> flag (see scripts/builder.py CONDITIONAL_COMPILATION_MUTEXES).
 static const char *kConditionalNames[] = {
-#ifdef inc_futex
-    "futex",
-#endif
 #ifdef inc_boost
     "boost",
 #endif
@@ -120,7 +117,7 @@ static const char *kConditionalNames[] = {
 #ifdef inc_umwait
     "umwait",
 #endif
-#if !defined(inc_futex) && !defined(inc_boost) && !defined(inc_nsync) && !defined(inc_umwait)
+#if !defined(inc_boost) && !defined(inc_nsync) && !defined(inc_umwait)
     nullptr,
 #endif
 };

@@ -37,7 +37,7 @@ a max run's name gains its added work and pinning, see below):
 | Path | Contents |
 |---|---|
 | `config.toml` | the fully resolved config; `python -m scripts run <it>` repeats the experiment |
-| `run.json` | status (`running`, `complete`, `failed`, `interrupted`), timing, command, git commit and dirty flag, host and `numactl --hardware`, resolved lock list, build flags, the max benchmark's `workload` (and `pinning` order and topology), and how many data points were written (missing ones are listed, with each failure's reason under `failures`); Tigon runs add the submodule commit, `CXLALLOC_BACKEND` (`null` = unset, which Tigon treats as `mmap`), `tigon_injection` (the lock sites, the shim's settings and fence for each lock, and any lock left out with the reason) and `shim_stats` (each point's shim counters, per site) |
+| `run.json` | status (`running`, `complete`, `failed`, `interrupted`), timing, command, git commit and dirty flag, host and `numactl --hardware`, resolved lock list, build flags, the max benchmark's `workload` (and `pinning` order and topology), and how many data points were written (missing ones are listed, with each failure's reason under `failures`); Tigon runs add the submodule commit, `CXLALLOC_BACKEND` (`null` = unset, which Tigon treats as `mmap`), `tigon_injection` (the lock sites, the shim's settings and fence for each lock, and any lock left out with the reason), `tigon_stats` (each point's commits, aborts by cause and per-site contention, also as `tigon_stats.csv`) and `shim_stats` (each point's shim counters, per site) |
 | `raw/` | CSVs |
 | `plots/` | figures (including `...-fairness.png` and its `.csv`) and speedup tables |
 | `logs/` | debug logs, and `<point>.failed.txt` for each point that failed or hung |
@@ -56,7 +56,7 @@ therefore never forces a full rebuild. `--no-build` (or
 `MUTEX_BENCH_SKIP_BUILD=1`) reuses the existing build, and `--build-dir DIR`
 picks another folder. Before running, the build is checked: one configured
 for the other placement, or built without a conditionally compiled lock you
-selected (`nsync`, `boost`, `umwait`, `futex`), is rejected.
+selected (`nsync`, `boost`, `umwait`), is rejected.
 
 `-o KEY=VALUE` sets any setting by its dotted key and wins over the file.
 Values are read as TOML (`-o plot.show=true`, `-o seconds=2.5`); bare words are
@@ -76,7 +76,7 @@ resolved config, which is also a good starting point for a new file.
 | `[workload]` `critical_ns`, `noncritical_ns`, `warmup`, `pin`, `cs_fence` | max benchmark: added work, warmup, thread pinning, the benchmark's own critical-section fences (none: the roof; 0.5 s; `none`; `false`); see below |
 | `[workload]` `groups`, `critical_delay`, `noncritical_delay`, `stagger_ms` | other per-benchmark knobs (`critical_delay`/`noncritical_delay`: legacy busy-loop iterations, `capture = latency` only) |
 | `[tigon]` `query`, `protocol`, `partitions`, `partition_ratio`, `warmup_seconds`, `read_write_ratio`, `read_only_ratio`, `cross_ratio`, `cross_partitions`, `keys`, `zipf`, `neworder_dist`, `payment_dist` | Tigon workload (Tigon benches only) |
-| `[tigon]` `sites`, `shim_fence` | where the lock is injected (`["latch"]`, the default for new runs; `["btree"]`; `["latch", "btree"]`; `["none"]`), and the shim's own fences (`auto`, the default: off for locks that pass the fence-free check; `on`; `off`). See "Tigon lock sites" |
+| `[tigon]` `sites`, `shim_fence` | where the lock is injected (`["latch"]`, the default for new runs; `["btree"]`; `["latch", "btree"]`; `["none"]`, whose only locks can be the pseudo-locks), and the shim's own fences (`auto`, the default: off for locks that pass the fence-free check; `on`; `off`). The pseudo-locks `tigon_baseline` and `uninjected` can be listed in `locks.include`. See "Tigon lock sites" |
 | `[plot]` `layout`, `show`, `scatter`, `max_points`, `variability`, `speedup`, `heatmap`, `heatmap_ref`, `stdev`, `averages` | plotting |
 | `[output]` `log_level` | console log level (`INFO`) |
 
@@ -430,15 +430,18 @@ python3 -m scripts.main 8 5 3 \
 
 **Tigon setup (Linux x86_64 only).** Tigon is a git submodule at `apps/tigon_db_bench/tigon` (pinned commit). Quick start on a fresh Linux machine:
 ```bash
-git clone -b tigon-benchmark-submodule <repo-url> && cd mutex_benchmark
-git submodule update --init apps/tigon_db_bench/tigon
-sudo apt install build-essential cmake meson ninja-build clang python3 \
-  libjemalloc-dev libgoogle-glog-dev libgflags-dev
-meson setup build && meson compile -C build mutex_preload
+git clone --recurse-submodules <repo-url> && cd mutex_benchmark    # -b <branch> for a branch
+sudo apt install build-essential cmake meson ninja-build clang python3 python3-venv \
+  libjemalloc-dev libgoogle-glog-dev libgflags-dev libnuma-dev numactl
+python3 -m venv venv && venv/bin/pip install -r requirements.txt
+meson setup build && meson compile -C build
 ./apps/tigon_db_bench/build.sh      # inits submodule, applies patches, builds bench_ycsb/bench_tpcc
 ```
+(`python -m scripts run` and `suite` also build what a run needs, Tigon included.) The full procedure for the
+CXL host, from setup to the DRAM/CXL matrix, is the "Host session" section of `LOCK_PERFORMANCE_PLAN.md`.
 Our changes to Tigon (the lock sites below, the `cxlalloc` mmap backend) are kept in
-`apps/tigon_db_bench/patches/*.patch` as well as in the pinned fork commit; `build.sh` applies the patch idempotently.
+`apps/tigon_db_bench/patches/*.patch` as well as in the fork; `build.sh` applies, in order, the patches the checkout
+does not hold yet (the pinned fork commit may hold the first ones).
 The patch also selects standalone CXL transport and skips the network round-trip probe. The build is refused on
 non-Linux hosts.
 
@@ -454,11 +457,24 @@ A site that is on uses a pthread mutex, registered with the shim (`mutex_shim_re
 Tigon's original code. The shim claims only registered mutexes (`MUTEX_SHIM_SCOPE=registered`), each when Tigon
 creates it (while loading, for every record and initial node: outside the measured window), sizes each lock for the
 workers plus 2 threads, and adds no fences of its own for locks listed as passed in `inventory/fence_check.toml`.
-The pseudo-lock `uninjected` runs Tigon without the shim (a site that is on is then a glibc mutex), so
-`sites = ["none"]` with `uninjected` is Tigon as written. A lock whose instances share state (class-level
-`static` or `thread_local` members in the inventory facts: `clh`, `cohortMCS`, `mcs_malloc`, `mcs_sleeper`,
-`ring_ticket`, `threadlocal_ticket`) is left out of a Tigon run with
-a warning, recorded in run.json: Tigon needs one independent lock per record and per B+-tree node.
+Two pseudo-locks run Tigon without the shim: `tigon_baseline` with every site off whatever the run's sites (Tigon's
+own synchronization as written: glibc's spinlock for the latch, the optimistic B+-tree with its restart back-off),
+and `uninjected` with the run's sites on (a glibc mutex there). Listed with the other locks, they are measured
+interleaved with them, in the same environment; `plot.speedup = "tigon_baseline"` gives every lock's ratio to the
+baseline. On Linux `system` is the same glibc mutex through the shim, so `system` against `uninjected` is the cost
+of injection itself. A lock whose instances share state (class-level `static` or `thread_local` members in the
+inventory facts: `clh`, `cohortMCS`, `mcs_malloc`, `mcs_sleeper`, `ring_ticket`, `threadlocal_ticket`) is left
+out of a Tigon run with a warning, recorded in run.json: Tigon needs one independent lock per record and per
+B+-tree node. So are the counting-network locks (`bitonic_*`, `periodic_*`) at the `btree` site, where they
+hang intermittently (LOCK_PERFORMANCE_PLAN.md, Findings).
+
+What each point records. Tigon's own summary (commits and aborts per second, the aborts split into no-retry,
+2PL-lock and read-validation; TwoPL is NO_WAIT, so a faster latch can trade commits for aborts), and each site's
+contention over the same measured seconds: latch acquisitions and those that found the latch held; B+-tree write
+locks, reads that found a node write-locked, failed upgrades, restarts. Tigon counts these itself
+(`common/tigon_lock_sites.h`), the same way whether a site is on or off, so `tigon_baseline` and the injected
+locks compare directly; the harness keeps them in run.json (`tigon_stats`) and `tigon_stats.csv` in the run
+folder, beside the shim's own counters (`shim_stats`, injected locks only, loading included).
 
 Notes on what the sites measure. TwoPL is NO_WAIT: a transaction that finds a record 2PL-locked aborts rather
 than waits, so the latch site measures short latch holds (the lock-bit check and a row copy), and collisions on
@@ -467,8 +483,12 @@ validate against it); the injected lock adds the exclusion between writers and e
 Tigon's restart back-off (pauses, `sched_yield`, random sleeps) is reduced to one pause. YCSB's `rmw` updates
 rows in place, so its B+-trees see writes only while loading; TPC-C's NewOrder inserts on every transaction.
 Each transaction picks its partition at random, so fewer partitions (`partition_ratio`) put the same work on
-fewer records and trees. `experiments/suites/tigon_sites.toml` runs each site on its own, both together and
-none, for YCSB (uniform and Zipf 0.99) and TPC-C (one partition per worker and per four).
+fewer records and trees. `experiments/suites/tigon_sites.toml` runs each site on its own and both together, for
+YCSB (uniform and Zipf 0.99) and TPC-C (one partition per worker and per four); `experiments/suites/tigon_cxl.toml`
+is the DRAM/CXL matrix (six workloads, each chosen for one behaviour, explained in the file). A B+-tree node
+removed by a merge is never reclaimed in this Tigon (its epoch-based reclamation is disabled), so a thread waiting
+for a writer always finds a valid mutex; if reclamation is turned back on, the deallocator keeps each node's
+mutex intact for the same reason.
 
 **Tigon database benchmark sweep (injected locks via LD_PRELOAD):**
 ```bash

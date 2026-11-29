@@ -28,13 +28,13 @@ It is updated as the work proceeds; see "Keeping this file current".
 Phases 2–4 were inserted on 2026-11-23 (see the decisions log); the old
 Phases 2–5 are now 5–8.
 
-**Next:** finish Phase 3 on this Mac: the catalog's three fence points per
-lock (the static review), and the user's calls on the 2026-11-29 findings
-(the base class's semaphore and per-instance breach word, three lock
-sources nothing compiles, the `futex` registration). Then agree the Tigon
-plan before the host: a pseudo-lock for Tigon as written in every run, so
-each run carries its own baseline; Tigon's abort counts in run.json; the
-DRAM/CXL matrix suite. Phase 4 is pending. On the CXL host, any time:
+**Next:** on this Mac, the last Phase 3 item: the catalog's three fence
+points per lock (the static review); and the counting-network locks' hang at
+the B+-tree site (Findings). The Tigon plan is built (`tigon_baseline`,
+Tigon's commits, aborts and per-site contention per point, the DRAM/CXL
+matrix `experiments/suites/tigon_cxl.toml`); Tigon's part is in the fork
+(`c52628e`) and the pin. Phase 4 is pending. On the CXL host: the
+"Host session" below, which supersedes this list:
 (1) build, `python -m scripts inventory --no-build` for the Linux x86-64
 facts; (2) the pinning smoke test (`python -m scripts run -o
 capture=throughput -o locks.include=ticket -o sweep.var=threads -o
@@ -45,6 +45,71 @@ seconds=0.5`, then run.json `pinning` and the `cpu_*`/`node_end` columns);
 lock-sites patch), a short check (`python -m scripts run
 experiments/tigon_tpcc.toml -o tigon.sites=latch,btree -o seconds=3 -o
 repetitions=1`, then run.json `shim_stats`), then stage D.
+
+## Host session (the CXL machine)
+
+For whoever works on the Linux CXL host, person or agent. Everything needed
+is in this file and the README; nothing else from earlier sessions carries
+over. Rules: do not change lock code or the Tigon patches without asking the
+user; record every result here (a dated progress-log line, findings with
+evidence) and commit and push to the branch; `data/` is gitignored, so name
+the run folders in the log and copy them back with `rsync` when asked.
+
+1. **Set up.**
+   ```
+   git clone -b investigate/cxl-allocation-placement --recurse-submodules git@github.com:EIRNf/mutex_benchmark.git
+   cd mutex_benchmark
+   sudo apt install build-essential cmake meson ninja-build clang python3 python3-venv \
+     libjemalloc-dev libgoogle-glog-dev libgflags-dev libnuma-dev numactl
+   python3 -m venv venv && venv/bin/pip install -r requirements.txt
+   meson setup build && meson compile -C build
+   ./apps/tigon_db_bench/build.sh build/apps/tigon_db_bench
+   ```
+   `build.sh` must report each `patches/*.patch` as applied or already
+   applied (0001 to 0003).
+2. **Record the host** under Findings: `lscpu`; `numactl --hardware` (the
+   CXL node has memory and no CPUs; note the distances and free memory per
+   node); kernel; CPU governor, turbo and SMT. Which cores are on the socket
+   nearest the CXL device: Tigon pins its threads to cores 0, 1, 2, ... in
+   OS order, so those must be the near cores.
+3. **Tests and facts.** `venv/bin/python -m unittest discover -s tests -p
+   'test_*.py'`; `ninja -C build test`. Then `ninja -C build
+   apps/lock_inventory/lock_inventory` and `venv/bin/python -m scripts
+   inventory --no-build`: commit `inventory/facts/linux-x86_64.csv` and the
+   regenerated table; its Checks must stay empty.
+4. **Fence-free check on x86** (Phase 2 on the host): `scripts/fence_check.sh
+   > fence-x86.txt` (every lock, about 15 minutes). `unfenced_ticket` must fail
+   lock-level; any other failure or hang goes to Findings. Add a
+   `[[checks]]` entry for `linux-x86_64` to `inventory/fence_check.toml`
+   (`passed`, `missing_fences`, `hangs`), as the darwin-arm64 ones are.
+5. **Pinning smoke test** (Phase 0 on the host): `venv/bin/python -m scripts
+   run -o capture=throughput -o locks.include=ticket -o sweep.var=threads -o
+   sweep.start=1 -o sweep.stop=4 -o sweep.step=1 -o workload.pin=compact -o
+   seconds=0.5`; check run.json `pinning` and the CSVs' `cpu_*`/`node_end`.
+6. **Tigon check.** `venv/bin/python -m scripts run experiments/tigon_tpcc.toml
+   -o tigon.sites=latch,btree -o locks.include=ticket,tigon_baseline -o
+   seconds=3 -o repetitions=1 -o sweep.stop=8`. In its run.json: `shim_stats`
+   per point with `claimed_on_first_use` 0, `peak_live_threads` within
+   `max_threads`, `site.latch` and `site.btree` claims above 0 (ticket only);
+   `tigon_stats` per point with `commits_per_s` above 0 and `site_stats`
+   for both locks (the baseline counts too). `tigon_stats.csv` in the run
+   folder.
+7. **The DRAM/CXL matrix** (`experiments/suites/tigon_cxl.toml`; its comments
+   explain each workload). Set its two `node` values and `sweep.stop` for
+   this host, check the CXL node's free memory against the estimate in the
+   file, then screen: `venv/bin/python -m scripts suite
+   experiments/suites/tigon_cxl.toml -o seconds=2 -o repetitions=1`. Look in
+   suite.json and each run.json for failed or hung points (their reasons are
+   recorded), then run the full matrix (about 10 h of benchmark time, more
+   with Tigon's loading). Afterwards: `venv/bin/python -m scripts compare
+   <suite folder>` (DRAM against CXL, per lock), each run's speedup table
+   against `tigon_baseline`, and each run's `tigon_stats.csv`.
+8. **Report** under Findings, per workload and environment: which locks beat
+   `tigon_baseline` at the latch, at the B+-tree and at both; how CXL memory
+   changes that; the abort rates and per-site contention behind it; the
+   injection cost (`system` against `uninjected`); every failure or hang.
+9. Then the remaining host items: the pinned old/new roof check (Phase 0,
+   now also for the Phase 3 locks) and the fence trims (Phase 3).
 
 ## Keeping this file current
 
@@ -364,9 +429,8 @@ elevators; the network locks.
   - Retired as redundant: `mcs_local`, `halfnode`, `hopscotch_local` (all
     three failed fence-free and shared state between instances). Sources,
     registry, catalog and sets updated; `HARDWARE_CXL_SET` takes `mcs`.
-  - The commented-out `futex` include is removed. The `-Dinc_futex`
-    registry entry still names `FutexLock`, which nothing includes, so that
-    build fails as before (user to decide: retire `futex`, or include it).
+  - The commented-out `futex` include is removed, and `futex` retired
+    (2026-11-29, user): source, registry, conditional-lock list, catalog.
   - `name()` matches the registered name for every lock except the four
     aliases, which are the same class as another name and report it
     (`bakery_nonatomic`, `dijkstra_nonatomic`, `lw_bitonic_bakery`,
@@ -384,13 +448,18 @@ elevators; the network locks.
   `yang_sleeper`). Until then they keep their semaphores; three of them fail
   the fence-free check, and the Tigon harness keeps the shim's fences on them.
 
-**Found 2026-11-29, for the user to decide:** (1) every `SoftwareMutex`
-carries a `std::binary_semaphore` (used only by `lamport_sleeper` and
-`wait_spin`) and a breach-check word `malloc`'d per instance and never freed
-(used only by the max and grouped benchmarks), which Tigon pays for each of
-its millions of latches; (2) three lock sources nothing compiles:
-`exp_ticket_lock.cpp`, `k42_lock.cpp`, `linear_lamport_elevator.cpp` (a
-pre-consolidation copy).
+- [x] **Base class** (2026-11-29, user's decision): `SoftwareMutex` carries
+      no state. The `std::binary_semaphore` moved into the three locks that
+      sleep on it (`wait_spin`, `lamport_sleeper`, `dijkstra_nonatomic_sleeper`,
+      as a `SleepSlot`); the breach-check word, which every instance
+      `malloc`'d and never freed, is the benchmarks' own `BreachCheck`
+      (`lib/utils/breach_check.hpp`), on its own cache line. Every lock is 32
+      B smaller per instance (`spin` 48 → 16 B; `wf_bitonic_bl` 10.1 → 8.3 KB
+      at 32 threads). Old/new, same session, arm64: 0.95–1.10× at 1–8
+      threads (noise), `spin` 1.06–1.10× at 2–8 threads (its breach word no
+      longer shares a heap cache line with it, plausibly).
+- [x] **Dead sources removed** (2026-11-29, user): `exp_ticket_lock.cpp`,
+      `k42_lock.cpp`, `linear_lamport_elevator.cpp`, which nothing compiled.
 
 ### Tracked source notes
 
@@ -592,6 +661,28 @@ uninjected. Each point's run.json entry has the shim's counters per site
   injected: Tigon's lock-free machinery (epoch reclamation, the CXL ring
   buffers, executor counters), the CXL B+-tree (`btree_olc_cxl`, Pasha
   protocols), and `std::mutex` users (thread pool, WAL; off the default path).
+- **No B+-tree node is ever reclaimed in Tigon (2026-11-29).** Its
+  epoch-based reclamation is disabled: `addRetiredNode` is a no-op ("EBR is
+  kind of disabled now", `common/btree_olc/EBR.h`), so a node removed by a
+  merge is leaked, never filled with 0xff. The race flagged on 2026-11-28 (a
+  thread waiting for a writer in the mutex of a node deallocated meanwhile)
+  therefore cannot happen in this Tigon; counted in the stress test with
+  deletes: 0 nodes deallocated. If reclamation is turned back on, the
+  deallocator now keeps each node's mutex intact (patch 0003), so the waiter
+  still finds a valid, unlocked mutex.
+- **The counting-network locks hang at the B+-tree site (2026-11-29).**
+  `bitonic_*` and `periodic_*` (BitonicCountingLock, PeriodicCountingLock)
+  hang intermittently in the stress test with deletes: `bitonic_cas` 1 in 5
+  runs with the B+-tree site alone, `bitonic_cas`, `bitonic_bakery`,
+  `bitonic_bl`, `periodic_lamport` seen. Sampled: every thread waits inside
+  `BitonicCountingLock::lock` for its grant, readers waiting for a writer
+  and merges taking their next node. Never with the latch site alone. With
+  the reader wait removed (readers restart instead of taking and releasing
+  the node's lock) 16 of 16 runs passed; every other lock family passes with
+  it. A liveness problem in those locks under bursts of lock and immediate
+  unlock on an otherwise idle instance, most likely; not reproduced by the
+  max benchmark, where every thread hammers one lock. The harness leaves
+  them out at the B+-tree site; none is in the CXL matrix. To investigate.
 - **Tigon's B+-tree read its version word relaxed (2026-11-28).**
   `readLockOrRestart` and `iteratorEnter` loaded the optimistic version with
   `memory_order_relaxed`, so the node reads validated against it could be
@@ -785,3 +876,19 @@ uninjected. Each point's run.json entry has the shim's counters per site
   stale comments; the `futex` comment removed; inventory facts regenerated
   for darwin-arm64 and darwin-x86_64 (Checks empty); `inventory/fence_check.toml`
   records the re-check; 118 Python tests and the smoke test (90/90) pass.
+- **2026-11-29:** Phase 3 fixes committed as `aa0b1b7` (user's go-ahead).
+  Then (uncommitted): `SoftwareMutex` without state (`SleepSlot`,
+  `BreachCheck`); `exp_ticket_lock.cpp`, `k42_lock.cpp`,
+  `linear_lamport_elevator.cpp` removed; `futex` retired; the
+  `tigon_baseline` pseudo-lock; Tigon's per-site contention counters and
+  the B+-tree deallocator guard (Tigon patch 0003); `scripts/tigon_stats.py`
+  (commits, aborts by cause, per-site contention per point: run.json
+  `tigon_stats`, `tigon_stats.csv`); the network locks left out at the
+  B+-tree site; `experiments/suites/tigon_cxl.toml`; `scripts/fence_check.sh`;
+  the host session section; inventory regenerated (Checks empty). 124 Python
+  tests, 10 C++ tests and the smoke test (90/90) pass; the stress test with
+  deletes passed for 77 of 80 locks (the 3 hangs are network locks).
+- **2026-11-29:** committed (user's go-ahead): Tigon `c52628e` (site
+  counters, deallocator guard) pushed to EIRNf/tigon `master`, pinned with
+  patch 0003 in `03fb1cc`; the rest in the commit after it; the branch
+  pushed to `origin` (EIRNf/mutex_benchmark).

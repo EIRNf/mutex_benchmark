@@ -106,6 +106,20 @@ def _instance_state(pattern: str = FACTS_GLOB) -> dict[str, dict[str, list[str]]
     return {name: {key: sorted(values) for key, values in entry.items()} for name, entry in state.items()}
 
 
+# The counting-network locks (BitonicCountingLock and PeriodicCountingLock)
+# hang intermittently at the B+-tree site: about 1 run in 5 of the
+# 2026-11-29 stress test (8 threads, inserts then deletes), with every waiter
+# inside the lock waiting for its grant. Only when threads wait for a writer
+# by taking and releasing the node's lock: with that wait removed, 16 of 16
+# runs passed; every other lock family passes with it. Under investigation
+# (LOCK_PERFORMANCE_PLAN.md, Findings).
+BTREE_SITE_HANGS = frozenset(
+    f"{network}_{balancer}"
+    for network in ("bitonic", "periodic")
+    for balancer in ("cas", "bl", "lamport", "bakery", "elevator")
+)
+
+
 def tigon_unusable(lock: str, sites) -> str | None:
     """Why ``lock`` cannot be injected at these Tigon sites, or None if it can.
 
@@ -116,8 +130,13 @@ def tigon_unusable(lock: str, sites) -> str | None:
     not for others (hopscotch_local, retired since, hung at the latch site,
     which is never nested), and the facts cannot tell them apart.
     """
+    if not sites or list(sites) == ["none"]:
+        return None
+    if lock in BTREE_SITE_HANGS and "btree" in sites:
+        return ("it hangs intermittently at the B+-tree site (the counting-network locks, "
+                "2026-11-29 stress test; under investigation)")
     state = _instance_state().get(lock)
-    if state is None or not sites or list(sites) == ["none"]:
+    if state is None:
         return None
     if state["static"]:
         return (f"its state is class-level ({', '.join(state['static'])}): every instance is the "

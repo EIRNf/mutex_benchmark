@@ -94,7 +94,7 @@ def verify_build_matches(build_dir, *, hardware_cxl: bool, mutex_names, placemen
     MUTEX_BENCH_SKIP_BUILD=1, or a suite's shared build): a malloc build
     cannot honor placement = "locks", a hardware_cxl build would place lock
     memory when it should not, and conditionally compiled locks (nsync,
-    boost, umwait, futex) are missing unless the build enabled them.
+    boost, umwait) are missing unless the build enabled them.
     """
     cpp_args = configured_cpp_args(build_dir)
     if cpp_args is None:

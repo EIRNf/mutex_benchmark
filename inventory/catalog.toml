@@ -861,15 +861,6 @@ wait_detail = "LockSpinWait"
 
 # ── Optional builds (registered only with a -Dinc_<name> flag) ───────────────
 
-[futex]
-file = "futex_mutex.cpp"
-family = "system"
-design = "Three-state futex mutex (unlocked, locked, locked with waiters) after Drepper's \"Futexes Are Tricky\"; Linux only."
-ordering = "unfair"
-wait = "block"
-wait_detail = "FUTEX_WAIT / FUTEX_WAKE system calls"
-issues = "Registered under -Dinc_futex, but its #include is commented out in lib/utils/bench_utils.cpp, so that build does not compile."
-
 [boost]
 file = "boost_lock.cpp"
 family = "system"

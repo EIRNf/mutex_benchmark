@@ -1,6 +1,6 @@
 # Where does Tigon's synchronization meet the lock under test? Every workload
-# runs with the lock injected at each site on its own and at both, plus
-# baselines with no lock injected:
+# runs with the lock injected at each site on its own and at both, next to
+# two references that inject nothing (measured in the same run, interleaved):
 #
 #   latch   the per-record latch (TwoPL's TwoPLMetadata): taken around every
 #           read, write and 2PL lock change of a record, never two at once
@@ -8,9 +8,10 @@
 #           thread that finds a node write-locked waits in it; readers stay
 #           optimistic and never touch it
 #
-# "uninjected" runs Tigon without the shim: a site that is on is then a glibc
-# pthread mutex, a site that is off Tigon's own code (sites = ["none"] is
-# Tigon as upstream wrote it, apart from the latches' size).
+# "tigon_baseline" is Tigon's own synchronization as written (every site off,
+# no shim); "uninjected" runs without the shim but with the run's sites on, so
+# those sites are glibc pthread mutexes. For the DRAM/CXL matrix, see
+# tigon_cxl.toml.
 #
 # Contention: each transaction picks its partition at random, so every
 # worker uses every partition's records and B+-tree. partition_ratio sets how
@@ -27,8 +28,9 @@
 #
 # Each run's run.json records the sites, the shim's settings per lock, the
 # locks left out (a lock whose instances share state cannot be Tigon's many
-# latches), and per point the shim's counters per site: latches claimed,
-# acquisitions, acquisitions that found the lock held, busy trylocks.
+# latches), and per point Tigon's commits and aborts by cause and each site's
+# contention over the measured seconds (also as tigon_stats.csv), and the
+# shim's own counters per site.
 
 name = "tigon_sites"
 
@@ -42,25 +44,12 @@ plot        = { layout = "faceted" }
 [[experiments]]
 name  = "ycsb"
 file  = "../tigon_ycsb.toml"
-locks = { include = ["exp_spin", "ticket", "mcs", "cxl_fast_exp", "uninjected"] }
+locks = { include = ["exp_spin", "ticket", "mcs", "cxl_fast_exp", "uninjected", "tigon_baseline"] }
 tigon = { partition_ratio = "quarter" }
 vary  = { "tigon.sites" = [["latch"], ["btree"], ["latch", "btree"]], "tigon.zipf" = [0.0, 0.99] }
 
 [[experiments]]
-name  = "ycsb"
-file  = "../tigon_ycsb.toml"
-locks = { include = ["uninjected"] }
-tigon = { partition_ratio = "quarter" }
-vary  = { "tigon.sites" = [["none"]], "tigon.zipf" = [0.0, 0.99] }
-
-[[experiments]]
 name  = "tpcc"
 file  = "../tigon_tpcc.toml"
-locks = { include = ["exp_spin", "ticket", "mcs", "cxl_fast_exp", "uninjected"] }
+locks = { include = ["exp_spin", "ticket", "mcs", "cxl_fast_exp", "uninjected", "tigon_baseline"] }
 vary  = { "tigon.sites" = [["latch"], ["btree"], ["latch", "btree"]], "tigon.partition_ratio" = ["threads", "quarter"] }
-
-[[experiments]]
-name  = "tpcc"
-file  = "../tigon_tpcc.toml"
-locks = { include = ["uninjected"] }
-vary  = { "tigon.sites" = [["none"]], "tigon.partition_ratio" = ["threads", "quarter"] }

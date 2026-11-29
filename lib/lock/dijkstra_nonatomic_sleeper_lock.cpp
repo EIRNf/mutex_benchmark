@@ -1,7 +1,7 @@
 #include "lock.hpp"
 #include <stdexcept>
 #include "../utils/bench_utils.hpp"
-#include <semaphore>
+#include "sleep_slot.hpp"
 #include <errno.h>
 #include <iostream>
 
@@ -35,7 +35,7 @@ public:
         Fence();
         if (k != thread_id) {
             while (!unlocking[k]) {
-                sleep();
+                sleeper.sleep();
             }
             k = thread_id;
             Fence();
@@ -54,7 +54,7 @@ public:
         unlocking[thread_id] = true;
         c[thread_id] = true;
         Fence(); //this fence might speeds thing up (makes sure they know that it is unlocked before being awoken)
-        wake();
+        sleeper.wake();
     }
     void destroy() override {
         free((void*)unlocking);
@@ -64,6 +64,7 @@ public:
     std::string name() override {return "dijkstra_nonatomic_sleeper";};
 
 private:
+    SleepSlot sleeper;
     volatile bool *unlocking;
     volatile bool *c;
     volatile size_t k;

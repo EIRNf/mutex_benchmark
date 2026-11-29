@@ -52,6 +52,7 @@
 #endif
 
 #include "max_contention_bench.hpp"
+#include "breach_check.hpp"
 #include "bench_utils.hpp"
 #include "bench_harness.hpp"
 #include "bench_cli.hpp"
@@ -90,10 +91,13 @@ struct Work {
     }
 };
 
-// What the critical section touches; one cache line, as before.
+// What the critical section touches: the counter and the last holder on one
+// cache line, the breach check on the next (it was a word inside every lock
+// until 2026-11-29).
 struct alignas(128) SharedState {
     volatile uint64_t counter = 0;   // +1 per critical section
     volatile int last = -1;          // the thread that held the lock last
+    BreachCheck breach;
 };
 
 // One thread's results, on its own cache lines; written once at the end of
@@ -191,7 +195,7 @@ void count_acquisitions(int i, SoftwareMutex* lock, SharedState& shared,
         if (shared.last == i) ++reacquires;
         shared.last = i;
         ++iterations;
-        shared.counter = shared.counter + lock->criticalSection(i, kCsFence);
+        shared.counter = shared.counter + shared.breach.enter(i, kCsFence, lock);
         if constexpr (kAddedWork) critical.run(rng);
         if constexpr (kCsFence) Fence();  // diagnostic: the release a lock should provide
         lock->unlock(i);

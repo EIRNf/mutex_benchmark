@@ -332,7 +332,6 @@ class Constants:
             "nsync",
             "boost",
             "umwait",
-            "futex",
         ]
 
         EXECUTABLE_NAME = "max_contention_bench"

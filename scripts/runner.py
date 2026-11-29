@@ -1,8 +1,8 @@
 # scripts/runner.py
 
 from .logger    import logger
-from .          import shim
-from .config    import UNINJECTED_LOCK
+from .          import shim, tigon_stats
+from .config    import TIGON_BASELINE_LOCK, UNINJECTED_LOCK
 import subprocess
 import os
 import re
@@ -160,6 +160,9 @@ def _tigon_launcher(run, mutex_name, threads, shim_stats_file):
             "-s", "app",
             mutex_name,
         ], []
+    if mutex_name == TIGON_BASELINE_LOCK:
+        # Tigon as written, whatever sites the run injects at.
+        return ["env", "TIGON_LOCK_SITES=none"], ["sites=none (tigon_baseline)", "shim=none"]
     sites = ",".join(run.tigon_sites)
     prefix = ["env", f"TIGON_LOCK_SITES={sites}"]
     if mutex_name == UNINJECTED_LOCK:
@@ -349,8 +352,12 @@ def _parse_tigon_output_to_csv(stdout_bytes, stderr_bytes, threads: int, seconds
     return "".join(lines).encode("utf-8")
 
 
-def _run_command_to_csv(run, command, timeout_s: float, threads: int = 1, seconds: float = 1.0):
+def _run_command_to_csv(run, command, timeout_s: float, threads: int = 1, seconds: float = 1.0,
+                        tigon_summary_file: str | None = None):
     """Run *command* and return its stdout bytes.
+
+    For Tigon, also save its end-of-run summary (commits, aborts, per-site
+    contention; scripts/tigon_stats.py) to *tigon_summary_file* if given.
 
     Raises BenchmarkFailed on non-zero exit.
     Raises subprocess.TimeoutExpired if the process exceeds *timeout_s*.
@@ -390,6 +397,11 @@ def _run_command_to_csv(run, command, timeout_s: float, threads: int = 1, second
         )
 
     if run.bench.startswith("tigon"):
+        if tigon_summary_file:
+            text = (result.stdout + b"\n" + result.stderr).decode("utf-8", errors="replace")
+            summary = tigon_stats.parse(text)
+            if summary:
+                tigon_stats.save(summary, tigon_summary_file)
         return _parse_tigon_output_to_csv(result.stdout, result.stderr, threads, seconds)
     return result.stdout
 
@@ -463,12 +475,18 @@ def _run_point(run, mutex_name, command, data_file_name, timeout, tally, *, thre
     A hang or a failed execution is logged and skipped, so one bad point
     does not cost the rest of the run.
     """
+    summary_file = None
+    if run.bench.startswith("tigon"):
+        summary_file = tigon_stats.path(run.logs_folder, data_file_name)
+        if os.path.exists(summary_file):
+            os.remove(summary_file)
     try:
         csv_data = _run_command_to_csv(
             run,
             command, timeout,
             threads=threads,
             seconds=run.bench_n_seconds,
+            tigon_summary_file=summary_file,
         )
     except subprocess.TimeoutExpired:
         logger.warning(

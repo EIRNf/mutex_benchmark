@@ -232,10 +232,10 @@ class BuildVerificationTests(unittest.TestCase):
 
     def test_build_must_include_conditionally_compiled_locks(self):
         with tempfile.TemporaryDirectory() as tmp:
-            build_dir = self.build_dir(tmp, ["-std=c++20", "-Dinc_futex"])
-            verify_build_matches(build_dir, hardware_cxl=False, mutex_names=["spin", "futex"])
+            build_dir = self.build_dir(tmp, ["-std=c++20", "-Dinc_umwait"])
+            verify_build_matches(build_dir, hardware_cxl=False, mutex_names=["spin", "umwait"])
             with self.assertRaisesRegex(RuntimeError, "built without -Dinc_boost"):
-                verify_build_matches(build_dir, hardware_cxl=False, mutex_names=["futex", "boost"])
+                verify_build_matches(build_dir, hardware_cxl=False, mutex_names=["umwait", "boost"])
 
     def test_unconfigured_build_is_an_error(self):
         with tempfile.TemporaryDirectory() as tmp:

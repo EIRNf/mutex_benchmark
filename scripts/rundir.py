@@ -28,9 +28,9 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 
-from . import shim
+from . import shim, tigon_stats
 from .logger import logger
-from .config import CONFIG_FILE, UNINJECTED_LOCK, RECORD_FILE, run_work_tag, to_toml
+from .config import CONFIG_FILE, RECORD_FILE, TIGON_BASELINE_LOCK, UNINJECTED_LOCK, run_work_tag, to_toml
 from .runner import failure_note_path, get_data_file_name, placement_tag
 
 _MAX_LISTED_MISSING = 50
@@ -167,7 +167,10 @@ def tigon_injection_record(run) -> dict | None:
     locks = {}
     for lock in run.mutex_names:
         if lock == UNINJECTED_LOCK:
-            locks[lock] = {"injected": False}
+            locks[lock] = {"injected": False, "sites": list(run.tigon_sites)}
+            continue
+        if lock == TIGON_BASELINE_LOCK:
+            locks[lock] = {"injected": False, "sites": ["none"]}
             continue
         locks[lock] = {
             "injected": True,
@@ -267,10 +270,21 @@ class RunRecord:
         self.data["data_points"] = data_point_summary(self._run)
         if self._cfg.is_tigon:
             # Per point (by data file): claims and acquisitions per site, how
-            # many acquisitions found the lock held, the shim's settings.
+            # many acquisitions found the lock held, the shim's settings. From
+            # the shim, so for injected locks only, and loading included.
             stats = shim.collect_stats(self._run.logs_folder)
             if stats:
                 self.data["shim_stats"] = stats
+            # Per point: Tigon's commits and aborts by cause, and each site's
+            # contention, over the measured seconds, for every lock including
+            # the pseudo-locks (scripts/tigon_stats.py). Also as a table.
+            summaries = tigon_stats.collect(self._run.logs_folder)
+            if summaries:
+                self.data["tigon_stats"] = summaries
+                if self.run_dir:
+                    table = os.path.join(self.run_dir, tigon_stats.CSV_FILE)
+                    tigon_stats.write_csv(table, summaries, stats)
+                    self.data["tigon_stats_table"] = table
         self._write()
 
     def _write(self):

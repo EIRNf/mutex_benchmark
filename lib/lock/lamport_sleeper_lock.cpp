@@ -1,4 +1,5 @@
 #include "lock.hpp"
+#include "sleep_slot.hpp"
 #include <stdexcept>
 #include <iostream>
 
@@ -20,7 +21,7 @@ public:
 
         if (*y!=0){
             b[thread_id] = false; //no longer going for the lock
-            while (*y!=0){sleep();} //wait for whoever was trying to get it to get it
+            while (*y!=0){sleeper.sleep();} //wait for whoever was trying to get it to get it
             goto start; //restart
         }
 
@@ -32,7 +33,7 @@ public:
             for (int j=0; j<(int)num_threads; j++){while(b[j]){}} //wait for contention to go down
             Fence();
             if (*y!=thread_id+1){ //while waiting, someone messed with second confirmation
-                while(*y!=0){sleep();} //wait for the person to unlock
+                while(*y!=0){sleeper.sleep();} //wait for the person to unlock
                 goto start;
             }
         }
@@ -43,7 +44,7 @@ public:
         Fence();
         b[thread_id] = false;
 
-        wake();
+        sleeper.wake();
     }
 
     void destroy() override {
@@ -57,6 +58,7 @@ private:
     volatile bool* b;
     volatile size_t *x;
     volatile size_t *y;
+    SleepSlot sleeper;
 
     size_t num_threads;
 };

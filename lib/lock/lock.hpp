@@ -9,7 +9,7 @@
 #include <vector>
 #include <sched.h>
 #include <sanitizer/tsan_interface.h>
-#include <semaphore>
+#include <string>
 
 // ─── Fences ──────────────────────────────────────────────────────────────────
 // A lock built from plain loads and stores (no atomic read-modify-write)
@@ -122,33 +122,10 @@ public:
     // Cleanup any resources used by the mutex
     virtual void destroy() = 0;
 
-    // Breach check: write our id, then read it back 100 times; another thread
-    // in the critical section at the same time overwrites it. `fence` adds a
-    // full fence after the write. Leave it off when testing a lock's own
-    // ordering: the fence also orders the lock's final read before the
-    // critical section's accesses, so it hides a missing acquire fence.
-    int criticalSection(size_t thread_id, bool fence = true) {
-        *currentId=thread_id;
-        if (fence) Fence();
-        for (int i=0; i<100; i++){
-            if (*currentId!= thread_id){
-                throw std::runtime_error(name() + " was breached");
-            }
-        }
-        return 1;
-    }
-
-    void sleep() {
-        sleeper.acquire();
-    }
-
-    void wake(){
-        if(!sleeper.try_acquire()){
-        }
-            sleeper.release();
-    }
-
-    std::binary_semaphore sleeper{0};
+    // The benchmark's breach check lives with the benchmark (BreachCheck,
+    // lib/utils/breach_check.hpp), and a lock that sleeps keeps its own
+    // SleepSlot (sleep_slot.hpp): the base class carries no state, so a lock
+    // instance costs only what its design needs.
     virtual std::string name() =0;
 
     inline void spin_delay_sched_yield() {
@@ -171,10 +148,6 @@ public:
         }
         attempts++;
     }
-
-private:
-    volatile unsigned int* currentId= (volatile unsigned int* )malloc(sizeof(unsigned int *));
-
 };
 
 #endif // LOCK_LOCK_HPP

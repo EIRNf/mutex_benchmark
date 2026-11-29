@@ -2,7 +2,7 @@
 #include <atomic>
 #include <time.h>
 #include <stdexcept>
-#include <semaphore>
+#include "sleep_slot.hpp"
 #include <iostream>
 #include "../utils/bench_utils.hpp"
 
@@ -17,14 +17,14 @@ public:
 
         while (true) {
             if (std::atomic_flag_test_and_set_explicit(&lock_, std::memory_order_acquire)) {
-                sleep();
+                sleeper.sleep();
             } else{break;}
         }
     }
     void unlock(size_t thread_id) override {
         (void)thread_id; // This parameter is not used in this implementation
         std::atomic_flag_clear_explicit(&lock_, std::memory_order_release);
-        wake();
+        sleeper.wake();
 
     }
     void destroy() override {}
@@ -34,5 +34,6 @@ public:
     }
 private:
     volatile std::atomic_flag lock_ = ATOMIC_FLAG_INIT;
+    SleepSlot sleeper;
     size_t num_threads;
 };

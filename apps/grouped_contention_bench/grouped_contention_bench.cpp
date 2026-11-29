@@ -11,6 +11,8 @@
 #include <stdlib.h>
 
 #include "lock.hpp"
+#include "breach_check.hpp"
+#include <memory>
 
 int grouped_contention_bench(int num_threads, double run_time, int num_groups, bool csv, bool rusage, SoftwareMutex* lock) {
 
@@ -25,6 +27,7 @@ int grouped_contention_bench(int num_threads, double run_time, int num_groups, b
 
     // Initialize the lock
     lock->init(num_threads);
+    auto breach = std::make_unique<BreachCheck>();
 
     // Create a flag to signal the threads to start
     std::shared_ptr<std::atomic<bool>*> start_flags = std::make_shared<std::atomic<bool>*>((std::atomic<bool>*) malloc(sizeof(std::atomic<bool>*) * num_groups));
@@ -63,7 +66,7 @@ int grouped_contention_bench(int num_threads, double run_time, int num_groups, b
                     // Perform the locking operations
                     thread_args[i].lock->lock(thread_args[i].thread_id);
                     thread_args[i].stats.num_iterations++;
-                    lock->criticalSection(i);
+                    breach->enter(i, true, lock);
                     thread_args[i].lock->unlock(thread_args[i].thread_id);
 
                 }

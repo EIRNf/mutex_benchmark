@@ -344,9 +344,6 @@ static const std::unordered_map<std::string, std::function<SoftwareMutex*()>> kM
     {"wf_periodic_bakery", MK(WFPeriodicBakeryLock)},
     {"skew_bitonic_cas", MK(SkewBitonicCASLock)},
     {"skew_periodic_cas", MK(SkewPeriodicCASLock)},
-#ifdef inc_futex
-    {"futex", MK(FutexLock)},
-#endif
 #ifdef inc_boost
     {"boost", MK(BoostMutex)},
 #endif

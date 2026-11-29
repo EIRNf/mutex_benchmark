@@ -1,0 +1,154 @@
+# Tigon on DRAM and on CXL memory, with the lock under test injected at the
+# record latch, at the B+-tree node latch, and at both, against Tigon's own
+# synchronization in the same environment.
+#
+#   python -m scripts suite experiments/suites/tigon_cxl.toml --list
+#   python -m scripts suite experiments/suites/tigon_cxl.toml -o seconds=2 -o repetitions=1   # screen first
+#   python -m scripts suite experiments/suites/tigon_cxl.toml
+#   python -m scripts suite --resume data/suites/<timestamp>-tigon_cxl
+#   python -m scripts compare data/suites/<timestamp>-tigon_cxl                          # DRAM vs CXL, per lock
+#
+# 36 runs (6 workloads x 3 site sets x 2 environments), 11 locks, 5 thread
+# counts, 3 repetitions of 5 s (4 s measured after Tigon's 1 s warmup): about
+# 10 h of benchmark time, more in practice because Tigon loads its database
+# before every point. The screen above takes about a fifth of that.
+#
+# BEFORE RUNNING, on the host (see LOCK_PERFORMANCE_PLAN.md, "Host session"):
+#   - Node numbers: `numactl --hardware`. DRAM is usually node 0; the CXL
+#     expander is the node with memory and no CPUs. Edit the two `node` values.
+#   - Cores: Tigon pins its own threads to cores 0, 1, 2, ... in OS order
+#     (dispatcher first, then the workers). Those cores must sit on the socket
+#     nearest both the DRAM node and the CXL device (`lscpu`, the distances in
+#     `numactl --hardware`), and `sweep.stop` must not exceed them.
+#   - Memory: every record gets its own lock, claimed when Tigon loads. The
+#     largest run here (TPC-C, 8 warehouses, about 0.6M latched records each)
+#     holds about 5M locks: about 0.5 GiB with ticket, 11 GiB with bakery or
+#     mcs (inventory `bytes_32`, plus ~128 B of shim wrapper each), all on the
+#     CXL node in the cxl environment. Check its free memory.
+#
+# ── The comparison, in every run ─────────────────────────────────────────────
+# Each run lists three references next to the locks under test; the runner
+# interleaves every lock within each repetition, so they share the session:
+#   tigon_baseline  Tigon as written (every site off, no shim): glibc's
+#                   spinlock for the latch, the optimistic B+-tree with its
+#                   restart back-off. The baseline every lock is measured
+#                   against (plot.speedup below).
+#   uninjected      the run's sites on, no shim: a glibc pthread mutex there.
+#                   What a standard OS mutex does at the same site.
+#   system          the same glibc mutex, through the shim: system / uninjected
+#                   is the cost of injection itself.
+# Hardware locks (the `tigon` set: exp_spin, ticket, mcs, cxl_fast_exp) and
+# software locks (plain loads and stores with fences, fence-verified, small
+# enough per instance to give every record one): bakery (FIFO, 2 KB at 32
+# threads), burns_lamport (one flag per thread, 113 B), szymanski (linear
+# waiting, 192 B), linear_bl_elevator (grants in turn, 2.3 KB).
+#
+# Per point, run.json and tigon_stats.csv record commits and aborts by cause
+# (TwoPL is NO_WAIT: a faster latch can trade commits for aborts, so read
+# throughput with the abort rate) and each site's contention over the
+# measured seconds: latch acquisitions and how many found the latch held,
+# B+-tree write locks, waits for a write-locked node, failed upgrades and
+# restarts. They are counted the same way for tigon_baseline as for the
+# injected locks.
+#
+# ── Environments ─────────────────────────────────────────────────────────────
+# The whole process is bound to one node in each (memory.placement =
+# "process"): Tigon's data, Tigon's own latches inside its records, and the
+# injected locks' state all live in the same memory, so the baseline and the
+# injected locks are compared on equal terms. (Only the locks on CXL,
+# placement = "locks", would leave the baseline's latches in DRAM.)
+
+name = "tigon_cxl"
+
+[defaults]
+capture     = "throughput"
+seconds     = 5
+repetitions = 3
+sweep       = { var = "threads", start = 4, stop = 32, step = 7 }   # 4, 11, 18, 25, 32: set from the host's cores
+locks       = { include = [
+    "tigon_baseline", "uninjected", "system",
+    "exp_spin", "ticket", "mcs", "cxl_fast_exp",
+    "bakery", "burns_lamport", "szymanski", "linear_bl_elevator",
+] }
+plot        = { layout = "faceted", speedup = "tigon_baseline" }
+
+[[environments]]
+name   = "dram"
+memory = { placement = "process", node = 0 }
+
+[[environments]]
+name   = "cxl"
+memory = { placement = "process", node = 1 }   # this host's CXL node
+
+# ── Workloads ────────────────────────────────────────────────────────────────
+# Six, each chosen to expose one behaviour. Every one runs with the lock at the
+# latch only, at the B+-tree only, and at both (vary), in both environments.
+
+# 1. YCSB uniform: the cost of an uncontended lock.
+#    rmw, uniform keys, one partition per worker: 10 keys per transaction over
+#    1.6M records at 32 workers, so two workers almost never want the same
+#    latch at once. Throughput then measures a lock's fast path (its
+#    instructions and its memory accesses); on CXL, the latency of the lock's
+#    own memory on every acquire and release. 50,000 keys per partition keep
+#    the lock memory bounded; the B+-tree only serves lookups here.
+[[experiments]]
+name  = "ycsb-uniform"
+bench = "tigon_ycsb"
+tigon = { query = "rmw", zipf = 0.0, partition_ratio = "threads", keys = 50000 }
+vary  = { "tigon.sites" = [["latch"], ["btree"], ["latch", "btree"]] }
+
+# 2. YCSB hot records: handoff under contention.
+#    rmw, Zipf 0.99, half the operations updates, one partition per four
+#    workers: a few records take most accesses, so many workers queue on the
+#    same latches. Shows a lock's handoff speed and fairness (FIFO locks
+#    against test-and-set), and how latch speed moves the abort rate, since a
+#    transaction that finds a hot record 2PL-locked aborts.
+[[experiments]]
+name  = "ycsb-hot"
+bench = "tigon_ycsb"
+tigon = { query = "rmw", zipf = 0.99, read_write_ratio = 50, partition_ratio = "quarter" }
+vary  = { "tigon.sites" = [["latch"], ["btree"], ["latch", "btree"]] }
+
+# 3. YCSB index churn: B+-tree writers and scans.
+#    mixed = 80% scans of 10 keys, 10% inserts, 10% deletes: deletes make the
+#    holes inserts fill, so leaves are written, split and merged all the time
+#    while scans walk them. The workload for the btree site in YCSB (rmw never
+#    writes the tree, and insert alone finds no hole in a full table).
+[[experiments]]
+name  = "ycsb-index"
+bench = "tigon_ycsb"
+tigon = { query = "mixed", partition_ratio = "quarter" }
+vary  = { "tigon.sites" = [["latch"], ["btree"], ["latch", "btree"]] }
+
+# 4. TPC-C NewOrder: both sites hot at once.
+#    Every NewOrder inserts an order, a new-order row and 5-15 order lines,
+#    always at the right edge of its district's B+-trees (one leaf takes every
+#    insert), and updates its district's next order id (one latch per
+#    district). With one warehouse per four workers, writers meet on both.
+[[experiments]]
+name  = "tpcc-neworder"
+bench = "tigon_tpcc"
+tigon = { query = "neworder", partition_ratio = "quarter" }
+vary  = { "tigon.sites" = [["latch"], ["btree"], ["latch", "btree"]] }
+
+# 5. TPC-C Payment: the single hottest latch.
+#    Every Payment updates its warehouse's year-to-date total (one record per
+#    warehouse), its district's and a customer's, and inserts a history row.
+#    The warehouse latch is the most contended lock in either benchmark:
+#    queueing on one latch, with little B+-tree work.
+[[experiments]]
+name  = "tpcc-payment"
+bench = "tigon_tpcc"
+tigon = { query = "payment", partition_ratio = "quarter" }
+vary  = { "tigon.sites" = [["latch"], ["btree"], ["latch", "btree"]] }
+
+# 6. TPC-C standard mix: the reference workload.
+#    NewOrder 45%, Payment 43%, OrderStatus, Delivery, StockLevel 4% each:
+#    hot latches, right-edge inserts, Delivery's deletes and StockLevel's
+#    scans together, as the benchmark defines them. One warehouse per four
+#    workers, like the others, to keep the lock memory within reach.
+[[experiments]]
+name  = "tpcc-mixed"
+bench = "tigon_tpcc"
+tigon = { query = "mixed", partition_ratio = "quarter" }
+vary  = { "tigon.sites" = [["latch"], ["btree"], ["latch", "btree"]] }

@@ -216,11 +216,11 @@ class ShippedSuiteTests(unittest.TestCase):
 
 class PlanTests(unittest.TestCase):
     def test_one_build_per_folder_covers_every_lock_and_app(self):
-        s = suite(SUITE.replace('include = ["spin", "ticket"]', 'include = ["spin", "futex"]'))
+        s = suite(SUITE.replace('include = ["spin", "ticket"]', 'include = ["spin", "umwait"]'))
         plans = {plan.dir: plan for plan in plan_builds(s.runs)}
         self.assertEqual(set(plans), {"build", "build-hardware_cxl"})
         self.assertTrue(plans["build-hardware_cxl"].hardware_cxl)
-        self.assertIn("futex", plans["build"].mutex_names)
+        self.assertIn("umwait", plans["build"].mutex_names)
         self.assertFalse(plans["build"].tigon)
 
     def test_listing_counts_executions_and_time(self):
