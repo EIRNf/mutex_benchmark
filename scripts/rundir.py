@@ -10,8 +10,10 @@ Every run writes two files beside its data:
                interrupted), timing, the command, git and host details, the
                resolved lock list, the build's configured compiler flags, the
                max benchmark's workload (added work, warmup, pinning with the
-               CPU order and topology), and how many of the expected data
-               points were written, with the reason each missing one failed.
+               CPU order and topology), Tigon's lock injection (sites, the
+               shim's settings per lock, and each point's shim counters),
+               and how many of the expected data points were written, with
+               the reason each missing one failed.
 """
 
 from __future__ import annotations
@@ -26,7 +28,9 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 
-from .config import CONFIG_FILE, RECORD_FILE, run_work_tag, to_toml
+from . import shim
+from .logger import logger
+from .config import CONFIG_FILE, UNINJECTED_LOCK, RECORD_FILE, run_work_tag, to_toml
 from .runner import failure_note_path, get_data_file_name, placement_tag
 
 _MAX_LISTED_MISSING = 50
@@ -155,6 +159,34 @@ def workload_record(run) -> dict | None:
     return record
 
 
+def tigon_injection_record(run) -> dict | None:
+    """Where Tigon met the lock under test, and the shim's settings for each lock."""
+    if not run.bench.startswith("tigon") or run.tigon_sites is None:
+        return None
+    policy = run.tigon_shim_fence or "auto"
+    locks = {}
+    for lock in run.mutex_names:
+        if lock == UNINJECTED_LOCK:
+            locks[lock] = {"injected": False}
+            continue
+        locks[lock] = {
+            "injected": True,
+            # true: the shim adds a full fence after each acquisition and before
+            # each release, which hides the lock's own missing fences
+            "shim_fence": shim.shim_fence(lock, policy),
+            "fence_check": shim.fence_check(lock),
+        }
+    return {
+        "sites": list(run.tigon_sites),
+        # In the lock selection but left out: they cannot be many independent locks.
+        "refused_locks": dict(run.refused_locks),
+        "shim_scope": "registered",
+        "shim_max_threads": f"threads + {shim.EXTRA_THREADS}",
+        "shim_fence_policy": policy,
+        "locks": locks,
+    }
+
+
 def pinning_record(run) -> dict | None:
     """The CPU order threads are pinned in, and the topology it came from."""
     if run.pin == "none":
@@ -213,6 +245,11 @@ class RunRecord:
             self.data["tigon_submodule"] = git_info("apps/tigon_db_bench/tigon")
             # Tigon's allocator backend; null means unset, which Tigon treats as "mmap".
             self.data["cxlalloc_backend"] = os.environ.get("CXLALLOC_BACKEND") or None
+            injection = tigon_injection_record(self._run)
+            if injection is not None:
+                self.data["tigon_injection"] = injection
+            for lock, reason in self._run.refused_locks.items():
+                logger.warning("Left out of this Tigon run: %s: %s", lock, reason)
         suite = _suite_context()
         if suite is not None:
             self.data["suite"] = suite
@@ -228,6 +265,12 @@ class RunRecord:
         if error is not None:
             self.data["error"] = error
         self.data["data_points"] = data_point_summary(self._run)
+        if self._cfg.is_tigon:
+            # Per point (by data file): claims and acquisitions per site, how
+            # many acquisitions found the lock held, the shim's settings.
+            stats = shim.collect_stats(self._run.logs_folder)
+            if stats:
+                self.data["shim_stats"] = stats
         self._write()
 
     def _write(self):

@@ -1,0 +1,57 @@
+# Which locks keep their critical sections ordered by themselves: the
+# fence-free check of LOCK_PERFORMANCE_PLAN.md (Phases 2 and 3). The max
+# benchmark ran each lock with no fences of its own around the critical
+# section, in lock-level mode (the oracle: it catches missing acquire and
+# release fences that thread-level mode rarely shows), and counted lost
+# updates and hangs.
+#
+# The harness reads this file when it injects a lock into an application
+# through the preload shim (scripts/shim.py): a lock listed under `passed`
+# runs with MUTEX_SHIM_FENCE=0, any other lock, including one that is not
+# listed at all, keeps the shim's full fence after each acquisition and
+# before each release (`tigon.shim_fence = "auto"`).
+#
+# Add a [[checks]] entry for each new sweep (the CXL host's x86-64 sweep is
+# still to do); a lock passes if it passed the newest check that ran it.
+
+[[checks]]
+platform = "darwin-arm64"
+date = "2026-11-23"
+what = """After the Phase 3 consolidation: every registered lock, lock-level and \
+thread-level, 2/4/8 threads, 3 repetitions of 0.3 s; each failure rerun with \
+--cs-fence to tell a missing fence from a protocol bug."""
+passed = [
+    "bakery", "bakery_nonatomic", "bitonic_bakery", "bitonic_bl", "bitonic_cas",
+    "bitonic_elevator", "bitonic_lamport", "bo_bitonic_cas", "bo_periodic_cas",
+    "boulangerie", "burns_lamport", "clh", "cohortMCS", "cohortPTicket", "cohortTAS",
+    "cohortTicket", "cpp_std", "cxl_fast_exp", "dijkstra", "dijkstra_nonatomic",
+    "elevator", "exp_spin", "hard_spin", "hb_bitonic_cas", "hb_periodic_cas", "hclh",
+    "hmcs", "hopscotch", "hopscotch_nca", "knuth", "knuth_sleeper", "lamport",
+    "linear_bl_elevator", "linear_bl_elevator_nca", "linear_cas_elevator",
+    "linear_cas_elevator_nca", "linear_lamport_elevator",
+    "linear_lamport_elevator_nca", "lw_bitonic_bakery", "lw_bitonic_bl",
+    "lw_bitonic_cas", "lw_bitonic_lamport", "lw_periodic_bakery", "lw_periodic_cas",
+    "lw_periodic_lamport", "mcs", "mcs_malloc", "mcs_nca", "mcs_sleeper",
+    "net_elevator", "periodic_bakery", "periodic_bl", "periodic_cas",
+    "periodic_elevator", "periodic_lamport", "peterson", "ring_ticket",
+    "seq_bitonic_cas", "seq_periodic_cas", "skew_bitonic_cas", "skew_periodic_cas",
+    "spin", "system", "szymanski", "ticket", "tree_bl_elevator",
+    "tree_bl_elevator_nca", "tree_cas_elevator", "tree_cas_elevator_nca",
+    "tree_lamport_elevator", "tree_lamport_elevator_nca", "wait_spin",
+    "wf_bitonic_bakery", "wf_bitonic_bl", "wf_bitonic_cas", "wf_bitonic_lamport",
+    "wf_periodic_bakery", "wf_periodic_bl", "wf_periodic_cas", "wf_periodic_lamport",
+    "yang"
+]
+# Lost updates fence-free, none with --cs-fence.
+missing_fences = [
+    "dijkstra_nonatomic_sleeper", "halfnode", "hopscotch_local", "lamport_sleeper",
+    "mcs_local", "yang_sleeper"
+]
+# Hung in at least one run.
+hangs = [
+    "hbo", "lw_periodic_bl", "threadlocal_ticket"
+]
+# Fail (or crawl) by design.
+controls = [
+    "broken", "null", "unfenced_ticket"
+]

@@ -59,6 +59,13 @@ TIGON_YCSB_FIELDS = (
     "cross_partitions", "keys", "zipf",
 )
 TIGON_TPCC_FIELDS = ("neworder_dist", "payment_dist")
+# Tigon's lock-injection sites (apps/tigon_db_bench/tigon/common/tigon_lock_sites.h).
+TIGON_SITES = ("latch", "btree")
+TIGON_SHIM_FENCES = ("auto", "on", "off")
+# Pseudo-lock for the Tigon benches: the shim is not loaded, so each site
+# keeps whatever it is without injection (Tigon's own code for a site that
+# is off, a glibc pthread mutex for a site that is on).
+UNINJECTED_LOCK = "uninjected"
 
 
 class ConfigError(ValueError):
@@ -130,6 +137,16 @@ class Tigon:
     zipf: float | None = None             # YCSB, default 0
     neworder_dist: int | None = None      # TPC-C, default 10
     payment_dist: int | None = None       # TPC-C, default 15
+    # Where the lock is injected: any of "latch" (record latches) and "btree"
+    # (B+-tree node latches), or ["none"]. New runs default to ["latch"].
+    # Runs recorded before 2026-11-28 have no value: latch, claimed on first
+    # use in the shim's app scope, sized for max(128, 4 x threads), with the
+    # shim's fences always on.
+    sites: list[str] | None = None
+    # The shim's full fences around each claimed lock: auto (off for locks
+    # that pass the fence-free check, inventory/fence_check.toml), on, off.
+    # New runs default to auto.
+    shim_fence: str | None = None
 
 
 @dataclass
@@ -507,6 +524,21 @@ def _validate_tigon(cfg: ExperimentConfig):
         _one_of(t.protocol, TIGON_PROTOCOLS, "tigon.protocol")
     if t.partition_ratio is not None:
         _one_of(t.partition_ratio, TIGON_PARTITION_RATIOS, "tigon.partition_ratio")
+    if t.shim_fence is not None:
+        _one_of(t.shim_fence, TIGON_SHIM_FENCES, "tigon.shim_fence")
+    if t.sites is not None:
+        _require(bool(t.sites), '`tigon.sites` must name at least one site, or be ["none"]')
+        for site in t.sites:
+            _require(site in TIGON_SITES or site == "none",
+                     f"`tigon.sites` names {site!r}; choose from {', '.join(TIGON_SITES)}, or none")
+        _require(len(set(t.sites)) == len(t.sites), f"`tigon.sites` names a site twice: {t.sites}")
+        _require("none" not in t.sites or t.sites == ["none"],
+                 '`tigon.sites`: "none" cannot be combined with other sites')
+        if t.sites == ["none"]:
+            names = resolve_lock_names(cfg.locks)
+            _require(names == [UNINJECTED_LOCK],
+                     f'`tigon.sites = ["none"]` injects no lock, so its only lock can be '
+                     f'"{UNINJECTED_LOCK}" (`locks.include = ["{UNINJECTED_LOCK}"]`); got {", ".join(names)}')
     _require(t.partitions is None or t.partitions >= 1, "`tigon.partitions` must be >= 1")
     _require(t.partitions is None or t.partition_ratio is None,
              "`tigon.partitions` and `tigon.partition_ratio` cannot be used together")
@@ -539,7 +571,9 @@ def validate(cfg: ExperimentConfig):
     _require(cfg.threads >= 1, "`threads` must be >= 1")
     _require(cfg.seconds > 0, "`seconds` must be > 0")
     _require(cfg.repetitions >= 1, "`repetitions` must be >= 1")
-    resolve_lock_names(cfg.locks)  # rejects unknown sets
+    lock_names = resolve_lock_names(cfg.locks)  # rejects unknown sets
+    _require(UNINJECTED_LOCK not in lock_names or cfg.bench.startswith("tigon"),
+             f'"{UNINJECTED_LOCK}" (no lock injected) only applies to the Tigon benches')
 
     sweep = cfg.sweep
     if sweep is not None:
@@ -736,22 +770,28 @@ def check_new_run(cfg: ExperimentConfig):
 
 
 def with_run_defaults(cfg: ExperimentConfig) -> ExperimentConfig:
-    """The config a new run records, with max's warmup and pinning made explicit.
+    """The config a new run records, with its defaults made explicit.
 
-    Run folders written before these settings existed have no such keys in
-    their config.toml; leaving them unset there keeps a re-plot from claiming
-    a warmup that never ran.
+    max: warmup, pinning and cs_fence. Tigon: the injection sites and the
+    shim's fence policy. Run folders written before these settings existed
+    have no such keys in their config.toml; leaving them unset there keeps a
+    re-plot from claiming a warmup (or a setting) that never ran.
     """
-    w = cfg.workload
-    if cfg.bench != "max" or (w.warmup is not None and w.pin is not None and w.cs_fence is not None):
-        return cfg
-    cfg = copy.deepcopy(cfg)
-    if cfg.workload.warmup is None:
-        cfg.workload.warmup = DEFAULT_WARMUP_SECONDS
-    if cfg.workload.pin is None:
-        cfg.workload.pin = "none"
-    if cfg.workload.cs_fence is None:
-        cfg.workload.cs_fence = False
+    w, t = cfg.workload, cfg.tigon
+    if cfg.bench == "max" and (w.warmup is None or w.pin is None or w.cs_fence is None):
+        cfg = copy.deepcopy(cfg)
+        if cfg.workload.warmup is None:
+            cfg.workload.warmup = DEFAULT_WARMUP_SECONDS
+        if cfg.workload.pin is None:
+            cfg.workload.pin = "none"
+        if cfg.workload.cs_fence is None:
+            cfg.workload.cs_fence = False
+    if cfg.is_tigon and (t.sites is None or t.shim_fence is None):
+        cfg = copy.deepcopy(cfg)
+        if cfg.tigon.sites is None:
+            cfg.tigon.sites = ["latch"]
+        if cfg.tigon.shim_fence is None:
+            cfg.tigon.shim_fence = "auto"
     return cfg
 
 

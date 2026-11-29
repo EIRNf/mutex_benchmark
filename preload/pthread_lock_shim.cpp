@@ -47,11 +47,23 @@
 //      region - claim only mutexes whose *address* lies in a tracked mmap
 //               region (MAP_SHARED by default, see MUTEX_SHIM_REGION_FLAGS)
 //               or an mbind()-ed range on Linux (NUMA/CXL allocations).
+//      registered - claim only mutexes the target registered (below).
+//
+//  * Registered sites. A target that knows where its synchronization is can
+//    call mutex_shim_register(m, "site") right after pthread_mutex_init
+//    (found with dlsym, so the target runs without the shim too). The shim
+//    claims the mutex then and there, in every scope: the cost of creating
+//    the lock is paid where the target creates its mutex (for a database,
+//    usually while loading, outside the measured window) rather than on its
+//    first acquisition, and without the global claim lock (nothing else can
+//    hold a mutex that is being initialized). Stats are kept per site. Tigon
+//    registers its record latches as "latch" and its B+-tree node latches as
+//    "btree" (apps/tigon_db_bench, common/tigon_lock_sites.h).
 //
 // Environment:
 //   MUTEX_SHIM_LOCK=<name>        lock to inject (required; unset = inert)
 //   MUTEX_SHIM_MAX_THREADS=N      dense-tid pool / SoftwareMutex::init(N)
-//   MUTEX_SHIM_SCOPE=all|app|region
+//   MUTEX_SHIM_SCOPE=all|app|region|registered
 //   MUTEX_SHIM_TARGET_LIBS=a,b    extra text ranges counted as "app"
 //   MUTEX_SHIM_REGION_FLAGS=shared|anon|all
 //   MUTEX_SHIM_STATS=1            dump counters at exit
@@ -59,6 +71,7 @@
 //   MUTEX_SHIM_LOG=1              log each claim/ignore to stderr
 //   MUTEX_SHIM_COND_STRICT=0      LiTL-level condvar handling (see above)
 //   MUTEX_SHIM_STRICT=1           abort instead of degrading on shim errors
+//   MUTEX_SHIM_FENCE=0            no full fences around claimed locks (below)
 //
 // Known limitations (documented in README): pthread_rwlock/barrier/spin pass
 // through untouched; pthread_mutex_timedlock degrades to a blocking lock;
@@ -188,7 +201,17 @@ struct ShimSpinLock {
 
 // ───────────────────────────── configuration ────────────────────────────────
 
-enum class Scope : uint8_t { All, App, Region };
+enum class Scope : uint8_t { All, App, Region, Registered };
+
+const char* scope_name(Scope scope) {
+    switch (scope) {
+        case Scope::All:        return "all";
+        case Scope::App:        return "app";
+        case Scope::Region:     return "region";
+        case Scope::Registered: return "registered";
+    }
+    return "?";
+}
 
 struct Config {
     std::atomic<bool> ready{false};
@@ -228,14 +251,26 @@ thread_local TLState t_state
 
 // ───────────────────────────── stats counters ───────────────────────────────
 
+// Site 0 holds the mutexes nobody registered (claimed on first use).
+constexpr int kMaxSites = 8;
+constexpr size_t kSiteNameLen = 24;
+
 struct alignas(64) ThreadSlot {
     uint64_t acquisitions;
     uint64_t cond_waits;
     uint64_t trylock_busy;
+    // Per site: acquisitions, acquisitions that found the lock held (stats
+    // only; an approximate count of contended acquisitions), busy trylocks.
+    uint64_t site_acquisitions[kMaxSites];
+    uint64_t site_found_held[kMaxSites];
+    uint64_t site_trylock_busy[kMaxSites];
 };
 
 ThreadSlot* g_slots = nullptr;
 std::atomic<uint64_t> g_claimed{0};
+std::atomic<uint64_t> g_claimed_registered{0};
+std::atomic<uint64_t> g_site_claimed[kMaxSites];
+std::atomic<uint64_t> g_unknown_sites{0};
 std::atomic<uint64_t> g_ignored{0};
 std::atomic<uint64_t> g_passthrough{0};
 std::atomic<uint64_t> g_eperm_unlocks{0};
@@ -246,12 +281,15 @@ ShimSpinLock g_tid_lock;
 uint32_t* g_free_tids = nullptr;
 uint32_t g_free_top = 0;
 std::atomic<uint32_t> g_tids_created{0};
+uint32_t g_live_tids = 0;   // guarded by g_tid_lock
+uint32_t g_peak_live_tids = 0;
 pthread_key_t g_tid_key;
 
 void tid_key_dtor(void* p) {
     uint32_t tid = (uint32_t)(uintptr_t)p - 1;
     g_tid_lock.lock();
     g_free_tids[g_free_top++] = tid;
+    g_live_tids--;
     g_tid_lock.unlock();
     t_state.tid_plus1 = 0;
 }
@@ -267,6 +305,8 @@ uint32_t acquire_tid_slow() {
     uint32_t tid = UINT32_MAX;
     g_tid_lock.lock();
     if (g_free_top > 0) tid = g_free_tids[--g_free_top];
+    // Threads holding an id at once: what MUTEX_SHIM_MAX_THREADS must cover.
+    if (++g_live_tids > g_peak_live_tids) g_peak_live_tids = g_live_tids;
     g_tid_lock.unlock();
     if (tid == UINT32_MAX) {
         uint32_t n = g_tids_created.fetch_add(1, std::memory_order_relaxed);
@@ -542,9 +582,43 @@ struct ShimMutex {
     SoftwareMutex* impl = nullptr;
     std::atomic<uint32_t> owner_plus1{0}; // dense tid + 1; 0 = unowned
     uint32_t depth = 0;                   // recursion depth, owner-only
+    uint32_t site = 0;                    // registered site; 0 = none
     uint64_t acquisitions = 0;            // updated while holding the lock
     pthread_mutex_t shadow;               // real mutex for the condvar protocol
 };
+
+// ───────────────────────────── registered sites ─────────────────────────────
+
+ShimSpinLock g_site_lock;
+char g_site_names[kMaxSites][kSiteNameLen] = {"unregistered"};
+std::atomic<int> g_nsites{1};
+
+// The index of a site name, added on first use; 0 when the table is full.
+uint32_t site_index(const char* name) {
+    if (name == nullptr || *name == 0) return 0;
+    int n = g_nsites.load(std::memory_order_acquire);
+    for (int i = 1; i < n; i++) {
+        if (strncmp(g_site_names[i], name, kSiteNameLen - 1) == 0) return (uint32_t)i;
+    }
+    g_site_lock.lock();
+    n = g_nsites.load(std::memory_order_relaxed);
+    for (int i = 1; i < n; i++) {
+        if (strncmp(g_site_names[i], name, kSiteNameLen - 1) == 0) {
+            g_site_lock.unlock();
+            return (uint32_t)i;
+        }
+    }
+    uint32_t index = 0;
+    if (n < kMaxSites) {
+        strncpy(g_site_names[n], name, kSiteNameLen - 1);
+        g_nsites.store(n + 1, std::memory_order_release);
+        index = (uint32_t)n;
+    } else {
+        g_unknown_sites.fetch_add(1, std::memory_order_relaxed);
+    }
+    g_site_lock.unlock();
+    return index;
+}
 
 inline ShimMutex* lookup(pthread_mutex_t* m) {
     if (((uintptr_t)m & 7) != 0) return nullptr;
@@ -562,6 +636,31 @@ void disable_claims(const char* why) {
     shim_msg("mutex_shim: WARNING: %s — no further mutexes will be claimed; "
              "the target now runs (partly) on real pthread mutexes.\n", why);
     if (g_cfg.strict) shim_fatal(why);
+}
+
+// Build the wrapper and its lock and write the claim header over `m`.
+// Returns nullptr (and stops further claims) if the lock cannot be built.
+ShimMutex* install_claim(pthread_mutex_t* m, uint32_t site) {
+    SoftwareMutex* impl = get_mutex(g_cfg.lock_name, g_cfg.max_threads);
+    if (impl == nullptr) {
+        disable_claims("MUTEX_SHIM_LOCK did not name a known lock");
+        return nullptr;
+    }
+    impl->init(g_cfg.max_threads);
+    ShimMutex* sm = new ShimMutex();
+    sm->impl = impl;
+    sm->site = site;
+    CALL_REAL(pthread_mutex_init, &sm->shadow, nullptr);
+    ClaimedHeader* h = reinterpret_cast<ClaimedHeader*>(m);
+    h->shim = sm;
+    __atomic_store_n(&h->magic, kClaimMagic, __ATOMIC_RELEASE);
+    g_claimed.fetch_add(1, std::memory_order_relaxed);
+    g_site_claimed[site].fetch_add(1, std::memory_order_relaxed);
+    if (g_cfg.log) shim_msg("mutex_shim: claimed mutex %p (#%llu, site %s)\n",
+                            (void*)m,
+                            (unsigned long long)g_claimed.load(std::memory_order_relaxed),
+                            g_site_names[site]);
+    return sm;
 }
 
 // Claim `m`, i.e. install a ShimMutex over it. Returns nullptr if the mutex
@@ -590,22 +689,7 @@ ShimMutex* try_claim(pthread_mutex_t* m) {
             }
             g_ignored.fetch_add(1, std::memory_order_relaxed);
         } else {
-            SoftwareMutex* impl = get_mutex(g_cfg.lock_name, g_cfg.max_threads);
-            if (impl == nullptr) {
-                disable_claims("MUTEX_SHIM_LOCK did not name a known lock");
-            } else {
-                impl->init(g_cfg.max_threads);
-                ShimMutex* sm = new ShimMutex();
-                sm->impl = impl;
-                CALL_REAL(pthread_mutex_init, &sm->shadow, nullptr);
-                h->shim = sm;
-                __atomic_store_n(&h->magic, kClaimMagic, __ATOMIC_RELEASE);
-                g_claimed.fetch_add(1, std::memory_order_relaxed);
-                if (g_cfg.log) shim_msg("mutex_shim: claimed mutex %p (#%llu)\n",
-                                        (void*)m,
-                                        (unsigned long long)g_claimed.load(std::memory_order_relaxed));
-                result = sm;
-            }
+            result = install_claim(m, 0);
         }
     }
 
@@ -640,14 +724,15 @@ void release_claim(pthread_mutex_t* m, ShimMutex* sm) {
 
 // ───────────────────────── lock/unlock on a claim ───────────────────────────
 
-// The repo's locks were validated under a benchmark whose critical sections
-// call Fence() themselves (criticalSection(), max_contention_bench), so some
-// implementations lean on those fences instead of carrying release/acquire
-// on their handoff path (e.g. MCS hands off through a plain volatile
-// locked-flag: fine on x86/TSO, loses critical-section writes on arm64).
-// Reproduce that discipline here: full fence after acquiring and before
-// releasing. Disable with MUTEX_SHIM_FENCE=0 for locks known to be
-// self-contained.
+// The repo's locks were first validated under a benchmark whose critical
+// sections called Fence() themselves, so some implementations lean on those
+// fences instead of carrying acquire and release on their handoff path
+// (e.g. mcs_local hands off through a plain volatile flag: fine on x86/TSO,
+// loses critical-section writes on arm64). By default the shim reproduces
+// that discipline: a full fence after acquiring and before releasing. Since
+// 2026-11-23 the benchmark's critical section is fence-free and most locks
+// pass without it (inventory/fence_check.toml); the harness runs those with
+// MUTEX_SHIM_FENCE=0, so the shim adds no barrier and hides no fence bug.
 inline void acquire_side_fence() {
     if (g_cfg.fence) std::atomic_thread_fence(std::memory_order_seq_cst);
 }
@@ -655,9 +740,18 @@ inline void release_side_fence() {
     if (g_cfg.fence) std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 
+// Per-thread counters for one acquisition of `sm`.
+inline void count_acquisition(ShimMutex* sm, uint32_t me, bool found_held) {
+    ThreadSlot& slot = g_slots[me - 1];
+    slot.acquisitions++;
+    slot.site_acquisitions[sm->site]++;
+    if (found_held) slot.site_found_held[sm->site]++;
+}
+
 int shim_lock_acquire(ShimMutex* sm) {
     uint32_t me = my_tid() + 1;
-    if (sm->owner_plus1.load(std::memory_order_relaxed) == me) {
+    uint32_t owner = sm->owner_plus1.load(std::memory_order_relaxed);
+    if (owner == me) {
         sm->depth++; // recursion emulation
         return 0;
     }
@@ -668,7 +762,7 @@ int shim_lock_acquire(ShimMutex* sm) {
     sm->owner_plus1.store(me, std::memory_order_relaxed);
     sm->depth = 1;
     sm->acquisitions++;
-    g_slots[me - 1].acquisitions++;
+    count_acquisition(sm, me, owner != 0);
     return 0;
 }
 
@@ -681,6 +775,7 @@ int shim_trylock(ShimMutex* sm) {
     }
     if (cur != 0) {
         g_slots[me - 1].trylock_busy++;
+        g_slots[me - 1].site_trylock_busy[sm->site]++;
         return EBUSY;
     }
     // Observed free: acquire. Under a race this can block briefly — the
@@ -692,7 +787,7 @@ int shim_trylock(ShimMutex* sm) {
     sm->owner_plus1.store(me, std::memory_order_relaxed);
     sm->depth = 1;
     sm->acquisitions++;
-    g_slots[me - 1].acquisitions++;
+    count_acquisition(sm, me, false);
     return 0;
 }
 
@@ -731,11 +826,27 @@ inline void count_passthrough() {
 
 bool filter_claimable(pthread_mutex_t* m, const void* caller) {
     switch (g_cfg.scope) {
-        case Scope::All:    return true;
-        case Scope::App:    return ip_in_app(caller);
-        case Scope::Region: return addr_in_region(m);
+        case Scope::All:        return true;
+        case Scope::App:        return ip_in_app(caller);
+        case Scope::Region:     return addr_in_region(m);
+        case Scope::Registered: return false; // claimed when registered
     }
     return false;
+}
+
+// mutex_shim_register(): claim a mutex the target just initialized and
+// count it under `site`. Not under the global claim lock: a mutex being
+// initialized cannot also be in use, and loading a database registers
+// millions of them from several threads.
+int register_mutex(pthread_mutex_t* m, const char* site) {
+    if (((uintptr_t)m & 7) != 0 || t_state.guard != 0 || !shim_active()) return 0;
+    if (lookup(m) != nullptr) return 0; // already claimed
+    t_state.guard++;
+    uint32_t index = site_index(site);
+    ShimMutex* sm = install_claim(m, index);
+    if (sm != nullptr) g_claimed_registered.fetch_add(1, std::memory_order_relaxed);
+    t_state.guard--;
+    return sm != nullptr ? 1 : 0;
 }
 
 enum class AcqOp { Lock, Try, Timed };
@@ -858,7 +969,7 @@ int hook_cond_wait_common(pthread_cond_t* c, pthread_mutex_t* m,
     sm->owner_plus1.store(me, std::memory_order_relaxed);
     sm->depth = saved_depth;
     sm->acquisitions++;
-    g_slots[me - 1].acquisitions++;
+    count_acquisition(sm, me, false);
     g_slots[me - 1].cond_waits++;
     return rc;
 }
@@ -961,6 +1072,7 @@ void shim_init() {
     if (sc != nullptr) {
         if (strcmp(sc, "app") == 0) g_cfg.scope = Scope::App;
         else if (strcmp(sc, "region") == 0) g_cfg.scope = Scope::Region;
+        else if (strcmp(sc, "registered") == 0) g_cfg.scope = Scope::Registered;
         else g_cfg.scope = Scope::All;
     }
     const char* rf = getenv("MUTEX_SHIM_REGION_FLAGS");
@@ -993,9 +1105,9 @@ void shim_init() {
     g_cfg.ready.store(true, std::memory_order_release);
 
     if (g_cfg.log) {
-        shim_msg("mutex_shim: ready (lock=%s scope=%d max_threads=%u)\n",
+        shim_msg("mutex_shim: ready (lock=%s scope=%s max_threads=%u fence=%d)\n",
                  g_cfg.enabled ? g_cfg.lock_name : "<none: passthrough>",
-                 (int)g_cfg.scope, g_cfg.max_threads);
+                 scope_name(g_cfg.scope), g_cfg.max_threads, g_cfg.fence ? 1 : 0);
     }
 }
 
@@ -1011,6 +1123,7 @@ void shim_fini() {
     if (!g_cfg.ready.load(std::memory_order_acquire) || !g_cfg.stats) return;
 
     uint64_t acq = 0, cwaits = 0, tbusy = 0;
+    uint64_t site_acq[kMaxSites] = {0}, site_held[kMaxSites] = {0}, site_busy[kMaxSites] = {0};
     uint32_t created = g_tids_created.load(std::memory_order_relaxed);
     if (created > g_cfg.max_threads) created = g_cfg.max_threads;
     if (g_slots != nullptr) {
@@ -1018,35 +1131,72 @@ void shim_fini() {
             acq += g_slots[i].acquisitions;
             cwaits += g_slots[i].cond_waits;
             tbusy += g_slots[i].trylock_busy;
+            for (int k = 0; k < kMaxSites; k++) {
+                site_acq[k] += g_slots[i].site_acquisitions[k];
+                site_held[k] += g_slots[i].site_found_held[k];
+                site_busy[k] += g_slots[i].site_trylock_busy[k];
+            }
         }
     }
-
     int fd = 2;
     bool close_fd = false;
     if (g_cfg.stats_file[0] != 0) {
         int f = open(g_cfg.stats_file, O_CREAT | O_WRONLY | O_TRUNC, 0644);
         if (f >= 0) { fd = f; close_fd = true; }
     }
-    char buf[1024];
+    uint64_t claimed = g_claimed.load(std::memory_order_relaxed);
+    uint64_t registered = g_claimed_registered.load(std::memory_order_relaxed);
+    char buf[4096];
     int n = snprintf(buf, sizeof buf,
                      "lock_name=%s\n"
+                     "scope=%s\n"
+                     "fence=%d\n"
+                     "max_threads=%u\n"
                      "claimed_mutexes=%llu\n"
+                     "claimed_at_register=%llu\n"
+                     "claimed_on_first_use=%llu\n"
                      "ignored_mutexes=%llu\n"
                      "shim_acquisitions=%llu\n"
                      "cond_waits=%llu\n"
                      "trylock_busy=%llu\n"
                      "passthrough_locks=%llu\n"
                      "eperm_unlocks=%llu\n"
-                     "thread_ids_created=%llu\n",
+                     "thread_ids_created=%llu\n"
+                     "peak_live_threads=%u\n"
+                     "unknown_sites=%llu\n",
                      g_cfg.enabled ? g_cfg.lock_name : "<none>",
-                     (unsigned long long)g_claimed.load(std::memory_order_relaxed),
+                     scope_name(g_cfg.scope),
+                     g_cfg.fence ? 1 : 0,
+                     g_cfg.max_threads,
+                     (unsigned long long)claimed,
+                     (unsigned long long)registered,
+                     (unsigned long long)(claimed - registered),
                      (unsigned long long)g_ignored.load(std::memory_order_relaxed),
                      (unsigned long long)acq,
                      (unsigned long long)cwaits,
                      (unsigned long long)tbusy,
                      (unsigned long long)g_passthrough.load(std::memory_order_relaxed),
                      (unsigned long long)g_eperm_unlocks.load(std::memory_order_relaxed),
-                     (unsigned long long)g_tids_created.load(std::memory_order_relaxed));
+                     (unsigned long long)g_tids_created.load(std::memory_order_relaxed),
+                     g_peak_live_tids,
+                     (unsigned long long)g_unknown_sites.load(std::memory_order_relaxed));
+    // One block per site that claimed anything: site.<name>.<counter>=N.
+    int nsites = g_nsites.load(std::memory_order_acquire);
+    for (int k = 0; k < nsites && n > 0 && (size_t)n < sizeof buf; k++) {
+        uint64_t site_claims = g_site_claimed[k].load(std::memory_order_relaxed);
+        if (site_claims == 0 && site_acq[k] == 0) continue;
+        const char* name = g_site_names[k];
+        n += snprintf(buf + n, sizeof buf - (size_t)n,
+                      "site.%s.claimed=%llu\n"
+                      "site.%s.acquisitions=%llu\n"
+                      "site.%s.found_held=%llu\n"
+                      "site.%s.trylock_busy=%llu\n",
+                      name, (unsigned long long)site_claims,
+                      name, (unsigned long long)site_acq[k],
+                      name, (unsigned long long)site_held[k],
+                      name, (unsigned long long)site_busy[k]);
+    }
+    if (n > (int)sizeof buf) n = (int)sizeof buf;
     if (n > 0) {
         ssize_t r = write(fd, buf, (size_t)n);
         (void)r;
@@ -1057,6 +1207,14 @@ void shim_fini() {
 } // namespace
 
 // ───────────────────────────── exported hooks ───────────────────────────────
+
+// Site registration (see the header comment). Targets look it up with
+// dlsym(RTLD_DEFAULT, "mutex_shim_register"). Returns 1 if the mutex was
+// claimed, 0 if it stays a real pthread mutex (shim inert, or claims off).
+extern "C" __attribute__((visibility("default")))
+int mutex_shim_register(pthread_mutex_t* m, const char* site) {
+    return register_mutex(m, site);
+}
 
 #ifdef __APPLE__
 

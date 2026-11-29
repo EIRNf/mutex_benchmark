@@ -7,7 +7,11 @@
 #
 #   -b DIR    build directory containing preload/libmutex_preload.* (default: build)
 #   -n N      MUTEX_SHIM_MAX_THREADS — max concurrent threads (default: 128)
-#   -s SCOPE  all|app|region — which mutexes to replace (default: all)
+#   -s SCOPE  all|app|region|registered — which mutexes to replace (default: all;
+#             app for Tigon). registered: only the mutexes the target registers
+#             with mutex_shim_register (Tigon's lock sites, TIGON_LOCK_SITES)
+#   -F 0|1    MUTEX_SHIM_FENCE — full fences around every claimed lock (default: 1).
+#             0 for locks that pass the fence-free check (inventory/fence_check.toml)
 #   -S        dump interception stats at exit (stderr)
 #   -f FILE   write stats to FILE (implies -S)
 #   -v        log each claimed/ignored mutex
@@ -21,14 +25,19 @@ set -eu
 builddir=build
 maxt=""
 scope=""
+fence=""
 stats=""
 statsfile=""
 log=""
-while getopts "b:n:s:Sf:v" opt; do
+while getopts "b:n:s:F:Sf:v" opt; do
     case $opt in
         b) builddir=$OPTARG ;;
         n) maxt=$OPTARG ;;
         s) scope=$OPTARG ;;
+        F) case $OPTARG in
+               0|1) fence=$OPTARG ;;
+               *) echo "error: -F takes 0 or 1" >&2; exit 2 ;;
+           esac ;;
         S) stats=1 ;;
         f) statsfile=$OPTARG; stats=1 ;;
         v) log=1 ;;
@@ -38,7 +47,7 @@ done
 shift $((OPTIND - 1))
 
 if [ $# -lt 2 ]; then
-    echo "usage: $0 [-b builddir] [-n max_threads] [-s all|app|region] [-S] [-f stats_file] [-v] <lock_name> <command> [args...]" >&2
+    echo "usage: $0 [-b builddir] [-n max_threads] [-s all|app|region|registered] [-F 0|1] [-S] [-f stats_file] [-v] <lock_name> <command> [args...]" >&2
     exit 2
 fi
 lock=$1
@@ -61,6 +70,7 @@ MUTEX_SHIM_LOCK=$lock;                                 export MUTEX_SHIM_LOCK
     */apps/tigon_db_bench/*) scope=app ;;
 esac
 [ -n "$scope" ]      && { MUTEX_SHIM_SCOPE=$scope;      export MUTEX_SHIM_SCOPE; }
+[ -n "$fence" ]      && { MUTEX_SHIM_FENCE=$fence;      export MUTEX_SHIM_FENCE; }
 [ -n "$stats" ]     && { MUTEX_SHIM_STATS=1;           export MUTEX_SHIM_STATS; }
 [ -n "$statsfile" ] && { MUTEX_SHIM_STATS_FILE=$statsfile; export MUTEX_SHIM_STATS_FILE; }
 [ -n "$log" ]       && { MUTEX_SHIM_LOG=1;             export MUTEX_SHIM_LOG; }

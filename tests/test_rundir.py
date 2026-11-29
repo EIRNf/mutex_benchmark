@@ -255,7 +255,8 @@ class BuildVerificationTests(unittest.TestCase):
         tigon = config_from_toml(SWEEP, ["bench=tigon_ycsb", "locks.include=mcs"])
         run = resolve_run(tigon, build_dir="/tmp/other-build", skip_build=False)
         command = get_command(run, "mcs", threads=2)
-        self.assertEqual(command[1:3], ["-b", "/tmp/other-build"])
+        launcher = command.index("./scripts/with_lock.sh")
+        self.assertEqual(command[launcher + 1:launcher + 3], ["-b", "/tmp/other-build"])
         self.assertEqual(command[command.index("mcs") + 1], "/tmp/other-build/apps/tigon_db_bench/bench_ycsb")
 
 

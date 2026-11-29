@@ -1,0 +1,66 @@
+# Where does Tigon's synchronization meet the lock under test? Every workload
+# runs with the lock injected at each site on its own and at both, plus
+# baselines with no lock injected:
+#
+#   latch   the per-record latch (TwoPL's TwoPLMetadata): taken around every
+#           read, write and 2PL lock change of a record, never two at once
+#   btree   the B+-tree node latch: writers (inserts, splits) take it, and a
+#           thread that finds a node write-locked waits in it; readers stay
+#           optimistic and never touch it
+#
+# "uninjected" runs Tigon without the shim: a site that is on is then a glibc
+# pthread mutex, a site that is off Tigon's own code (sites = ["none"] is
+# Tigon as upstream wrote it, apart from the latches' size).
+#
+# Contention: each transaction picks its partition at random, so every
+# worker uses every partition's records and B+-tree. partition_ratio sets how
+# many partitions there are (one per worker, or one per four workers): fewer
+# partitions put the same work on fewer records and trees. YCSB's rmw
+# updates rows in place, so its B+-trees only serve lookups (the btree site
+# matters little there); zipf concentrates it on hot records. TPC-C's
+# NewOrder inserts into the order tables' B+-trees on every transaction.
+#
+#   python -m scripts suite experiments/suites/tigon_sites.toml --list
+#   python -m scripts suite experiments/suites/tigon_sites.toml
+#   python -m scripts suite experiments/suites/tigon_sites.toml -o seconds=3 -o repetitions=1   # a quick pass
+#   python -m scripts suite experiments/suites/tigon_sites.toml --only 'tpcc-*'
+#
+# Each run's run.json records the sites, the shim's settings per lock, the
+# locks left out (a lock whose instances share state cannot be Tigon's many
+# latches), and per point the shim's counters per site: latches claimed,
+# acquisitions, acquisitions that found the lock held, busy trylocks.
+
+name = "tigon_sites"
+
+[defaults]
+capture     = "throughput"
+seconds     = 10
+repetitions = 3
+sweep       = { var = "threads", start = 4, stop = 32, step = 4 }
+plot        = { layout = "faceted" }
+
+[[experiments]]
+name  = "ycsb"
+file  = "../tigon_ycsb.toml"
+locks = { include = ["exp_spin", "ticket", "mcs", "cxl_fast_exp", "uninjected"] }
+tigon = { partition_ratio = "quarter" }
+vary  = { "tigon.sites" = [["latch"], ["btree"], ["latch", "btree"]], "tigon.zipf" = [0.0, 0.99] }
+
+[[experiments]]
+name  = "ycsb"
+file  = "../tigon_ycsb.toml"
+locks = { include = ["uninjected"] }
+tigon = { partition_ratio = "quarter" }
+vary  = { "tigon.sites" = [["none"]], "tigon.zipf" = [0.0, 0.99] }
+
+[[experiments]]
+name  = "tpcc"
+file  = "../tigon_tpcc.toml"
+locks = { include = ["exp_spin", "ticket", "mcs", "cxl_fast_exp", "uninjected"] }
+vary  = { "tigon.sites" = [["latch"], ["btree"], ["latch", "btree"]], "tigon.partition_ratio" = ["threads", "quarter"] }
+
+[[experiments]]
+name  = "tpcc"
+file  = "../tigon_tpcc.toml"
+locks = { include = ["uninjected"] }
+vary  = { "tigon.sites" = [["none"]], "tigon.partition_ratio" = ["threads", "quarter"] }

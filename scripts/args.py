@@ -151,6 +151,8 @@ def config_from_args(args) -> ExperimentConfig:
             zipf=args.tigon_zipf,
             neworder_dist=args.tigon_neworder_dist,
             payment_dist=args.tigon_payment_dist,
+            sites=args.tigon_sites.split(",") if args.tigon_sites else None,
+            shim_fence=args.tigon_shim_fence,
         ),
         plot=Plot(
             layout=args.plot,
@@ -228,6 +230,15 @@ def build_parser():
     run_group.add_argument("--tigon-zipf", type=float, help="YCSB Zipf skew (default: 0, uniform)")
     run_group.add_argument("--tigon-neworder-dist", type=int, help="TPC-C new-order cross-partition probability, 0-100 (default: 10)")
     run_group.add_argument("--tigon-payment-dist", type=int, help="TPC-C payment cross-partition probability, 0-100 (default: 15)")
+    run_group.add_argument(
+        "--tigon-sites",
+        help="where Tigon meets the injected lock: latch, btree, latch,btree or none (default: latch)",
+    )
+    run_group.add_argument(
+        "--tigon-shim-fence",
+        choices=("auto", "on", "off"),
+        help="the shim's fences around each lock (default: auto, off for locks that pass the fence-free check)",
+    )
     run_group.add_argument(
         "--sweep",
         nargs=4,

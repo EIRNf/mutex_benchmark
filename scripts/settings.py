@@ -16,8 +16,10 @@ import logging
 import os
 from dataclasses import dataclass
 
+from . import shim
 from .builder import default_build_dir
 from .config import (
+    ConfigError,
     ExperimentConfig,
     RunPaths,
     resolve_lock_names,
@@ -35,6 +37,9 @@ class RunSettings:
     cfg: ExperimentConfig
     experiment_name: str
     mutex_names: list[str]
+    # Tigon: locks the selection named that cannot be injected at the run's
+    # sites, each with the reason (shim.tigon_unusable); left out of mutex_names.
+    refused_locks: dict[str, str]
     bench: str
     executable: str                 # relative to build_dir
     bench_n_threads: int
@@ -79,6 +84,8 @@ class RunSettings:
     tigon_zipf: float
     tigon_neworder_dist: int
     tigon_payment_dist: int
+    tigon_sites: list[str] | None     # None: a run recorded before the sites existed (latch)
+    tigon_shim_fence: str | None      # auto | on | off; None: before the setting (always on)
     bench_variant: str              # Tigon workload fragment of file names, "" otherwise
 
     plot: str
@@ -139,12 +146,28 @@ def resolve_run(cfg: ExperimentConfig, paths: RunPaths | None = None, *,
         tigon_zipf=t.zipf if t.zipf is not None else 0.0,
         tigon_neworder_dist=t.neworder_dist if t.neworder_dist is not None else 10,
         tigon_payment_dist=t.payment_dist if t.payment_dist is not None else 15,
+        tigon_sites=list(t.sites) if t.sites is not None else None,
+        tigon_shim_fence=t.shim_fence,
     )
+
+    mutex_names = resolve_lock_names(cfg.locks)
+    refused = {}
+    if cfg.is_tigon and t.sites is not None:
+        # Recorded runs from before the sites keep their lock list, so they re-plot.
+        for name in mutex_names:
+            reason = shim.tigon_unusable(name, t.sites)
+            if reason is not None:
+                refused[name] = reason
+        mutex_names = [name for name in mutex_names if name not in refused]
+        if not mutex_names:
+            raise ConfigError("no lock in the selection can be injected into Tigon: "
+                              + "; ".join(f"{name}: {why}" for name, why in refused.items()))
 
     return RunSettings(
         cfg=cfg,
         experiment_name=cfg.name,
-        mutex_names=resolve_lock_names(cfg.locks),
+        mutex_names=mutex_names,
+        refused_locks=refused,
         bench=cfg.bench,
         executable=Defaults.BENCH_EXECUTABLES[cfg.bench],
         bench_n_threads=cfg.threads,
@@ -225,4 +248,8 @@ def _tigon_variant(cfg: ExperimentConfig, tigon: dict) -> str:
             f"keys-{tigon['tigon_keys']}",
             f"zipf-{tigon['tigon_zipf']:g}",
         ]
+    if tigon["tigon_sites"] is not None:
+        # Runs recorded before the sites existed injected the latch site only
+        # and keep their file names.
+        parts.append("sites-" + "+".join(tigon["tigon_sites"]))
     return "-" + "-".join(parts)

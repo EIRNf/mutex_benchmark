@@ -37,7 +37,7 @@ a max run's name gains its added work and pinning, see below):
 | Path | Contents |
 |---|---|
 | `config.toml` | the fully resolved config; `python -m scripts run <it>` repeats the experiment |
-| `run.json` | status (`running`, `complete`, `failed`, `interrupted`), timing, command, git commit and dirty flag, host and `numactl --hardware`, resolved lock list, build flags, the max benchmark's `workload` (and `pinning` order and topology), and how many data points were written (missing ones are listed, with each failure's reason under `failures`); Tigon runs add the submodule commit and `CXLALLOC_BACKEND` (`null` = unset, which Tigon treats as `mmap`) |
+| `run.json` | status (`running`, `complete`, `failed`, `interrupted`), timing, command, git commit and dirty flag, host and `numactl --hardware`, resolved lock list, build flags, the max benchmark's `workload` (and `pinning` order and topology), and how many data points were written (missing ones are listed, with each failure's reason under `failures`); Tigon runs add the submodule commit, `CXLALLOC_BACKEND` (`null` = unset, which Tigon treats as `mmap`), `tigon_injection` (the lock sites, the shim's settings and fence for each lock, and any lock left out with the reason) and `shim_stats` (each point's shim counters, per site) |
 | `raw/` | CSVs |
 | `plots/` | figures (including `...-fairness.png` and its `.csv`) and speedup tables |
 | `logs/` | debug logs, and `<point>.failed.txt` for each point that failed or hung |
@@ -76,6 +76,7 @@ resolved config, which is also a good starting point for a new file.
 | `[workload]` `critical_ns`, `noncritical_ns`, `warmup`, `pin`, `cs_fence` | max benchmark: added work, warmup, thread pinning, the benchmark's own critical-section fences (none: the roof; 0.5 s; `none`; `false`); see below |
 | `[workload]` `groups`, `critical_delay`, `noncritical_delay`, `stagger_ms` | other per-benchmark knobs (`critical_delay`/`noncritical_delay`: legacy busy-loop iterations, `capture = latency` only) |
 | `[tigon]` `query`, `protocol`, `partitions`, `partition_ratio`, `warmup_seconds`, `read_write_ratio`, `read_only_ratio`, `cross_ratio`, `cross_partitions`, `keys`, `zipf`, `neworder_dist`, `payment_dist` | Tigon workload (Tigon benches only) |
+| `[tigon]` `sites`, `shim_fence` | where the lock is injected (`["latch"]`, the default for new runs; `["btree"]`; `["latch", "btree"]`; `["none"]`), and the shim's own fences (`auto`, the default: off for locks that pass the fence-free check; `on`; `off`). See "Tigon lock sites" |
 | `[plot]` `layout`, `show`, `scatter`, `max_points`, `variability`, `speedup`, `heatmap`, `heatmap_ref`, `stdev`, `averages` | plotting |
 | `[output]` `log_level` | console log level (`INFO`) |
 
@@ -436,10 +437,38 @@ sudo apt install build-essential cmake meson ninja-build clang python3 \
 meson setup build && meson compile -C build mutex_preload
 ./apps/tigon_db_bench/build.sh      # inits submodule, applies patches, builds bench_ycsb/bench_tpcc
 ```
-Our changes to Tigon (spinlock-to-`pthread_mutex_t` redirection, `cxlalloc` mmap backend) are kept out of the submodule as
-`apps/tigon_db_bench/patches/*.patch`; `build.sh` applies them idempotently. The patch also selects standalone CXL
-transport and skips the network round-trip probe. The build is refused on non-Linux hosts. Tigon runs use `app` shim
-scope automatically so allocator and logging-library mutexes remain untouched.
+Our changes to Tigon (the lock sites below, the `cxlalloc` mmap backend) are kept in
+`apps/tigon_db_bench/patches/*.patch` as well as in the pinned fork commit; `build.sh` applies the patch idempotently.
+The patch also selects standalone CXL transport and skips the network round-trip probe. The build is refused on
+non-Linux hosts.
+
+**Tigon lock sites.** Tigon's synchronization is not all in pthread mutexes, so the patch makes two places
+replaceable, each chosen when Tigon starts (`TIGON_LOCK_SITES`, set by the harness from `tigon.sites`):
+
+| Site | What it is | Taken |
+|---|---|---|
+| `latch` | every pthread spinlock (the per-record latch of TwoPL, Sundial and the Pasha protocols, `CCHashTable`'s buckets, the Pasha page policies) and `star::SpinLock` (`HashMap`'s stripes) | TwoPL: around each read, write and 2PL lock change of a record (`protocol/TwoPL/TwoPLHelper.h`), one at a time |
+| `btree` | the write latch of every node of `common/btree_olc` (the tables of TwoPL and Sundial) | by writers (inserts, splits, removes), and by a thread that finds a node write-locked, which waits in it instead of restarting at once; readers stay optimistic and never take it |
+
+A site that is on uses a pthread mutex, registered with the shim (`mutex_shim_register`); a site that is off is
+Tigon's original code. The shim claims only registered mutexes (`MUTEX_SHIM_SCOPE=registered`), each when Tigon
+creates it (while loading, for every record and initial node: outside the measured window), sizes each lock for the
+workers plus 2 threads, and adds no fences of its own for locks listed as passed in `inventory/fence_check.toml`.
+The pseudo-lock `uninjected` runs Tigon without the shim (a site that is on is then a glibc mutex), so
+`sites = ["none"]` with `uninjected` is Tigon as written. A lock whose instances share state (class-level
+`static` or `thread_local` members in the inventory facts: `clh`, `cohortMCS`, `halfnode`, `hopscotch_local`,
+`mcs_local`, `mcs_malloc`, `mcs_sleeper`, `ring_ticket`, `threadlocal_ticket`) is left out of a Tigon run with
+a warning, recorded in run.json: Tigon needs one independent lock per record and per B+-tree node.
+
+Notes on what the sites measure. TwoPL is NO_WAIT: a transaction that finds a record 2PL-locked aborts rather
+than waits, so the latch site measures short latch holds (the lock-bit check and a row copy), and collisions on
+them, not 2PL waiting. The B+-tree's version word stays a compare-and-swap (its optimistic readers and scans
+validate against it); the injected lock adds the exclusion between writers and every wait, and with the site on
+Tigon's restart back-off (pauses, `sched_yield`, random sleeps) is reduced to one pause. YCSB's `rmw` updates
+rows in place, so its B+-trees see writes only while loading; TPC-C's NewOrder inserts on every transaction.
+Each transaction picks its partition at random, so fewer partitions (`partition_ratio`) put the same work on
+fewer records and trees. `experiments/suites/tigon_sites.toml` runs each site on its own, both together and
+none, for YCSB (uniform and Zipf 0.99) and TPC-C (one partition per worker and per four).
 
 **Tigon database benchmark sweep (injected locks via LD_PRELOAD):**
 ```bash
@@ -692,9 +721,9 @@ at `pthread_mutex_init` and left on the real implementation.
 |---|---|---|
 | `MUTEX_SHIM_LOCK` | *(unset = inert)* | lock to inject (`mcs`, `ticket`, `wf_bitonic_cas`, ...) |
 | `MUTEX_SHIM_MAX_THREADS` | `128` | dense thread-id pool; also `init(N)` for every claimed lock. Aborts loudly if exceeded *concurrently* |
-| `MUTEX_SHIM_SCOPE` | `all` | `all` = every claimable mutex; `app` = only mutexes first locked from the main executable's text (`MUTEX_SHIM_TARGET_LIBS=substr,substr` widens this); `region` = only mutexes living in tracked `mmap` regions (`MUTEX_SHIM_REGION_FLAGS=shared\|anon\|all`) or `mbind()`-ed NUMA/CXL ranges (Linux) |
-| `MUTEX_SHIM_STATS` / `MUTEX_SHIM_STATS_FILE` | off / stderr | dump claim/acquisition/cond-wait counters at exit — check `claimed_mutexes`/`shim_acquisitions` to confirm interception actually happened |
-| `MUTEX_SHIM_FENCE` | `1` | full fence after acquire / before release. The benchmark validates locks under `Fence()`-instrumented critical sections; some locks (e.g. `mcs`, whose handoff is a plain volatile store) rely on that and lose critical-section writes on arm64 without it. Disable only for locks with self-contained acquire/release semantics |
+| `MUTEX_SHIM_SCOPE` | `all` | `all` = every claimable mutex; `app` = only mutexes first locked from the main executable's text (`MUTEX_SHIM_TARGET_LIBS=substr,substr` widens this); `region` = only mutexes living in tracked `mmap` regions (`MUTEX_SHIM_REGION_FLAGS=shared\|anon\|all`) or `mbind()`-ed NUMA/CXL ranges (Linux); `registered` = only mutexes the target registers with `mutex_shim_register(m, "site")` (found with `dlsym`), each claimed when it is registered (Tigon's lock sites) |
+| `MUTEX_SHIM_STATS` / `MUTEX_SHIM_STATS_FILE` | off / stderr | dump claim/acquisition/cond-wait counters at exit — check `claimed_mutexes`/`shim_acquisitions` to confirm interception actually happened. Also the settings (`scope`, `fence`, `max_threads`), `claimed_at_register` vs `claimed_on_first_use`, `peak_live_threads` (what `MUTEX_SHIM_MAX_THREADS` must cover), and per registered site `site.<name>.claimed`, `.acquisitions`, `.found_held` (acquisitions that found the lock held: an approximate contention count) and `.trylock_busy` |
+| `MUTEX_SHIM_FENCE` | `1` | full fence after acquire / before release. Locks were first validated under fenced critical sections, and some (e.g. `mcs_local`, whose handoff is a plain volatile store) lose critical-section writes on arm64 without it. Disable for locks that pass the fence-free check (`inventory/fence_check.toml`; the Tigon harness does so for them) |
 | `MUTEX_SHIM_COND_STRICT` | `1` | `0` reverts to LiTL-level condvar handling (tiny lost-wakeup window, less signal overhead) |
 | `MUTEX_SHIM_LOG` / `MUTEX_SHIM_STRICT` | off | per-claim logging / abort instead of degrading on shim errors |
 
@@ -706,16 +735,24 @@ at `pthread_mutex_init` and left on the real implementation.
   cross-thread unlock returns `EPERM`. rwlocks, barriers and `pthread_spin_*`
   pass through untouched. Statically linked targets cannot be intercepted.
 - **Unsupported locks**: anything with *type-level* `static`/`thread_local`
-  state is single-instance-only and breaks under injection (many mutexes per
-  process): `clh` (static tail — aborts), `hopscotch`/`hopscotch_nca`
-  (thread_local node parity — hangs), `mcs_local`, `hopscotch_local`,
-  `threadlocal_ticket`. The linear elevator family (`elevator`,
-  `linear_*_elevator`) currently hangs under injection (liveness assumption
-  from the fixed benchmark cohort); `tree_*_elevator` and `net_elevator` work.
+  state (the `static_data` and `thread_local` columns of the inventory facts)
+  shares it between instances and breaks with many mutexes per process:
+  `clh` (static tail: every instance is one lock; hangs once a thread holds
+  two), `mcs_local`, `mcs_malloc`, `mcs_sleeper`, `halfnode`,
+  `threadlocal_ticket` (static state), `hopscotch_local` (thread_local nodes:
+  hangs even one lock at a time), `cohortMCS`, `ring_ticket` (thread_local:
+  a thread must not hold two). The Tigon harness leaves these out. On
+  2026-11-28 every other lock passed a stress test of Tigon's latch and
+  B+-tree code under the shim (arm64, 8 threads, ~1000 instances, two held
+  at once in the tree, no shim fences for fence-verified locks), the linear
+  elevators and `hopscotch`/`hopscotch_nca` included.
 - **Memory**: every claimed mutex gets its own lock instance sized for
   `MUTEX_SHIM_MAX_THREADS` — with `scope=all` an app with many mutexes can
   allocate a lot (bitonic locks are O(N log² N) per instance). Lower
-  `MUTEX_SHIM_MAX_THREADS` or narrow the scope.
+  `MUTEX_SHIM_MAX_THREADS` or narrow the scope. Tigon claims one lock per
+  record: YCSB at 32 workers with one partition each is 6.4M latches, about
+  1.3 GiB with `ticket` and 14 GiB with `mcs` or `bakery` (the inventory's
+  `bytes_N` columns give a lock's size for N threads).
 - **macOS**: SIP strips `DYLD_*` from *protected* binaries — injecting works
   for locally built / homebrew binaries, not Apple platform binaries or
   hardened-runtime apps. Note macOS apps often use `os_unfair_lock`/GCD

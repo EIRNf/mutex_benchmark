@@ -17,11 +17,11 @@ It is updated as the work proceeds; see "Keeping this file current".
 |---|---|---|
 | 0 | Fix the max benchmark | done on macOS; pinning and the old/new check still to repeat on the CXL host |
 | 1 | Inventory of what each lock is | done on macOS (arm64 and x86-64 builds); Linux facts to add on the CXL host |
-| 2 | Fence correctness | sweep done on arm64: 20 locks fail, 18 for missing fences (see Phase 2); host sweep and catalog review to do |
+| 2 | Fence correctness | sweep done on arm64: 20 locks fail, 17 for missing fences (see Phase 2); host sweep and catalog review to do |
 | 3 | Consolidate the software locks, and the Phase 1 fixes | core done on arm64 (all consolidated locks pass fence-free); sleepers, trims and the Phase 1 fixes open |
 | 4 | Wait policies | planned |
 | 5 | Correctness check on the target host | not started |
-| 6 | Measurements (stages A, B, C) | not started |
+| 6 | Measurements (stages A, B, C, D) | not started; stage D (Tigon lock sites) ready to run on the host |
 | 7 | Analysis | not started |
 | 8 | Act on the results | not started |
 
@@ -38,7 +38,10 @@ capture=throughput -o locks.include=ticket -o sweep.var=threads -o
 sweep.start=1 -o sweep.stop=4 -o sweep.step=1 -o workload.pin=compact -o
 seconds=0.5`, then run.json `pinning` and the `cpu_*`/`node_end` columns);
 (3) the pinned old/new roof check, now also for the Phase 3 locks;
-(4) the Phase 2 sweep on x86.
+(4) the Phase 2 sweep on x86; (5) Tigon: rebuild (`build.sh` applies the
+lock-sites patch), a short check (`python -m scripts run
+experiments/tigon_tpcc.toml -o tigon.sites=latch,btree -o seconds=3 -o
+repetitions=1`, then run.json `shim_stats`), then stage D.
 
 ## Keeping this file current
 
@@ -346,7 +349,7 @@ elevators; the network locks.
 
 **Other fixes found in Phase 1** (decide each with the user): stale comments
 (`constants.py` on `yang` and `tree_bl_elevator_nca`; "MUST be singleton" in
-`mcs` and the elevators; README "Unsupported locks"); `cohortTicket`'s missing
+`mcs` and the elevators; README "Unsupported locks", rewritten 2026-11-28); `cohortTicket`'s missing
 handoff cap; `cohortTAS`'s missing cohort handoff; `cohortMCS`'s shared node;
 `exp_spin`'s process-wide back-off counter; `hopscotch_local`'s two-slot
 handoff; the commented-out `futex` include; `name()` strings that do not match
@@ -439,6 +442,13 @@ reference; medians with bootstrap 95% confidence intervals.
 | A: screen | all eligible (~85) | 3 contention levels × ~10 thread counts × compact × 3 reps | ~7.5 h | not started |
 | B: focus | ~25: one per group from A, outliers, disputed | 6 contention points × 10 thread counts × 2 pinnings × 5 reps | ~15 h | not started |
 | C: CXL | ~10 | 2 contention levels × 8 thread counts × DRAM / CXL process at 3 latencies / CXL locks only × 5 reps | ~4 h | not started |
+| D: Tigon sites | the `tigon` set + `uninjected` | `experiments/suites/tigon_sites.toml`: YCSB (uniform, Zipf 0.99) and TPC-C (1 and 1/4 partition per worker) × lock at the latch site, the B+-tree site, both, none × 4–32 threads × 3 reps | ~4.7 h | ready (2026-11-28); needs the Tigon build on the host |
+
+Stage D measures the locks inside an application, at each place Tigon's
+synchronization can be replaced (README, "Tigon lock sites"): the record
+latch and the B+-tree node latch, one at a time and together, against Tigon
+uninjected. Each point's run.json entry has the shim's counters per site
+(latches claimed, acquisitions, acquisitions that found the lock held).
 
 ## Phase 7: analysis
 
@@ -507,9 +517,55 @@ reference; medians with bootstrap 95% confidence intervals.
   policies; the old Phases 2–5 are now 5–8 (entries above use the old
   numbers). The benchmark's critical-section fences are off by default and
   kept behind `cs_fence` / `--cs-fence` only to diagnose failures.
+- **2026-11-28 (user):** for Tigon, fix the shim settings: size locks for the
+  run's threads (not 128), no shim fences for locks verified fence-free,
+  claim latches before the measured window, record the shim's counters in
+  run.json. Inject the B+-tree's node latches too, and be able to evaluate
+  the B+-tree and the record-latch injection separately and together.
+- **2026-11-28:** how (Findings, "Tigon lock sites"): Tigon chooses its sites
+  at start (`TIGON_LOCK_SITES`) and registers each site mutex with the shim
+  (`mutex_shim_register`, `MUTEX_SHIM_SCOPE=registered`), which claims it on
+  creation; B+-tree readers stay optimistic, writers and waiters go through
+  the lock; `uninjected` is the no-shim baseline; locks whose instances
+  share state are left out of Tigon runs, from the inventory facts.
 
 ## Findings
 
+- **Tigon lock sites (2026-11-28).** Where an injected lock meets Tigon, in a
+  default run (TwoPL, one process): the per-record latch
+  (`protocol/TwoPL/TwoPLHelper.h`, taken around every read, write and 2PL
+  lock change of a record, one at a time) and, now, the B+-tree node latch
+  (`common/btree_olc/BTreeOLC.h`). TwoPL is NO_WAIT: the 2PL locks are bits
+  in the record's `tid`, changed under the latch, and a conflict aborts the
+  transaction. So the injected lock does wait, but only for other threads'
+  latch holds (a bit test and a row copy), never for a transaction. Not
+  injected: Tigon's lock-free machinery (epoch reclamation, the CXL ring
+  buffers, executor counters), the CXL B+-tree (`btree_olc_cxl`, Pasha
+  protocols), and `std::mutex` users (thread pool, WAL; off the default path).
+- **Tigon's B+-tree read its version word relaxed (2026-11-28).**
+  `readLockOrRestart` and `iteratorEnter` loaded the optimistic version with
+  `memory_order_relaxed`, so the node reads validated against it could be
+  done first (by the compiler anywhere, by the CPU on arm64). In an arm64
+  stress test with the B+-tree site on and `boulangerie` as its lock, 5 of
+  277 runs inserted into a full leaf or lost a key; with an acquire load 0
+  of 276 (and 0 of 60 with `ticket` either way). Fixed in the lock-sites
+  patch (an acquire load is the same `mov` on x86). Tigon's original code,
+  with its restart back-off, showed no failure in 60 runs.
+- **Locks that cannot be Tigon's latches (2026-11-28).** Tigon needs one
+  independent lock per record and per node, two held at once in the tree.
+  Locks with class-level or thread-local state (inventory facts) share it
+  between instances: `clh`, `cohortMCS`, `halfnode`, `hopscotch_local`,
+  `mcs_local`, `mcs_malloc`, `mcs_sleeper`, `ring_ticket`,
+  `threadlocal_ticket`. Under the stress test `clh`, `cohortMCS` and
+  `halfnode` hung with the B+-tree site on, `hopscotch_local` even at the
+  latch site alone. The harness leaves them out of Tigon runs. Every other
+  registered lock (82, controls and `hbo` aside) passed at both sites,
+  fence-free where verified.
+- **Tigon lock memory (2026-11-28).** Every latch is claimed when Tigon
+  creates it, so a run allocates one lock per record: YCSB at 32 workers,
+  one partition each (6.4M records), about 1.3 GiB with `ticket`, 14 GiB
+  with `mcs` or `bakery`, 41 GiB with `wf_bitonic_cas` (inventory
+  `bytes_32`). Sized for 128 threads, as before, it was about 4× more.
 
 - **2026-11-20, roof old vs new (macOS 4P+4E, unpinned).** New/old median
   throughput, geometric mean over 16 cells: 1.05 (warmup 0) and 1.07
@@ -659,3 +715,17 @@ reference; medians with bootstrap 95% confidence intervals.
   (`workload.cs_fence`, `--cs-fence`; `criticalSection(id, fence)`), README,
   one new test (103 pass). Plan restructured (Phases 2–4 inserted). arm64
   fence-free sweep of every lock started.
+- **2026-11-28:** Phases 1–3 committed as `b6cd38a` (user's go-ahead; not
+  pushed). Tigon: `480a703` (the B+-tree's version load made acquire) and
+  `feb0882` (the lock sites) pushed to EIRNf/tigon `master`, pinned with
+  `apps/tigon_db_bench/patches/0002-mutex-benchmark-lock-sites.patch` in
+  `3cbcca9`; the harness below in the commit after it.
+- **2026-11-28:** Tigon lock sites: `TIGON_LOCK_SITES` (latch, btree), the
+  shim's `mutex_shim_register` and `registered` scope with per-site counters
+  and `peak_live_threads`, `-F` in `with_lock.sh`, `tigon.sites` and
+  `tigon.shim_fence` (`--tigon-sites`, `--tigon-shim-fence`), the
+  `uninjected` pseudo-lock, `scripts/shim.py`, `inventory/fence_check.toml`,
+  run.json `tigon_injection` and `shim_stats`, `experiments/tigon_tpcc.toml`
+  and `experiments/suites/tigon_sites.toml`, README, 15 new tests (118
+  pass). Verified on this Mac by a stress test of Tigon's latch and B+-tree
+  headers under the shim; Tigon itself is built and run on the host.

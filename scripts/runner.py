@@ -1,6 +1,8 @@
 # scripts/runner.py
 
 from .logger    import logger
+from .          import shim
+from .config    import UNINJECTED_LOCK
 import subprocess
 import os
 import re
@@ -145,9 +147,45 @@ def pinned_cpus_for(run, threads: int) -> list[int]:
     return pinned_cpus(host_cpu_order(run.pin), threads)
 
 
+def _tigon_launcher(run, mutex_name, threads, shim_stats_file):
+    """The command prefix that injects ``mutex_name`` into Tigon, and its details."""
+    if run.tigon_sites is None:
+        # A run recorded before the lock sites (2026-11-28): the latch site
+        # only, claimed on first use from Tigon's code, sized for
+        # max(128, 4 x threads), with the shim's fences on.
+        return [
+            "./scripts/with_lock.sh",
+            "-b", run.build_dir,
+            "-n", str(max(128, threads * 4)),
+            "-s", "app",
+            mutex_name,
+        ], []
+    sites = ",".join(run.tigon_sites)
+    prefix = ["env", f"TIGON_LOCK_SITES={sites}"]
+    if mutex_name == UNINJECTED_LOCK:
+        return prefix, [f"sites={sites}", "shim=none"]
+    fence = shim.shim_fence(mutex_name, run.tigon_shim_fence or "auto")
+    max_threads = shim.max_threads(threads)
+    launcher = prefix + [
+        "./scripts/with_lock.sh",
+        "-b", run.build_dir,
+        "-n", str(max_threads),
+        "-s", "registered",
+        "-F", "1" if fence else "0",
+    ]
+    if shim_stats_file:
+        launcher += ["-f", shim_stats_file]
+    return launcher + [mutex_name], [
+        f"sites={sites}",
+        "shim_scope=registered",
+        f"shim_max_threads={max_threads}",
+        f"shim_fence={'on' if fence else 'off'}",
+    ]
+
+
 def get_command(run, mutex_name, *, threads=None, csv=True, thread_level=False,
                 critical_delay=None, noncritical_delay=None, critical_ns=None, noncritical_ns=None,
-                rusage=False):
+                rusage=False, shim_stats_file=None):
     if threads is None:
         threads = run.bench_n_threads
     if critical_delay is None:
@@ -174,13 +212,9 @@ def get_command(run, mutex_name, *, threads=None, csv=True, thread_level=False,
             partitions = max(1, threads // ratio_denominator)
         is_tpcc = run.bench == "tigon_tpcc"
         app_name = "TPC-C" if is_tpcc else "YCSB"
-        # Use with_lock.sh to inject the mutex via LD_PRELOAD
-        cmd = [
-            "./scripts/with_lock.sh",
-            "-b", run.build_dir,
-            "-n", str(max(128, threads * 4)),
-            "-s", "app",
-            mutex_name,
+        # with_lock.sh injects the mutex via LD_PRELOAD (the uninjected pseudo-lock runs Tigon without it)
+        launcher, injection_details = _tigon_launcher(run, mutex_name, threads, shim_stats_file)
+        cmd = launcher + [
             executable_path(run),
             "--logtostderr=1",
             "--id=0",
@@ -234,6 +268,7 @@ def get_command(run, mutex_name, *, threads=None, csv=True, thread_level=False,
             ])
         if run.placement != "none":
             run_details.append(f"placement={run.placement}:node{run.numa_node}")
+        run_details.extend(injection_details)
         cmd = _placement_prefix(run) + cmd
         logger.info("Tigon run configuration: %s", " ".join(run_details))
         logger.debug(f"Bench command: {cmd}")
@@ -462,6 +497,16 @@ def _run_point(run, mutex_name, command, data_file_name, timeout, tally, *, thre
     tally.written += 1
 
 
+def _fresh_shim_stats_file(run, data_file_name):
+    """Where a Tigon point's shim counters go (an old copy removed), or None."""
+    if not run.bench.startswith("tigon") or run.tigon_sites is None:
+        return None
+    path = shim.stats_path(run.logs_folder, data_file_name)
+    if os.path.exists(path):
+        os.remove(path)
+    return path
+
+
 def run_experiment_lock_level_single_threaded(run):
     timeout = _bench_timeout(run)
     tally = _PointTally()
@@ -471,7 +516,8 @@ def run_experiment_lock_level_single_threaded(run):
             data_file_name = get_data_file_name(run, mutex_name, i)
             if os.path.exists(data_file_name):
                 os.remove(data_file_name)
-            command = get_command(run, mutex_name, csv=True, thread_level=False)
+            command = get_command(run, mutex_name, csv=True, thread_level=False,
+                                  shim_stats_file=_fresh_shim_stats_file(run, data_file_name))
             _run_point(run, mutex_name, command, data_file_name, timeout, tally,
                        threads=run.bench_n_threads, where=f"rep={i}")
     tally.check()
@@ -492,7 +538,9 @@ def run_experiment_iter_single_threaded(run):
                 data_file_name = get_data_file_name(run, mutex_name, i, **iter_kwargs)
                 if os.path.exists(data_file_name):
                     os.remove(data_file_name)
-                command = get_command(run, mutex_name, csv=True, thread_level=run.thread_level, **cmd_kwargs)
+                command = get_command(run, mutex_name, csv=True, thread_level=run.thread_level,
+                                      shim_stats_file=_fresh_shim_stats_file(run, data_file_name),
+                                      **cmd_kwargs)
                 _run_point(run, mutex_name, command, data_file_name, timeout, tally,
                            threads=threads,
                            where=f"{run.iter_variable_name}={iter_variable_value}, rep={i}")

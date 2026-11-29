@@ -24,7 +24,8 @@ class RunSettingsTests(unittest.TestCase):
         self.assertEqual(get_command(native, "spin", threads=2)[:3],
                          ["numactl", "--membind=0", "build/apps/max_contention_bench/max_contention_bench"])
         tigon_command = get_command(tigon, "mcs", threads=2)
-        self.assertEqual(tigon_command[:3], ["./scripts/with_lock.sh", "-b", "build-hardware_cxl"])
+        self.assertEqual(tigon_command[:5], ["env", "TIGON_LOCK_SITES=latch", "./scripts/with_lock.sh",
+                                             "-b", "build-hardware_cxl"])
         self.assertIn("--partition_num=1", tigon_command)
         self.assertEqual(get_data_file_name(native, "spin", 0, threads=2),
                          "a/spin-max-throughput-membind-node0-rep0-threads=2.csv")
