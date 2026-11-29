@@ -229,5 +229,5 @@ public:
         lock_ = nullptr;
     }
 
-    std::string name() override { return "CohortPTicketLock"; }
+    std::string name() override { return "cohortPTicket"; }
 };

@@ -727,8 +727,8 @@ void release_claim(pthread_mutex_t* m, ShimMutex* sm) {
 // The repo's locks were first validated under a benchmark whose critical
 // sections called Fence() themselves, so some implementations lean on those
 // fences instead of carrying acquire and release on their handoff path
-// (e.g. mcs_local hands off through a plain volatile flag: fine on x86/TSO,
-// loses critical-section writes on arm64). By default the shim reproduces
+// (a plain volatile handoff flag is fine on x86/TSO but loses
+// critical-section writes on arm64). By default the shim reproduces
 // that discipline: a full fence after acquiring and before releasing. Since
 // 2026-11-23 the benchmark's critical section is fence-free and most locks
 // pass without it (inventory/fence_check.toml); the harness runs those with

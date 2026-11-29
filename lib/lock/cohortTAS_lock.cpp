@@ -110,6 +110,6 @@ public:
     }
 
     std::string name() override {
-        return "CohortTASLock";
+        return "cohortTAS";
     }
 };

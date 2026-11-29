@@ -17,6 +17,9 @@
             (void)num_threads; // This parameter is not used
         }
 
+        // The waker part of an elevator's registered name (linear_cas_elevator).
+        static const char *waker_name() { return "cas"; }
+
         static size_t get_cxl_region_size(size_t num_threads) {
             (void)num_threads;
 

@@ -36,7 +36,6 @@
 #include "../lock/mcs_lock.cpp"
 #include "../lock/mcs_noncachealigned_lock.cpp"
 #include "../lock/mcs_sleeper_lock.cpp"
-#include "../lock/mcs_local_lock.cpp"
 #include "../lock/mcs_malloc_lock.cpp"
 #include "../lock/knuth_lock.cpp"
 #include "../lock/knuth_sleeper_lock.cpp"
@@ -47,17 +46,14 @@
 #include "../lock/ring_ticket_lock.cpp"
 #include "../lock/null_mutex.cpp"
 #include "../lock/unfenced_ticket_control.cpp"
-#include "../lock/halfnode_lock.cpp"
 #include "../lock/hopscotch_lock.cpp"
 #include "../lock/hopscotch_noncachealigned_lock.cpp"
-#include "../lock/hopscotch_local_lock.cpp"
 #include "../lock/clh_lock.cpp"
 #include "../lock/linear_elevator.cpp"
 #include "../lock/tree_elevator.cpp"
 #include "../lock/linear_elevator_nca.cpp"
 #include "../lock/tree_elevator_nca.cpp"
 #include "../lock/burns_lamport_lock.hpp"
-// #include "../lock/futex_mutex.cpp"
 #include "../lock/elevator_mutex.hpp"
 #include "../lock/net_elevator_lock.hpp"
 #include "../lock/bitonic_networks.hpp"
@@ -258,7 +254,6 @@ T* numa_new(const char *type_name) {
 #endif
 
 static const std::unordered_map<std::string, std::function<SoftwareMutex*()>> kMutexTable = {
-    {"hopscotch_local", MK(HopscotchLocalMutex)},
     {"clh", MK(CLHMutex)},
     {"elevator", MK(ElevatorMutex)},
     {"broken", MK(BrokenLock)},
@@ -278,7 +273,6 @@ static const std::unordered_map<std::string, std::function<SoftwareMutex*()>> kM
     {"lamport_sleeper", MK(LamportSleeperLock)},
     {"mcs", MK(MCSMutex)},
     {"mcs_nca", MK(MCSNonCacheAlignedMutex)},
-    {"mcs_local", MK(MCSLocalMutex)},
     {"mcs_sleeper", MK(MCSSleeperMutex)},
     {"mcs_malloc", MK(MCSMallocMutex)},
     {"knuth", MK(KnuthMutex)},
@@ -291,7 +285,6 @@ static const std::unordered_map<std::string, std::function<SoftwareMutex*()>> kM
     {"ring_ticket", MK(RingTicketMutex)},
     {"null", MK(NullMutex)},
     {"unfenced_ticket", MK(UnfencedTicketControl)},
-    {"halfnode", MK(HalfnodeMutex)},
     {"hopscotch", MK(HopscotchMutex)},
     {"hopscotch_nca", MK(HopscotchNonCacheAlignedMutex)},
     {"linear_cas_elevator", MK(LinearElevatorMutex<SpinLock>)},

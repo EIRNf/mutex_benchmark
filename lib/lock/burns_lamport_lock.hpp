@@ -28,6 +28,9 @@ public:
         this->region_init(num_threads, _cxl_region);
     }
 
+    // The waker part of an elevator's registered name (linear_bl_elevator).
+    static const char *waker_name() { return "bl"; }
+
     static size_t get_cxl_region_size(size_t num_threads) {
         return compute_layout(num_threads).total_size;
     }

@@ -1,5 +1,7 @@
-# Tigon TPC-C (NewOrder and Payment) throughput with locks injected via
-# LD_PRELOAD. Linux x86_64 only; see the README's Tigon setup section.
+# Tigon TPC-C throughput with locks injected via LD_PRELOAD: the full mix
+# (NewOrder 45%, Payment 43%, OrderStatus, Delivery, StockLevel 4% each;
+# tigon.query = "first_two" for NewOrder and Payment only). Linux x86_64
+# only; see the README's Tigon setup section.
 #   python -m scripts run experiments/tigon_tpcc.toml -o tigon.sites=latch,btree
 
 bench       = "tigon_tpcc"

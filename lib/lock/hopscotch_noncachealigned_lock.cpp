@@ -54,7 +54,7 @@ public:
     }
 
     std::string name() override {
-        return "hopscotch_noncachealigned";
+        return "hopscotch_nca";
     }
 
 private:

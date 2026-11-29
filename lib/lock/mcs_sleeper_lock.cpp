@@ -4,8 +4,10 @@
 #include <stdio.h>
 
 // TODO: explicit memory ordering.
-// NOTE: Because of the limitations of `thread_local`,
-// this class MUST be singleton. TODO: This is not yet explicitly enforced.
+// Shared state: the tail (lock_) is static and the queue node a static
+// thread_local, so every instance is the same lock (one per process) and a
+// thread must not hold two. The inventory facts record it; the Tigon harness
+// leaves such locks out (scripts/shim.py).
 
 struct QNodeSleeper {
     std::atomic<QNodeSleeper*> next;
@@ -69,7 +71,7 @@ public:
     }
 
     std::string name() override {
-        return "mcs";
+        return "mcs_sleeper";
     }
 private:
     // Do these need to be volatile?

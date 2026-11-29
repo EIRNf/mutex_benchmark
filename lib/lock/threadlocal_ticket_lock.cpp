@@ -6,9 +6,8 @@
 // lock: nothing hands out tickets. Each waiter publishes a pointer to its
 // thread_local flag in a shared array (guarded by an exchange-based inner
 // lock), and unlock() scans that array round-robin from the last holder, so
-// service order is by thread id, not by arrival. name() returns "djikstra"
-// (a copy-paste leftover). All state is static: one lock per process.
-// Rename it (e.g. round_robin_flags) and fix name(). Tracked in
+// service order is by thread id, not by arrival. All state is static: one
+// lock per process. Rename it (e.g. round_robin_flags). Tracked in
 // LOCK_PERFORMANCE_PLAN.md ("Tracked source notes") and inventory/LOCK_INVENTORY.md.
 class ThreadlocalTicketMutex : public virtual SoftwareMutex {
 public:
@@ -90,7 +89,7 @@ public:
     }
 
     std::string name() override {
-        return "djikstra";
+        return "threadlocal_ticket";
     }
 
 private:

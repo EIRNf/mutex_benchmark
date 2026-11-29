@@ -106,7 +106,7 @@ public:
     }
 
     std::string name() override {
-        return "ElevatorMutex (circular list + CAS)";
+        return "elevator";
     }
 };
 

@@ -52,7 +52,7 @@ public:
         free((void*)y);
     }
 
-    std::string name() override {return "lamport";}
+    std::string name() override {return "lamport_sleeper";}
 private:
     volatile bool* b;
     volatile size_t *x;

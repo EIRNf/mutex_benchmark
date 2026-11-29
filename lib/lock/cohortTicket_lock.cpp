@@ -120,7 +120,7 @@ public:
     }
 
     std::string name() override {
-        return "CohortTicket";
+        return "cohortTicket";
     }
 };
 

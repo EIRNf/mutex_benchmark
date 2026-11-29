@@ -173,7 +173,7 @@ public:
     }
 
     std::string name() override {
-        return "hbo_lock";
+        return "hbo";
     }
 };
 

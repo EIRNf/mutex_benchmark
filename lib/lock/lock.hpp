@@ -155,13 +155,14 @@ public:
         sched_yield();
     }
 
-    // FIXME: both delay helpers below keep their state in a function-local
-    // static shared by every lock and thread and never reset, so the delay
-    // only grows once per process, not per wait. See TODO(label) in
-    // exp_spin_lock.cpp (the only user).
-    inline void spin_delay_exponential() {
-        // Same as nsync
-        static size_t attempts = 0;
+    // Exponential back-off, as nsync does: spin 1, 2, 4, ... 64 iterations
+    // for the first 7 failed attempts, then yield on every later one. The
+    // caller owns `attempts` (one counter per wait, on the waiting thread's
+    // stack), so the back-off starts over at each lock() and no lock or
+    // thread shares it. Until 2026-11-29 the counter was a function-local
+    // static shared by every lock and thread and never reset: after 7
+    // failures anywhere in the process, every failure only yielded.
+    inline void spin_delay_exponential(size_t &attempts) {
         if (attempts < 7) {
             volatile int i;
             for (i = 0; i != 1 << attempts; i+=1);
@@ -169,13 +170,6 @@ public:
             std::this_thread::yield();
         }
         attempts++;
-    }
-
-    inline void spin_delay_linear() {
-        static size_t delay = 5;
-        volatile size_t i;
-        for (i = 0; i != delay; i+=1);
-        delay += 5;
     }
 
 private:

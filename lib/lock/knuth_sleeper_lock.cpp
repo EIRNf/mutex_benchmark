@@ -102,7 +102,7 @@ public:
     }
 
     std::string name() override {
-        return "knuth";
+        return "knuth_sleeper";
     }
 
 private:

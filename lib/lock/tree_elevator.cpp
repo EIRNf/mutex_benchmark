@@ -128,8 +128,9 @@ public:
         FREE((void*)_cxl_region, _cxl_region_size);
     }
 
+    // The registered name: tree_<waker>_elevator, _nca for the packed layout.
     std::string name() override {
-        return "tree_elevator";
+        return std::string("tree_") + WakerLock::waker_name() + "_elevator" + (kFlagStride == 1 ? "_nca" : "");
     }
 
 private:

@@ -8,8 +8,10 @@
 #include <assert.h>
 
 // TODO: allocate once and keep using that.
-// NOTE: Because of the limitations of `thread_local`,
-// this class MUST be singleton. TODO: This is not yet explicitly enforced.
+// Shared state: the tail is static and the node a static thread_local, so
+// every instance is the same lock (one per process) and a thread must not
+// hold two. The inventory facts record it; the Tigon harness leaves such
+// locks out (scripts/shim.py).
 
 class CLHMutex : public virtual SoftwareMutex {
 public:

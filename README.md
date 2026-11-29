@@ -456,8 +456,8 @@ creates it (while loading, for every record and initial node: outside the measur
 workers plus 2 threads, and adds no fences of its own for locks listed as passed in `inventory/fence_check.toml`.
 The pseudo-lock `uninjected` runs Tigon without the shim (a site that is on is then a glibc mutex), so
 `sites = ["none"]` with `uninjected` is Tigon as written. A lock whose instances share state (class-level
-`static` or `thread_local` members in the inventory facts: `clh`, `cohortMCS`, `halfnode`, `hopscotch_local`,
-`mcs_local`, `mcs_malloc`, `mcs_sleeper`, `ring_ticket`, `threadlocal_ticket`) is left out of a Tigon run with
+`static` or `thread_local` members in the inventory facts: `clh`, `cohortMCS`, `mcs_malloc`, `mcs_sleeper`,
+`ring_ticket`, `threadlocal_ticket`) is left out of a Tigon run with
 a warning, recorded in run.json: Tigon needs one independent lock per record and per B+-tree node.
 
 Notes on what the sites measure. TwoPL is NO_WAIT: a transaction that finds a record 2PL-locked aborts rather
@@ -723,7 +723,7 @@ at `pthread_mutex_init` and left on the real implementation.
 | `MUTEX_SHIM_MAX_THREADS` | `128` | dense thread-id pool; also `init(N)` for every claimed lock. Aborts loudly if exceeded *concurrently* |
 | `MUTEX_SHIM_SCOPE` | `all` | `all` = every claimable mutex; `app` = only mutexes first locked from the main executable's text (`MUTEX_SHIM_TARGET_LIBS=substr,substr` widens this); `region` = only mutexes living in tracked `mmap` regions (`MUTEX_SHIM_REGION_FLAGS=shared\|anon\|all`) or `mbind()`-ed NUMA/CXL ranges (Linux); `registered` = only mutexes the target registers with `mutex_shim_register(m, "site")` (found with `dlsym`), each claimed when it is registered (Tigon's lock sites) |
 | `MUTEX_SHIM_STATS` / `MUTEX_SHIM_STATS_FILE` | off / stderr | dump claim/acquisition/cond-wait counters at exit — check `claimed_mutexes`/`shim_acquisitions` to confirm interception actually happened. Also the settings (`scope`, `fence`, `max_threads`), `claimed_at_register` vs `claimed_on_first_use`, `peak_live_threads` (what `MUTEX_SHIM_MAX_THREADS` must cover), and per registered site `site.<name>.claimed`, `.acquisitions`, `.found_held` (acquisitions that found the lock held: an approximate contention count) and `.trylock_busy` |
-| `MUTEX_SHIM_FENCE` | `1` | full fence after acquire / before release. Locks were first validated under fenced critical sections, and some (e.g. `mcs_local`, whose handoff is a plain volatile store) lose critical-section writes on arm64 without it. Disable for locks that pass the fence-free check (`inventory/fence_check.toml`; the Tigon harness does so for them) |
+| `MUTEX_SHIM_FENCE` | `1` | full fence after acquire / before release. Locks were first validated under fenced critical sections, and some (those listed under `missing_fences` in `inventory/fence_check.toml`) lose critical-section writes on arm64 without it. Disable for locks that pass the fence-free check (`inventory/fence_check.toml`; the Tigon harness does so for them) |
 | `MUTEX_SHIM_COND_STRICT` | `1` | `0` reverts to LiTL-level condvar handling (tiny lost-wakeup window, less signal overhead) |
 | `MUTEX_SHIM_LOG` / `MUTEX_SHIM_STRICT` | off | per-claim logging / abort instead of degrading on shim errors |
 
@@ -738,10 +738,10 @@ at `pthread_mutex_init` and left on the real implementation.
   state (the `static_data` and `thread_local` columns of the inventory facts)
   shares it between instances and breaks with many mutexes per process:
   `clh` (static tail: every instance is one lock; hangs once a thread holds
-  two), `mcs_local`, `mcs_malloc`, `mcs_sleeper`, `halfnode`,
-  `threadlocal_ticket` (static state), `hopscotch_local` (thread_local nodes:
-  hangs even one lock at a time), `cohortMCS`, `ring_ticket` (thread_local:
-  a thread must not hold two). The Tigon harness leaves these out. On
+  two), `mcs_malloc`, `mcs_sleeper`, `threadlocal_ticket` (static state),
+  `cohortMCS`, `ring_ticket` (thread_local: a thread must not hold two).
+  The Tigon harness leaves these out. (`mcs_local`, `halfnode` and
+  `hopscotch_local`, which shared state too, were retired on 2026-11-29.) On
   2026-11-28 every other lock passed a stress test of Tigon's latch and
   B+-tree code under the shim (arm64, 8 threads, ~1000 instances, two held
   at once in the tree, no shim fences for fence-verified locks), the linear

@@ -199,7 +199,7 @@ class ShippedSuiteTests(unittest.TestCase):
     def test_one_lock_set_override_replaces_native_and_tigon_locks(self):
         path = str(ROOT / "experiments" / "suites" / "matrix.toml")
         s = load_suite(path, ["locks.sets=hardware_cxl"])
-        expected = ["spin", "exp_spin", "cxl_fast_exp", "ticket", "mcs_local"]
+        expected = ["spin", "exp_spin", "cxl_fast_exp", "ticket", "mcs"]
         self.assertTrue(all(resolve_lock_names(run.cfg.locks) == expected for run in s.runs))
         with self.assertRaisesRegex(ConfigError, "unknown lock set 'not_a_real_set'"):
             load_suite(path, ["locks.sets=not_a_real_set"])

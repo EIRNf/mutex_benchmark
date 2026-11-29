@@ -18,8 +18,8 @@ It is updated as the work proceeds; see "Keeping this file current".
 | 0 | Fix the max benchmark | done on macOS; pinning and the old/new check still to repeat on the CXL host |
 | 1 | Inventory of what each lock is | done on macOS (arm64 and x86-64 builds); Linux facts to add on the CXL host |
 | 2 | Fence correctness | sweep done on arm64: 20 locks fail, 17 for missing fences (see Phase 2); host sweep and catalog review to do |
-| 3 | Consolidate the software locks, and the Phase 1 fixes | core done on arm64 (all consolidated locks pass fence-free); sleepers, trims and the Phase 1 fixes open |
-| 4 | Wait policies | planned |
+| 3 | Consolidate the software locks, and the Phase 1 fixes | done on arm64 apart from the fence-point review; the fence trims are measured on the host; the sleepers wait for Phase 4 |
+| 4 | Wait policies | pending (user, 2026-11-29): sleeping needs more study first; kernel waiting is unlikely to be available in the target environment |
 | 5 | Correctness check on the target host | not started |
 | 6 | Measurements (stages A, B, C, D) | not started; stage D (Tigon lock sites) ready to run on the host |
 | 7 | Analysis | not started |
@@ -28,10 +28,13 @@ It is updated as the work proceeds; see "Keeping this file current".
 Phases 2–4 were inserted on 2026-11-23 (see the decisions log); the old
 Phases 2–5 are now 5–8.
 
-**Next:** the user's decisions: the Phase 1 fixes list (Phase 3), what
-the sleepers may block with and whether arm64's exclusive-load `WFE` is
-allowed (Phase 4); then Phase 4's policies (backoff, sleep, park, monitor)
-and the `<lock>@<wait>` names, on this Mac. On the CXL host, any time:
+**Next:** finish Phase 3 on this Mac: the catalog's three fence points per
+lock (the static review), and the user's calls on the 2026-11-29 findings
+(the base class's semaphore and per-instance breach word, three lock
+sources nothing compiles, the `futex` registration). Then agree the Tigon
+plan before the host: a pseudo-lock for Tigon as written in every run, so
+each run carries its own baseline; Tigon's abort counts in run.json; the
+DRAM/CXL matrix suite. Phase 4 is pending. On the CXL host, any time:
 (1) build, `python -m scripts inventory --no-build` for the Linux x86-64
 facts; (2) the pinning smoke test (`python -m scripts run -o
 capture=throughput -o locks.include=ticket -o sweep.var=threads -o
@@ -339,21 +342,55 @@ elevators; the network locks.
       1 thread. The old binary failed runs the new one passes
       (`linear_bl_elevator_nca` 14/15, `dijkstra_nonatomic` 4, `boulangerie`
       2). x86, where the removed `xchg`s should help, is measured on the host.
-- [ ] The sleeper variants (`dijkstra_nonatomic_sleeper`, `lamport_sleeper`,
-      `knuth_sleeper`, `yang_sleeper`): wait for Phase 4's `park` policy;
-      until then they keep their semaphores and fail the fence-free check.
-- [ ] Decide the waiting-filter (`wf_bitonic_*`) style.
+- [x] **Waiting filter** (`wf_*`, 2026-11-29, user's decision): plain loads
+      and stores with fences like the other software locks. The successor
+      spins on a plain load of the predecessor's phase bit, then
+      `AcquireFence()`; unlock is `ReleaseFence()` and a plain store. Was
+      release/acquire byte atomics. All eight `wf_*` pass fence-free (arm64,
+      2/4/8 threads, both modes, 5 runs each). Old/new, same session, arm64:
+      0.97–1.01× at 1 thread, 0.87–0.99× at 2 (`dmb` instead of
+      `ldarb`/`stlrb`); 4 and 8 threads within noise (`ticket`, unchanged,
+      read 1.19× at 8). On x86 both forms are plain `mov`s. `wf_periodic_*`
+      still draw a global fetch-add ticket, so they are not RMW-free.
+- [x] **Phase 1 fixes** (2026-11-29, user's decisions):
+  - Cohort locks: keep the `FIXME(cohort)`/`TODO(cohort)` tags, which state
+    the change each needs (handoff cap for `cohortTicket`, cohort handoff
+    for `cohortTAS`, per-instance nodes for `cohortMCS`); not fixed now.
+  - `exp_spin`: the back-off counter is per wait (a local in `lock()`,
+    reset at each acquisition) instead of one static for the process;
+    `TODO(label)` removed. Passes fence-free. At the roof it still hands the
+    lock back to its last holder in ~100% of acquisitions, as before: that
+    is test-and-set with back-off, not the counter.
+  - Retired as redundant: `mcs_local`, `halfnode`, `hopscotch_local` (all
+    three failed fence-free and shared state between instances). Sources,
+    registry, catalog and sets updated; `HARDWARE_CXL_SET` takes `mcs`.
+  - The commented-out `futex` include is removed. The `-Dinc_futex`
+    registry entry still names `FutexLock`, which nothing includes, so that
+    build fails as before (user to decide: retire `futex`, or include it).
+  - `name()` matches the registered name for every lock except the four
+    aliases, which are the same class as another name and report it
+    (`bakery_nonatomic`, `dijkstra_nonatomic`, `lw_bitonic_bakery`,
+    `lw_bitonic_cas`); the inventory no longer flags those. The elevator
+    templates build their name from the waker lock and the layout.
+  - Stale comments updated: `constants.py` on `yang`, `yang_sleeper` and
+    `tree_bl_elevator_nca`; "MUST be singleton" in `mcs`, `mcs_nca` (stale:
+    per-instance state) and in `clh`, `mcs_malloc`, `mcs_sleeper` (now says
+    what is shared); README "Unsupported locks".
+- [ ] Catalog: the three fence points per lock (Phase 2's static review).
 - [ ] Trim full fences that a weaker one covers (Yang's nine, the network
       locks' waker path), measured on the host.
-- [ ] Catalog: the three fence points per lock (Phase 2's static review).
+- Deferred to Phase 4 (pending): the sleeper variants
+  (`dijkstra_nonatomic_sleeper`, `lamport_sleeper`, `knuth_sleeper`,
+  `yang_sleeper`). Until then they keep their semaphores; three of them fail
+  the fence-free check, and the Tigon harness keeps the shim's fences on them.
 
-**Other fixes found in Phase 1** (decide each with the user): stale comments
-(`constants.py` on `yang` and `tree_bl_elevator_nca`; "MUST be singleton" in
-`mcs` and the elevators; README "Unsupported locks", rewritten 2026-11-28); `cohortTicket`'s missing
-handoff cap; `cohortTAS`'s missing cohort handoff; `cohortMCS`'s shared node;
-`exp_spin`'s process-wide back-off counter; `hopscotch_local`'s two-slot
-handoff; the commented-out `futex` include; `name()` strings that do not match
-the registered name.
+**Found 2026-11-29, for the user to decide:** (1) every `SoftwareMutex`
+carries a `std::binary_semaphore` (used only by `lamport_sleeper` and
+`wait_spin`) and a breach-check word `malloc`'d per instance and never freed
+(used only by the max and grouped benchmarks), which Tigon pays for each of
+its millions of latches; (2) three lock sources nothing compiles:
+`exp_ticket_lock.cpp`, `k42_lock.cpp`, `linear_lamport_elevator.cpp` (a
+pre-consolidation copy).
 
 ### Tracked source notes
 
@@ -363,12 +400,17 @@ lock is fixed, renamed or removed, delete its tag and update this table.
 
 | Tag | Meaning | Where |
 |---|---|---|
-| `TODO(label)` | the implementation does not match its registered name | `elevator` (an MCS lock that yields), `threadlocal_ticket` (round-robin flag array, no tickets; `name()` "djikstra"), `exp_spin` (back-off stops being exponential after 7 failures process-wide; also a FIXME on the delay helpers in `lock.hpp`), `cohortTAS` (no cohort behaviour), `skew_bitonic_cas` / `skew_periodic_cas` (ticket lock plus overhead), `lw_bitonic_cas` / `lw_bitonic_bakery` (labelled Design A, run B and C) |
+| `TODO(label)` | the implementation does not match its registered name | `elevator` (an MCS lock that yields), `threadlocal_ticket` (round-robin flag array, no tickets), `cohortTAS` (no cohort behaviour), `skew_bitonic_cas` / `skew_periodic_cas` (ticket lock plus overhead), `lw_bitonic_cas` / `lw_bitonic_bakery` (labelled Design A, run B and C) |
 | `FIXME(cohort)` with a `TODO(cohort)` fix | incomplete cohort lock | `cohortTicket` (no cap on local handoffs; measured starvation), `cohortTAS` (never hands off within a cohort), `cohortMCS` (algorithm complete; its per-thread node is shared by every instance). `cohortPTicket` is complete apart from topology |
 | `TODO(topology)` | hierarchical lock with a made-up topology | `cohortTicket`, `cohortMCS`, `cohortTAS`, `cohortPTicket`, `hbo`, `HMCS`, `HCLH`, and `HIERARCHICAL_SERIES` in `constants.py` |
 
 
 ## Phase 4: wait policies
+
+**Pending** (user, 2026-11-29): how the locks should sleep needs to be
+explored more deeply first. The target environment is unlikely to support
+kernel waiting, so `park` and anything else that blocks in the kernel may
+not apply. Nothing below is started until then; Phase 3 is finished first.
 
 The fastest way to wait that still obeys the rule (no RMW on the lock's
 memory), chosen per regime from measurements; it becomes the software locks'
@@ -528,6 +570,14 @@ uninjected. Each point's run.json entry has the shim's counters per site
   creation; B+-tree readers stay optimistic, writers and waiters go through
   the lock; `uninjected` is the no-shim baseline; locks whose instances
   share state are left out of Tigon runs, from the inventory facts.
+- **2026-11-29 (user):** finish Phase 3 before Phase 4. Phase 1 fixes:
+  cohort locks keep TODO tags naming the needed change; `exp_spin`'s
+  back-off per thread; no `hopscotch_local`; remove the commented-out
+  `futex` include; `name()` strings match the registered names; stale
+  comments match the code. Retire `mcs_local`, `halfnode`,
+  `hopscotch_local` (redundant). `wf_*`: plain loads and stores with
+  fences, like the other software locks. Phase 4 pending: sleeping needs
+  deeper study, and kernel waiting is unlikely in the target environment.
 
 ## Findings
 
@@ -729,3 +779,9 @@ uninjected. Each point's run.json entry has the shim's counters per site
   and `experiments/suites/tigon_sites.toml`, README, 15 new tests (118
   pass). Verified on this Mac by a stress test of Tigon's latch and B+-tree
   headers under the shim; Tigon itself is built and run on the host.
+- **2026-11-29:** Phase 3 fixes (uncommitted): the waiting filter's handoff
+  as plain loads and stores with fences; `exp_spin`'s per-wait back-off;
+  `mcs_local`, `halfnode`, `hopscotch_local` retired; `name()` strings;
+  stale comments; the `futex` comment removed; inventory facts regenerated
+  for darwin-arm64 and darwin-x86_64 (Checks empty); `inventory/fence_check.toml`
+  records the re-check; 118 Python tests and the smoke test (90/90) pass.

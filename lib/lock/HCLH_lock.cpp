@@ -180,7 +180,7 @@ private:
     }
 
 public:
-    std::string name() override { return "hclh-numa-full"; }
+    std::string name() override { return "hclh"; }
 
     void init(size_t n) override {
         num_threads = n;

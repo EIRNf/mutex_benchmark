@@ -108,10 +108,10 @@ class CommandTests(unittest.TestCase):
 class InstanceTests(unittest.TestCase):
     def test_locks_whose_instances_share_state_are_left_out(self):
         for sites in ("latch", "btree", "latch,btree"):
-            run = tigon_run("locks.include=ticket,mcs_local,hopscotch_local", f"tigon.sites={sites}")
+            run = tigon_run("locks.include=ticket,mcs_malloc,cohortMCS", f"tigon.sites={sites}")
             self.assertEqual(run.mutex_names, ["ticket"])
-            self.assertIn("class-level", run.refused_locks["mcs_local"])
-            self.assertIn("per-thread", run.refused_locks["hopscotch_local"])
+            self.assertIn("class-level", run.refused_locks["mcs_malloc"])
+            self.assertIn("per-thread", run.refused_locks["cohortMCS"])
 
     def test_a_function_local_static_does_not_make_one_lock(self):
         self.assertIsNone(shim.tigon_unusable("exp_spin", ["latch", "btree"]))
@@ -137,7 +137,7 @@ class StatsTests(unittest.TestCase):
     def test_run_json_records_the_injection_and_every_points_counters(self):
         with tempfile.TemporaryDirectory() as tmp:
             run_dir = os.path.join(tmp, "run")
-            run = tigon_run("locks.include=ticket,mcs_local,uninjected", "tigon.sites=latch,btree",
+            run = tigon_run("locks.include=ticket,mcs_malloc,uninjected", "tigon.sites=latch,btree",
                             run_dir=run_dir)
             record = RunRecord(run)
             with self.assertLogs("scripts.logger", level="WARNING"):
@@ -151,7 +151,7 @@ class StatsTests(unittest.TestCase):
         injection = data["tigon_injection"]
         self.assertEqual(injection["sites"], ["latch", "btree"])
         self.assertEqual(injection["shim_scope"], "registered")
-        self.assertIn("mcs_local", injection["refused_locks"])
+        self.assertIn("mcs_malloc", injection["refused_locks"])
         self.assertEqual(injection["locks"]["ticket"]["shim_fence"], False)
         self.assertEqual(injection["locks"]["ticket"]["fence_check"]["result"], "passed")
         self.assertEqual(injection["locks"]["uninjected"], {"injected": False})

@@ -26,6 +26,9 @@
 template <class Wait = lockwait::Spin>
 class BasicLamport : public virtual TryLock {
 public:
+    // The waker part of an elevator's registered name (linear_lamport_elevator).
+    static const char *waker_name() { return "lamport"; }
+
     static size_t get_cxl_region_size(size_t num_threads) {
         return sizeof(size_t) * 2 + std::hardware_destructive_interference_size * (num_threads + 1) + sizeof(bool) + 7; // padding
     }

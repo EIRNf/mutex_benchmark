@@ -36,7 +36,6 @@ class Constants:
         QUEUE_SERIES = [
             "mcs",
             "mcs_nca",
-            "mcs_local",
             "mcs_malloc",           # CAS expected-arg bug fixed 2026-07-12
             "clh",                  # note: one allocation per lock() — slow
         ]
@@ -68,7 +67,9 @@ class Constants:
             "peterson",
             "szymanski",
             # "burns_lamport",  # passes current sweeps; fences added 2026-07-11
-            # "yang",           # sometimes deadlocks (pre-existing, unfixed)
+            # "yang",           # its deadlock was fixed in July 2026 and it passes the
+                                # fence-free check (2026-11-23); left out until Phase 8
+                                # rebuilds the sets
         ]
 
         # -- Elevator locks (designated-waker scan/tree) -----------------------
@@ -88,7 +89,9 @@ class Constants:
             "linear_bl_elevator_nca",
             "linear_lamport_elevator_nca",
             "tree_lamport_elevator_nca",
-            # "tree_bl_elevator_nca",  # crashes (SIGBUS) on arm64 — pre-existing
+            # "tree_bl_elevator_nca",  # its arm64 SIGBUS (an unaligned atomic) is gone
+                                       # since the Phase 3 layout (2026-11-23); left out
+                                       # until Phase 8 rebuilds the sets
         ]
 
         # -- Counting-network base locks (Herlihy Ch.12; O(n) unlock scan) -----
@@ -207,7 +210,9 @@ class Constants:
             "mcs_sleeper",
             "lamport",
             "lamport_sleeper",
-            # "yang", "yang_sleeper",  # sometimes deadlock (pre-existing)
+            # "yang",           # fixed, see above; left out until Phase 8
+            # "yang_sleeper",   # lacks the July yang fixes and fails the fence-free
+                                # check; waits for Phase 4's sleeping policies
         ]
 
         FENCING_SET = [
@@ -241,7 +246,7 @@ class Constants:
         # Broad kitchen-sink set (one of everything that works).
         BASE_SET = (
             SPIN_SERIES
-            + ["ticket", "mcs", "clh", "hopscotch", "halfnode", "system", "nsync"]
+            + ["ticket", "mcs", "clh", "hopscotch", "system", "nsync"]
             + SOFTWARE_CLASSIC_SERIES
             + ELEVATOR_SERIES
             + NETWORK_BASE_SERIES
@@ -292,8 +297,7 @@ class Constants:
             "exp_spin",
             "cxl_fast_exp",
             "ticket",
-            # "mcs",
-            "mcs_local",
+            "mcs",                  # replaced mcs_local (retired 2026-11-29)
         ]
 
         COMBINED_CXL_SET = SOFTWARE_CXL_SET + HARDWARE_CXL_SET

@@ -7,8 +7,9 @@
 #include <new>
 #include <string.h>
 
-// NOTE: Because of the limitations of `thread_local`,
-// this class MUST be singleton. TODO: This is not yet explicitly enforced.
+// Per-instance state: each lock keeps its own queue nodes, one per thread
+// id, in its own region, so any number of instances can coexist and a thread
+// can hold several at once.
 
 class MCSMutex : public virtual SoftwareMutex {
 public:
@@ -84,7 +85,7 @@ public:
     }
 
     std::string name() override {
-        return "mcs_cachealigned";
+        return "mcs";
     }
 private:
     volatile char *_cxl_region;

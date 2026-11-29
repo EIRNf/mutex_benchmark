@@ -113,8 +113,8 @@ def tigon_unusable(lock: str, sites) -> str | None:
     B+-tree node, and the B+-tree holds two node latches at once. Any state
     shared by all instances rules a lock out. Per-thread state would be
     enough for some locks used one at a time (cohortMCS, ring_ticket), but
-    not for others (hopscotch_local hung at the latch site, which is never
-    nested), and the facts cannot tell them apart.
+    not for others (hopscotch_local, retired since, hung at the latch site,
+    which is never nested), and the facts cannot tell them apart.
     """
     state = _instance_state().get(lock)
     if state is None or not sites or list(sites) == ["none"]:

@@ -4,8 +4,10 @@
 #include <stdio.h>
 
 // TODO: explicit memory ordering.
-// NOTE: Because of the limitations of `thread_local`,
-// this class MUST be singleton. TODO: This is not yet explicitly enforced.
+// Shared state: the tail (lock_) is static and the node pointer a static
+// thread_local, so every instance is the same lock (one per process) and a
+// thread must not hold two. The inventory facts record it; the Tigon harness
+// leaves such locks out (scripts/shim.py).
 
 struct MQNode {
     std::atomic<MQNode*> next;

@@ -96,8 +96,9 @@ public:
         FREE((void*)_cxl_region, _cxl_region_size);
     }
 
+    // The registered name: linear_<waker>_elevator, _nca for the packed layout.
     std::string name() override {
-        return "linear_elevator";
+        return std::string("linear_") + WakerLock::waker_name() + "_elevator" + (kGrantStride == 1 ? "_nca" : "");
     }
 
 private:

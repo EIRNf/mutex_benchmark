@@ -64,20 +64,21 @@
 // never touches a shared counter; the price is that ring cells are
 // position-fixed (no direct handoff choice).
 //
-// Memory ordering (2026-07-14 fix): the phase-bit handoff is a release
-// store paired with acquire spin loads. The original had a plain store with
-// a fence AFTER it — ordering nothing that matters — so critical-section
-// writes could reach the successor late; observed as lost counter updates
-// in lock-level mode (thread-level mode masked it by fencing inside its
-// CS). Release/acquire on the byte (stlrb/ldarb) measured ~2x cheaper here
-// than full fences at 1T.
+// Memory ordering: plain loads and stores with explicit fences, like the
+// other software locks (LOCK_PERFORMANCE_PLAN.md, Phase 3, 2026-11-29). The
+// successor spins on a plain load of its predecessor's phase bit and
+// fences (acquire) once it sees it; unlock fences (release) and then
+// stores its own bit. The 2026-07-14 fix had used release/acquire byte
+// atomics (stlrb/ldarb on arm64) for the same two orderings, after the
+// original's fence AFTER a plain store (which ordered nothing that
+// matters) lost critical-section writes in lock-level mode.
 //
 // Complexity
 //   lock:   O(log^2 W) traversal + phase-bit wait; NO extra atomic RMW
 //           (the wait is near-zero at quiescence: the predecessor has
 //           usually already unlocked — the Lynch/Shavit/Shvartsman
 //           practical-linearizability observation)
-//   unlock: O(1) — one release store, no shared-counter write
+//   unlock: O(1) — a release fence and one store, no shared-counter write
 //   space:  O(n * CL) phase ring + O(n * CL) per-thread values
 // =============================================================================
 
@@ -145,35 +146,28 @@ public:
         //    predecessor has almost always ALREADY set its phase bit
         //    before we check, so this spin is near-zero in practice.
         if (v > 0) {
-            size_t pred_slot = (v - 1) % num_threads_;
+            volatile uint8_t* pred_bit = get_phase_bit((v - 1) % num_threads_);
             uint8_t expected = phase_of(v - 1);
             unsigned spins = 0;
-            // Acquire loads: without acquire on the spin read,
-            // critical-section loads can be satisfied speculatively before
-            // the spin-exit load and read pre-unlock data (observed as lost
-            // counter updates in lock-level mode). A per-read acquire
-            // (ldarb) is much cheaper than a trailing full fence.
-            while (__atomic_load_n((volatile uint8_t*)get_phase_bit(pred_slot),
-                                   __ATOMIC_ACQUIRE) != expected) {
+            while (*pred_bit != expected) {
                 LcSpinWait(spins);
             }
         }
-        // Lock acquired.
+        // Lock acquired. The critical section's accesses come after the read
+        // that let us in (the predecessor's bit, or the network for token 0):
+        // without this, they can be satisfied before it and see pre-unlock
+        // data (lost updates in lock-level mode).
+        AcquireFence();
     }
 
     void unlock(size_t thread_id) override {
         // O(1): set own phase bit to signal successor.
         // Successor (value v+1) will see this and proceed.
         size_t v = *get_thread_value(thread_id);
-        size_t my_slot = v % num_threads_;
-        // Release store: the critical section's writes must be visible when
-        // the successor sees the bit flip. (The original code had a plain
-        // store with a fence AFTER it, which orders nothing that matters —
-        // the successor could enter on stale CS data unless the caller
-        // happened to fence inside its own CS, as the thread-level
-        // benchmark does.)
-        __atomic_store_n((volatile uint8_t*)get_phase_bit(my_slot),
-                         phase_of(v), __ATOMIC_RELEASE);
+        // The critical section's writes are visible before the successor
+        // sees the bit flip.
+        ReleaseFence();
+        *get_phase_bit(v % num_threads_) = phase_of(v);
     }
 
     void destroy() override {

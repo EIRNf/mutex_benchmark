@@ -13,6 +13,8 @@
 #
 # Add a [[checks]] entry for each new sweep (the CXL host's x86-64 sweep is
 # still to do); a lock passes if it passed the newest check that ran it.
+# mcs_local, halfnode and hopscotch_local were retired on 2026-11-29; they
+# stay in the 2026-11-23 results as recorded.
 
 [[checks]]
 platform = "darwin-arm64"
@@ -55,3 +57,17 @@ hangs = [
 controls = [
     "broken", "null", "unfenced_ticket"
 ]
+
+[[checks]]
+platform = "darwin-arm64"
+date = "2026-11-29"
+what = """The locks changed on 2026-11-29 (the waiting filter's handoff made plain \
+loads and stores with fences; exp_spin's per-wait back-off): lock-level and \
+thread-level, 2/4/8 threads, 5 repetitions of 0.3 s. unfenced_ticket failed \
+15 of 15 lock-level runs as the control."""
+passed = [
+    "exp_spin", "lw_bitonic_bakery", "wf_bitonic_bakery", "wf_bitonic_bl",
+    "wf_bitonic_cas", "wf_bitonic_lamport", "wf_periodic_bakery", "wf_periodic_bl",
+    "wf_periodic_cas", "wf_periodic_lamport"
+]
+controls = ["unfenced_ticket"]

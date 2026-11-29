@@ -61,7 +61,7 @@ public:
         free((void*)c);
     }
 
-    std::string name() override {return "djikstra_nonatomic_sleeper";};
+    std::string name() override {return "dijkstra_nonatomic_sleeper";};
 
 private:
     volatile bool *unlocking;

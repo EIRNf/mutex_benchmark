@@ -986,7 +986,10 @@ def render_markdown(table: list[dict], platforms: list[dict], unbuilt: list[str]
             if row["same_class_as"]:
                 runs_as += " (same as " + ", ".join(f"`{n}`" for n in row["same_class_as"].split(", ")) + ")"
             issues = row["issues"]
-            if row["reported_name"] and row["reported_name"] != row["name"]:
+            # An alias is the same class as another registered name and reports that name.
+            aliases_of = row["same_class_as"].split(", ") if row["same_class_as"] else []
+            if (row["reported_name"] and row["reported_name"] != row["name"]
+                    and row["reported_name"] not in aliases_of):
                 issues = (issues + " " if issues else "") + f"`name()` says \"{row['reported_name']}\"."
             alloc = row["allocations_per_acquisition"]
             if alloc not in ("", "0", "0.0") and float(alloc) > 0:

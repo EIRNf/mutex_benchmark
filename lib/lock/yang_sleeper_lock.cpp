@@ -171,7 +171,7 @@ public:
         helper_->destroy();
     }
 
-    std::string name() override { return "yang_sleep"; };
+    std::string name() override { return "yang_sleeper"; };
 
 private:
     size_t num_threads;

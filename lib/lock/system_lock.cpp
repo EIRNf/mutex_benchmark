@@ -27,7 +27,7 @@ public:
         os_unfair_lock_unlock(&lock_);
     }
     void destroy() override {}
-    std::string name() override {return "system_mac";};
+    std::string name() override {return "system";};
     
 private:
     os_unfair_lock lock_;
@@ -66,7 +66,7 @@ public:
     }
 
 
-    std::string name() override {return "pthread";};
+    std::string name() override {return "system";};
     
 private:
     pthread_mutex_t mutex_;
