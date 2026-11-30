@@ -37,9 +37,12 @@ traced the failure to the 32-worker YCSB/MCS footprint exceeding node 0's
 available memory while the whole process was bound there. An isolated rerun
 of that exact MCS/32 point reproduced the OOM; its tmux-spawn scope failed
 with `oom-kill` and left stale `running` records. The rest of the screen and
-the full matrix were not run. Do not retry the broader screen unchanged; ask
-the user before changing workload size, thread count or placement. Phase 4
-is pending.
+the full matrix were not run. A separate CXL-node rerun of the same point
+completed at about 5.84 GiB RSS, confirming that the workload fits node 1 but
+not the available DRAM-node budget. The selected CXL point is complete; the
+suite remains incomplete because no other runs were selected. Do not retry
+the broader screen unchanged; ask the user before changing workload size,
+thread count or placement. Phase 4 is pending.
 
 ## Host session (the CXL machine)
 
@@ -824,7 +827,52 @@ uninjected. Each point's run.json entry has the shim's counters per site
   `data/suites/20261130T053949Z-tigon_cxl-mcs32-diagnostic/pre-run.txt`,
   `runtime-monitor.log`, `kernel.log`, `suite-console.log`, `suite.json`,
   `dram/ycsb-uniform-sites-latch/run.json`, and the system journal at
-  05:41:34 UTC. No other screen points or the full matrix were started.
+  05:41:34 UTC. No other DRAM screen points or the full matrix were started.
+  Recorded in commit `e816180`.
+
+- **2026-11-30, CXL-node MCS/32 comparison.** Ran only
+  `cxl/ycsb-uniform-sites-latch` with MCS, 32 workers, 50,000 keys per
+  partition, and process placement on node 1; the suite config was not
+  edited. The selected child run completed 1/1 points with exit 0. The suite
+  container is marked incomplete because only this one of 36 possible runs
+  was selected; no full screen or matrix was started. At peak,
+  `bench_ycsb` reported 6,123,940 kB RSS (about 5.84 GiB); `numastat -p`
+  attributed about 5,976 MB to node 1 and 4 MB to node 0. Node 1 started
+  with 48,175 MB free and remained above about 41,900 MB; node 0 retained
+  about 4.2 GB free. No OOM occurred. The shim reported 1,600,032 claimed
+  mutexes (including 32 additional claims beyond the 1.6 million records)
+  and 32 peak live threads. Tigon recorded 721,739 commits/s and
+  14,438,709 latch acquisitions. `btree.write_locks=0` is expected for this
+  in-place YCSB RMW workload, not a missing latch count. Evidence:
+  `data/suites/20261130T055018Z-tigon_cxl-mcs32-node1/pre-run.txt`,
+  `runtime-monitor.log`, `suite-console.log`, `suite.json`,
+  `cxl/ycsb-uniform-sites-latch/run.json`,
+  `cxl/ycsb-uniform-sites-latch/logs/0.log`, and
+  `cxl/ycsb-uniform-sites-latch/logs/mcs-32.shim.txt`.
+
+  The workload configuration makes partitions equal to worker count, and
+  each partition contains 50,000 records, so this point creates 1.6 million
+  records and per-record latches. Keys per partition increase record/value
+  and lock counts linearly. Partition count also increases those counts;
+  it is not an independent extra cost here because the configuration sets
+  partitions from threads. Thread count has the stronger coupled effect:
+  each MCS lock reserves a cache-line-strided queue node per configured
+  thread (`shim_max_threads=threads+2`). Inventory measurements grow by
+  64 bytes per thread per lock (2,104 bytes at 32 threads; 4,152 at 64).
+  Thus, with fixed keys per partition, record count grows with threads and
+  per-lock MCS state grows with threads too, making MCS memory roughly
+  quadratic in thread count. This point's value payload, extrapolated MCS
+  state for 34 shim threads, and 128-byte-per-record shim wrappers total
+  about 5.02 GiB before B-tree metadata and other process allocations,
+  consistent with the observed 5.84 GiB RSS. The same point's successful
+  node-1 run versus the reproduced node-0 OOM confirms a node-local memory
+  capacity problem, not an MCS algorithm failure. No workload-size or
+  thread-count changes were made. Scaling derivation: the suite's
+  `partition_ratio` and key settings, Tigon's
+  `apps/tigon_db_bench/tigon/benchmark/ycsb/Database.h` and
+  `Schema.h`, `apps/tigon_db_bench/tigon/common/FixedString.h`,
+  `lib/lock/mcs_lock.cpp`, `lib/utils/region_layout.hpp`, and
+  `inventory/facts/linux-x86_64.csv`.
 
 - **2026-11-30, Linux CXL host setup (step 1).** Created `venv/` from
   Python 3.14.4 and installed `requirements.txt`; `meson setup --reconfigure
@@ -1120,4 +1168,11 @@ uninjected. Each point's run.json entry has the shim's counters per site
   210 MB free; the kernel killed `bench_ycsb` at about 4.25 GiB anonymous RSS,
   and systemd marked the tmux-spawn scope failed with `oom-kill`, explaining
   the vanished pane and missing exit marker. No other screen points or the
-  full matrix were run.
+  full matrix were run. Recorded in commit `e816180`.
+- **2026-11-30:** ran the same MCS/32 YCSB point with process placement on
+  CXL node 1. The selected child run completed with about 5.84 GiB RSS,
+  1,600,032 shim lock claims, and positive Tigon latch counters; no OOM
+  occurred. This isolates node-0 capacity as the failure cause and confirms
+  that thread count affects both record count and per-lock MCS state, while
+  keys per partition scale record count linearly. Only the single selected
+  point was run; the full matrix remains paused.
