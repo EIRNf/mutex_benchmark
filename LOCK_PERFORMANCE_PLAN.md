@@ -32,12 +32,14 @@ Phases 2–5 are now 5–8.
 inconclusive because the x86 positive control passed. The user chose to keep
 that result informational and proceed. Steps 5 (pinning smoke test) and 6
 (Tigon check) are complete. The short Tigon CXL screen was attempted in tmux
-but hit a node-0-local OOM during its first DRAM run. Pause before retrying
-the screen or starting the full matrix; see Findings. The memory follow-up
+but hit a node-0-local OOM during its first DRAM run. The memory follow-up
 traced the failure to the 32-worker YCSB/MCS footprint exceeding node 0's
-available memory while the whole process was bound there. Do not retry
-unchanged; ask the user before changing workload size, thread count or
-placement. Phase 4 is pending.
+available memory while the whole process was bound there. An isolated rerun
+of that exact MCS/32 point reproduced the OOM; its tmux-spawn scope failed
+with `oom-kill` and left stale `running` records. The rest of the screen and
+the full matrix were not run. Do not retry the broader screen unchanged; ask
+the user before changing workload size, thread count or placement. Phase 4
+is pending.
 
 ## Host session (the CXL machine)
 
@@ -798,6 +800,32 @@ uninjected. Each point's run.json entry has the shim's counters per site
   settings were changed and no benchmark was retried. Ask the user before
   changing the workload size, thread count or placement.
 
+- **2026-11-30, focused MCS/32 reproduction.** Re-ran only the failed
+  `dram/ycsb-uniform-sites-latch` point with the same YCSB RMW workload,
+  50,000 keys per partition, 32 workers, MCS at the latch and process
+  placement on node 0; the suite config was not edited. It ran in a separate
+  tmux session with a one-second node-memory/process monitor and live kernel
+  journal; both observer processes were bound to node 1 and protected from
+  OOM selection. The benchmark was marked as the preferred OOM victim to
+  avoid collateral kills. The run's startup snapshot reported 3,707 MB free
+  on node 0 and 48,112 MB on node 1. At 05:41:34 UTC, node 0 briefly fell to
+  210,168 KB free while node 1 retained 49,258,416 KB and swap had only
+  3,504 KB free. The kernel recorded
+  `CONSTRAINT_MEMORY_POLICY,nodemask=0` and killed `bench_ycsb` (PID 2686534)
+  at 4,458,180 KB anonymous RSS. The kernel log contains no other killed
+  process. At the same time systemd reported the run's transient
+  `tmux-spawn-...scope` failed with result `oom-kill` (4.3 GiB peak, 5 MB
+  swap peak); `systemd-oomd` was inactive. The run pane disappeared without
+  writing its exit marker, and the suite and run JSON remain `running`.
+  Thus the benchmark is conclusively killed by a node-0 memory-policy OOM;
+  the shell/window disappearance coincides with the transient tmux scope's
+  OOM failure, but the kernel's explicit killed-process record names only
+  `bench_ycsb`, not the shell. Evidence:
+  `data/suites/20261130T053949Z-tigon_cxl-mcs32-diagnostic/pre-run.txt`,
+  `runtime-monitor.log`, `kernel.log`, `suite-console.log`, `suite.json`,
+  `dram/ycsb-uniform-sites-latch/run.json`, and the system journal at
+  05:41:34 UTC. No other screen points or the full matrix were started.
+
 - **2026-11-30, Linux CXL host setup (step 1).** Created `venv/` from
   Python 3.14.4 and installed `requirements.txt`; `meson setup --reconfigure
   build` and `meson compile -C build` succeeded. Tigon build succeeded, with
@@ -1085,4 +1113,11 @@ uninjected. Each point's run.json entry has the shim's counters per site
   for the 32-worker YCSB value payload, MCS record locks and shim wrappers,
   exceeding node 0's 4,639 MB free at screen startup; process binding
   excluded node 1's 48,202 MB free. No benchmark was retried. Ask before
-  changing the run's memory footprint or placement.
+  changing the run's memory footprint or placement. Recorded in commit
+  `83f5942`.
+- **2026-11-30:** isolated the original MCS/32 YCSB point in tmux and
+  reproduced the node-0 OOM. A one-second monitor captured node 0 falling to
+  210 MB free; the kernel killed `bench_ycsb` at about 4.25 GiB anonymous RSS,
+  and systemd marked the tmux-spawn scope failed with `oom-kill`, explaining
+  the vanished pane and missing exit marker. No other screen points or the
+  full matrix were run.
