@@ -28,23 +28,12 @@ It is updated as the work proceeds; see "Keeping this file current".
 Phases 2–4 were inserted on 2026-11-23 (see the decisions log); the old
 Phases 2–5 are now 5–8.
 
-**Next:** on this Mac, the last Phase 3 item: the catalog's three fence
-points per lock (the static review); and the counting-network locks' hang at
-the B+-tree site (Findings). The Tigon plan is built (`tigon_baseline`,
-Tigon's commits, aborts and per-site contention per point, the DRAM/CXL
-matrix `experiments/suites/tigon_cxl.toml`); Tigon's part is in the fork
-(`c52628e`) and the pin. Phase 4 is pending. On the CXL host: the
-"Host session" below, which supersedes this list:
-(1) build, `python -m scripts inventory --no-build` for the Linux x86-64
-facts; (2) the pinning smoke test (`python -m scripts run -o
-capture=throughput -o locks.include=ticket -o sweep.var=threads -o
-sweep.start=1 -o sweep.stop=4 -o sweep.step=1 -o workload.pin=compact -o
-seconds=0.5`, then run.json `pinning` and the `cpu_*`/`node_end` columns);
-(3) the pinned old/new roof check, now also for the Phase 3 locks;
-(4) the Phase 2 sweep on x86; (5) Tigon: rebuild (`build.sh` applies the
-lock-sites patch), a short check (`python -m scripts run
-experiments/tigon_tpcc.toml -o tigon.sites=latch,btree -o seconds=3 -o
-repetitions=1`, then run.json `shim_stats`), then stage D.
+**Next:** on the Linux CXL host, continue the "Host session" below. Step 1
+(setup/build) is complete; next record host facts (step 2), then run tests
+and generate the Linux x86-64 inventory (step 3). The Tigon plan is built
+(`tigon_baseline`, Tigon's commits, aborts and per-site contention per point,
+the DRAM/CXL matrix `experiments/suites/tigon_cxl.toml`); Tigon's part is in
+the fork (`c52628e`) and the pin. Phase 4 is pending.
 
 ## Host session (the CXL machine)
 
@@ -650,6 +639,14 @@ uninjected. Each point's run.json entry has the shim's counters per site
 
 ## Findings
 
+- **2026-11-30, Linux CXL host setup (step 1).** Created `venv/` from
+  Python 3.14.4 and installed `requirements.txt`; `meson setup --reconfigure
+  build` and `meson compile -C build` succeeded. Tigon build succeeded, with
+  patches 0001, 0002 and 0003 reported already applied; outputs are
+  `build/apps/tigon_db_bench/bench_ycsb` and `bench_tpcc`. Evidence:
+  `/tmp/lock-host-step1.log`; host repository at `a3850f4`, submodule
+  `c52628e4ee4f42c70e4dbbe5ae4d0c7a23c8c972`.
+
 - **Tigon lock sites (2026-11-28).** Where an injected lock meets Tigon, in a
   default run (TwoPL, one process): the per-record latch
   (`protocol/TwoPL/TwoPLHelper.h`, taken around every read, write and 2PL
@@ -892,3 +889,6 @@ uninjected. Each point's run.json entry has the shim's counters per site
   counters, deallocator guard) pushed to EIRNf/tigon `master`, pinned with
   patch 0003 in `03fb1cc`; the rest in the commit after it; the branch
   pushed to `origin` (EIRNf/mutex_benchmark).
+- **2026-11-30:** Linux CXL host session step 1 complete: Python
+  dependencies installed, Meson and Tigon builds successful; patches 0001
+  to 0003 already applied. Step 2 (host facts) is next.
