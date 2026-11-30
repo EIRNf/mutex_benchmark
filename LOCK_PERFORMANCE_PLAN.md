@@ -28,9 +28,9 @@ It is updated as the work proceeds; see "Keeping this file current".
 Phases 2–4 were inserted on 2026-11-23 (see the decisions log); the old
 Phases 2–5 are now 5–8.
 
-**Next:** on the Linux CXL host, continue the "Host session" below. Step 1
-(setup/build) is complete; next record host facts (step 2), then run tests
-and generate the Linux x86-64 inventory (step 3). The Tigon plan is built
+**Next:** on the Linux CXL host, continue the "Host session" below. Steps 1
+(setup/build) and 2 (host facts) are complete; next run tests and generate
+the Linux x86-64 inventory (step 3). The Tigon plan is built
 (`tigon_baseline`, Tigon's commits, aborts and per-site contention per point,
 the DRAM/CXL matrix `experiments/suites/tigon_cxl.toml`); Tigon's part is in
 the fork (`c52628e`) and the pin. Phase 4 is pending.
@@ -639,6 +639,42 @@ uninjected. Each point's run.json entry has the shim's counters per site
 
 ## Findings
 
+- **2026-11-30, Linux CXL host (step 2).** `threadripper`: AMD Ryzen
+  Threadripper 7960X, one socket, 24 physical cores/48 logical CPUs, x86-64;
+  kernel `7.0.0-mk1+` (`#4 SMP PREEMPT_DYNAMIC`, build date Aug 12, 2026).
+  CPUs 0–47 and cores 0–23 are all on socket 0 / NUMA node 0; SMT siblings
+  are CPU IDs 24–47. Thus the available near-socket pinning cores are core
+  IDs 0–23 (the only CPU-bearing socket/node); NUMA node 1 has no CPUs.
+  At 03:24 UTC, node 0 had 15,268 MB total / 653 MB free and node 1 had
+  124,876 MB total / 48,253 MB free; distances were 0→1 = 50 and 1→0 = 255
+  (node self-distances 10). Governor `powersave`, AMD boost enabled, SMT
+  enabled; `amd-pstate-epp` is active. Evidence: `/tmp/lock-host-step2.txt`
+  (`lscpu`, CPU topology, `numactl --hardware`, sysfs governor/boost/SMT).
+
+- **2026-11-30, previous `tigon_cxl` run OOM.** The existing suite
+  `data/suites/20261129T212644048095-tigon_cxl` is still recorded as
+  `running`; its active child is `dram/ycsb-uniform-sites-latch`, configured
+  with process placement on node 0 and sweep `4, 11, 18, 25, 32, 39, 46`
+  (`stop = 47`). At 02:53:56 UTC the kernel reported
+  `CONSTRAINT_MEMORY_POLICY,nodemask=0` and killed `bench_ycsb` plus a
+  `python3` process while node 0 had only about 50–70 MB free; node 1 still
+  had about 48 GB free but was excluded by the DRAM run's node-0 binding.
+  This is a NUMA-node-local OOM, not a Tigon lock crash; the killed suite
+  could not record a completed run. The sweep also reaches 39 and 46 threads,
+  above this host's 24 physical cores and contrary to the suite's topology
+  precondition. Evidence: kernel journal at 02:53:56 UTC,
+  `data/suites/20261129T212644048095-tigon_cxl/suite.json`,
+  `dram/ycsb-uniform-sites-latch/config.toml` and `suite.log`.
+  The 49 current-attempt and 71 archived-attempt Tigon summaries for this
+  YCSB RMW workload all have positive latch acquisitions but
+  `btree.write_locks = 0`; that zero is expected because RMW updates rows in
+  place, not B-tree keys (README, Tigon workload notes). The interrupted
+  suite has no `.shim.txt` files, so it provides no shim-claim counts to
+  interpret. As a positive control, the completed TPC-C smoke run recorded
+  ticket claims of 3,971,690 latch locks and 45,637 B-tree locks at 4
+  threads, with both sites' acquisitions nonzero
+  (`data/runs/20261129T212511800806-tigon_tpcc/run.json`).
+
 - **2026-11-30, Linux CXL host setup (step 1).** Created `venv/` from
   Python 3.14.4 and installed `requirements.txt`; `meson setup --reconfigure
   build` and `meson compile -C build` succeeded. Tigon build succeeded, with
@@ -892,3 +928,10 @@ uninjected. Each point's run.json entry has the shim's counters per site
 - **2026-11-30:** Linux CXL host session step 1 complete: Python
   dependencies installed, Meson and Tigon builds successful; patches 0001
   to 0003 already applied. Step 2 (host facts) is next.
+- **2026-11-30:** Linux CXL host session step 2 complete: recorded CPU/NUMA
+  topology, node memory/free memory and distances, kernel, governor, boost
+  and SMT in Findings. Step 3 (tests and Linux x86-64 inventory) is next.
+- **2026-11-30:** investigated the existing `tigon_cxl` failure before
+  resuming any suite: kernel OOM logs confirm a node-0-bound DRAM run was
+  killed; YCSB RMW's zero B-tree write counters are expected. The suite
+  remains incomplete and was not resumed.
