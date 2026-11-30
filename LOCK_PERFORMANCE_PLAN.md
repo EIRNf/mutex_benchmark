@@ -16,7 +16,7 @@ It is updated as the work proceeds; see "Keeping this file current".
 | Phase | What | Status |
 |---|---|---|
 | 0 | Fix the max benchmark | done on macOS; pinning and the old/new check still to repeat on the CXL host |
-| 1 | Inventory of what each lock is | done on macOS; Linux facts generated, but host Checks are unresolved |
+| 1 | Inventory of what each lock is | done on macOS and the Linux CXL host |
 | 2 | Fence correctness | sweep done on arm64: 20 locks fail, 17 for missing fences (see Phase 2); host sweep and catalog review to do |
 | 3 | Consolidate the software locks, and the Phase 1 fixes | done on arm64 apart from the fence-point review; the fence trims are measured on the host; the sleepers wait for Phase 4 |
 | 4 | Wait policies | pending (user, 2026-11-29): sleeping needs more study first; kernel waiting is unlikely to be available in the target environment |
@@ -28,14 +28,12 @@ It is updated as the work proceeds; see "Keeping this file current".
 Phases 2–4 were inserted on 2026-11-23 (see the decisions log); the old
 Phases 2–5 are now 5–8.
 
-**Next:** on the Linux CXL host, steps 1 (setup/build) and 2 (host facts)
-are complete. Step 3 is blocked: the Python tests passed, the C++ smoke test
-timed out at `lamport_sleeper`, and the generated Linux inventory has 38
-non-empty Checks. Resolve these before step 4; do not treat the current
-inventory output as accepted. The Tigon plan is built
-(`tigon_baseline`, Tigon's commits, aborts and per-site contention per point,
-the DRAM/CXL matrix `experiments/suites/tigon_cxl.toml`); Tigon's part is in
-the fork (`c52628e`) and the pin. Phase 4 is pending.
+**Next:** on the Linux CXL host, steps 1–3 (setup/build, host facts, tests and
+Linux x86-64 inventory) are complete. Step 4, the x86 fence-free check, is
+next. Run it in tmux and record the results before continuing. The Tigon plan
+is built (`tigon_baseline`, Tigon's commits, aborts and per-site contention
+per point, the DRAM/CXL matrix `experiments/suites/tigon_cxl.toml`); Tigon's
+part is in the fork (`c52628e`) and the pin. Phase 4 is pending.
 
 ## Host session (the CXL machine)
 
@@ -219,7 +217,7 @@ Rosetta).
       state shared by every instance (static or `thread_local` data, found
       in the binary); allocation per acquisition (counted by the probe).
 - [x] Known issues (lock bug audit, July 2026, plus what this phase found).
-- [ ] Linux x86-64 facts from the CXL host's compiler (see Next).
+- [x] Linux x86-64 facts from the CXL host's compiler (see Next).
 
 ## Phase 2: fence correctness
 
@@ -638,6 +636,10 @@ uninjected. Each point's run.json entry has the shim's counters per site
   `hopscotch_local` (redundant). `wf_*`: plain loads and stores with
   fences, like the other software locks. Phase 4 pending: sleeping needs
   deeper study, and kernel waiting is unlikely in the target environment.
+- **2026-11-30 (user):** authorize only the narrow initialization fix for
+  `LamportSleeperLock`; keep inventory corrections limited to analyzer/catalog
+  tooling; retain `tigon_cxl.toml`'s 46-thread sweep (`stop = 47`). Do not
+  change the shim or Tigon patches.
 
 ## Findings
 
@@ -692,6 +694,19 @@ uninjected. Each point's run.json entry has the shim's counters per site
   state; the five wait-policy mismatches need review. The generated facts and
   tables are left in the worktree but are not committed because Checks are
   required to be empty. Evidence: `build/meson-logs/testlog.txt`,
+  `inventory/facts/linux-x86_64.csv`, `inventory/LOCK_INVENTORY.md`.
+
+- **2026-11-30, host step 3 completed.** Initialized `LamportSleeperLock`'s
+  allocated `x`, `y` and per-thread `b` state; the previous smoke-test
+  timeout is fixed, with all 10/10 Meson tests passing. Corrected the Linux
+  inventory parser to preserve `#1` in GNU-demangled lambda symbols, follow
+  template-named PLT entries, and exclude the x86-64 `%fs:0x28` stack
+  canary from lock TLS findings. The inventory now has 90 Linux x86-64 facts
+  (compiler 15.2.0) and an empty Checks section; `wait_spin`,
+  `dijkstra_nonatomic_sleeper`, `lamport_sleeper` and `mcs_sleeper` show OS
+  waits, while `yang` shows
+  `sched_yield`. Python tests: 126 passed. Evidence:
+  `build/meson-logs/testlog.txt`, `tests/test_inventory.py`,
   `inventory/facts/linux-x86_64.csv`, `inventory/LOCK_INVENTORY.md`.
 
 - **2026-11-30, Linux CXL host setup (step 1).** Created `venv/` from
@@ -958,3 +973,7 @@ uninjected. Each point's run.json entry has the shim's counters per site
   suite had one 30 s smoke-test timeout at `lamport_sleeper`. Linux inventory
   generated 90 fact rows but 38 Checks, so its outputs were not committed;
   steps 4 onward are paused pending review of the test and inventory results.
+- **2026-11-30:** host step 3 completed after the user-authorized
+  `LamportSleeperLock` initialization fix and inventory analyzer corrections:
+  126 Python tests and all 10 Meson tests pass; the 90-row Linux inventory
+  has no Checks. Step 4 (x86 fence-free check) is next.

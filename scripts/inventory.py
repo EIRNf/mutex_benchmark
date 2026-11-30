@@ -301,9 +301,10 @@ def _parse_instruction(address: int, text: str, arch: str, *, macho: bool) -> In
         elif "//" in text:
             text, _, comment = text.partition("//")
     else:
-        if "#" in text:
-            text, _, comment = text.partition("#")
-            comment = comment.lstrip("#")
+        inline_comment = re.search(r"\s+#+\s*", text)
+        if inline_comment:
+            comment = text[inline_comment.end():]
+            text = text[:inline_comment.start()]
     text, comment = text.strip(), comment.strip()
     parts = text.split(None, 1)
     if not parts:
@@ -362,6 +363,7 @@ CALL_CLASSES = [  # (class, pattern on the callee's readable name)
     ("throws", re.compile(r"__cxa_throw|__cxa_allocate_exception|__throw_|__assert_rtn|__assert_fail")),
 ]
 _TLS_HELPERS = re.compile(r"__tls_get_addr|__tlv_get_addr|__emutls")
+_X86_STACK_GUARD = re.compile(r"%fs:0x28\b")
 
 
 @dataclass
@@ -427,7 +429,8 @@ def analyse(binary: Binary, entry: int) -> CodeFacts:
                 other = binary.function_containing(target)
                 if other is not None:
                     stack.append(other.start)
-            if binary.arch != "arm64" and "%fs:" in ins.operands:
+            if (binary.arch != "arm64" and "%fs:" in ins.operands
+                    and not _X86_STACK_GUARD.search(ins.operands)):
                 facts.thread_local.add("(thread-local access)")
     facts.functions = len(seen)
     return facts
@@ -516,7 +519,7 @@ def _branch(arch: str, ins: Instruction) -> tuple[int | None, str | None, bool]:
             return None, None, m.startswith("call")
     if comment.startswith("symbol stub for: "):
         return None, comment[len("symbol stub for: "):], False
-    plt = re.search(r"<([^>]+)@plt>", ops)
+    plt = re.search(r"<(.+)@plt>", ops)
     if plt:
         return None, plt.group(1), False
     plain = ops.split(" <")[0]  # drop a `<symbol>` annotation (demangled names hold commas)

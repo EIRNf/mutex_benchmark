@@ -116,6 +116,19 @@ Idx Name          Size      VMA               LMA               File off  Algn
  23 .bss          00000010  0000000000004040  0000000000004040  00003040  2**3
 """
 ELF_SYMBOLS = "0000000000004040 l     O .bss\t0000000000000008              Demo::tail\n"
+ELF_TEMPLATE_PLT_TEXT = """\
+0000000000001000 <Demo::lock(unsigned long)>:
+    1000:\tcall   1200 <void std::__atomic_wait_address_bare<std::__atomic_semaphore::_M_acquire()::{lambda()#1}>(int const*)@plt>
+    1005:\tjmp    1100 <YieldEvery<1024u>::pause()@plt>
+
+0000000000001100 <YieldEvery<1024u>::pause()>:
+    1100:\tcall   1200 <sched_yield@plt>
+    1105:\tret
+
+0000000000001180 <Guard::lock()>:
+    1180:\tmov    %fs:0x28,%rax
+    1188:\tret
+"""
 
 
 class DisassemblyTests(unittest.TestCase):
@@ -148,6 +161,17 @@ class DisassemblyTests(unittest.TestCase):
         self.assertEqual(facts.static_data, {"Demo::tail"})
         self.assertEqual(facts.thread_local, {"(thread-local access)"})
         self.assertEqual(facts.functions, 2)
+
+    def test_linux_template_plt_calls_reach_waits_and_yields(self):
+        binary = parse_disassembly(ELF_TEMPLATE_PLT_TEXT, ELF_SECTIONS, "", "x86_64", macho=False)
+        facts = analyse(binary, 0x1000)
+        self.assertIn("OS wait", facts.calls)
+        self.assertEqual(facts.calls["yield"], {"sched_yield"})
+
+    def test_linux_stack_guard_is_not_reported_as_lock_thread_local_state(self):
+        binary = parse_disassembly(ELF_TEMPLATE_PLT_TEXT, ELF_SECTIONS, "", "x86_64", macho=False)
+        facts = analyse(binary, 0x1180)
+        self.assertEqual(facts.thread_local, set())
 
 
 class TableTests(unittest.TestCase):

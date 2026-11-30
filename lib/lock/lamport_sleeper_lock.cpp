@@ -10,6 +10,11 @@ public:
         this->x = (volatile size_t*)malloc(sizeof(size_t));;
         this->y = (volatile size_t*)malloc(sizeof(size_t));;
         this->b=(volatile bool*)malloc(sizeof(bool) * num_threads);
+        *this->x = 0;
+        *this->y = 0;
+        for (size_t i = 0; i < num_threads; i++) {
+            this->b[i] = false;
+        }
         this->num_threads = num_threads;
     }
 
