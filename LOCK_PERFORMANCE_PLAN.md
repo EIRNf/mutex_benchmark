@@ -17,7 +17,7 @@ It is updated as the work proceeds; see "Keeping this file current".
 |---|---|---|
 | 0 | Fix the max benchmark | done on macOS; pinning and the old/new check still to repeat on the CXL host |
 | 1 | Inventory of what each lock is | done on macOS and the Linux CXL host |
-| 2 | Fence correctness | sweep done on arm64: 20 locks fail, 17 for missing fences (see Phase 2); host sweep and catalog review to do |
+| 2 | Fence correctness | arm64 sweep done; Linux x86-64 attempt inconclusive (control passes; see Findings) |
 | 3 | Consolidate the software locks, and the Phase 1 fixes | done on arm64 apart from the fence-point review; the fence trims are measured on the host; the sleepers wait for Phase 4 |
 | 4 | Wait policies | pending (user, 2026-11-29): sleeping needs more study first; kernel waiting is unlikely to be available in the target environment |
 | 5 | Correctness check on the target host | not started |
@@ -28,12 +28,12 @@ It is updated as the work proceeds; see "Keeping this file current".
 Phases 2–4 were inserted on 2026-11-23 (see the decisions log); the old
 Phases 2–5 are now 5–8.
 
-**Next:** on the Linux CXL host, steps 1–3 (setup/build, host facts, tests and
-Linux x86-64 inventory) are complete. Step 4, the x86 fence-free check, is
-next. Run it in tmux and record the results before continuing. The Tigon plan
-is built (`tigon_baseline`, Tigon's commits, aborts and per-site contention
-per point, the DRAM/CXL matrix `experiments/suites/tigon_cxl.toml`); Tigon's
-part is in the fork (`c52628e`) and the pin. Phase 4 is pending.
+**Next:** on the Linux CXL host, steps 1–3 are complete. Step 4 was attempted,
+but is not accepted as a valid check: `unfenced_ticket` passed all lock-level
+runs, as its source documents for x86. Pause before step 5 for a decision on
+whether to record the sweep as informational and proceed, or revise the x86
+validation. The Tigon CXL matrix remains gated on showing its screen results
+and asking first. Phase 4 is pending.
 
 ## Host session (the CXL machine)
 
@@ -67,10 +67,12 @@ the run folders in the log and copy them back with `rsync` when asked.
    inventory --no-build`: commit `inventory/facts/linux-x86_64.csv` and the
    regenerated table; its Checks must stay empty.
 4. **Fence-free check on x86** (Phase 2 on the host): `scripts/fence_check.sh
-   > fence-x86.txt` (every lock, about 15 minutes). `unfenced_ticket` must fail
-   lock-level; any other failure or hang goes to Findings. Add a
-   `[[checks]]` entry for `linux-x86_64` to `inventory/fence_check.toml`
-   (`passed`, `missing_fences`, `hangs`), as the darwin-arm64 ones are.
+   > fence-x86.txt` (every lock, about 15 minutes). The x86 run is valid only
+   if `unfenced_ticket` fails lock-level; its source says x86 ordering hides
+   the missing fences, so if it passes, record the run as inconclusive and
+   pause for a decision before step 5. Record any other failure or hang in
+   Findings. Add a `[[checks]]` entry for `linux-x86_64` to
+   `inventory/fence_check.toml` only for an accepted check.
 5. **Pinning smoke test** (Phase 0 on the host): `venv/bin/python -m scripts
    run -o capture=throughput -o locks.include=ticket -o sweep.var=threads -o
    sweep.start=1 -o sweep.stop=4 -o sweep.step=1 -o workload.pin=compact -o
@@ -271,6 +273,8 @@ not the CXL host.
       **lock-level mode is the oracle**; a thread-level pass proves little.
       Still worth adding: a multi-word record written in the critical section
       and checked by the next holder.
+      The host x86-64 run on 2026-11-30 confirms the control passes there;
+      see Findings. The arm64 run remains the positive-control validation.
 - [ ] **Static review**: the three fence points per lock, recorded in the
       catalog, starting from the 2026-11-23 audit table in Findings.
 - [ ] The min and grouped benchmarks still fence their critical sections
@@ -709,6 +713,19 @@ uninjected. Each point's run.json entry has the shim's counters per site
   `build/meson-logs/testlog.txt`, `tests/test_inventory.py`,
   `inventory/facts/linux-x86_64.csv`, `inventory/LOCK_INVENTORY.md`.
 
+- **2026-11-30, host step 4 attempted (inconclusive).** The complete x86-64
+  sweep produced 540 rows and exited 0. `unfenced_ticket` had zero failures
+  and hangs in all 15 lock-level runs, so it does not meet the check's
+  acceptance condition; its source documents that x86 ordering hides this
+  missing-fence bug. `null` failed all 30 runs as expected. Five additional
+  lock-level hangs occurred at 2 threads: `threadlocal_ticket` (1/5),
+  `tree_bl_elevator` (3/5), `tree_bl_elevator_nca` (1/5),
+  `tree_lamport_elevator` (2/5) and `tree_lamport_elevator_nca` (2/5);
+  all other rows had zero failures and hangs. No `linux-x86_64` check entry
+  was added because the positive control did not validate the harness.
+  Evidence: `fence-x86.txt`, `lib/lock/unfenced_ticket_control.cpp`,
+  `scripts/fence_check.sh`.
+
 - **2026-11-30, Linux CXL host setup (step 1).** Created `venv/` from
   Python 3.14.4 and installed `requirements.txt`; `meson setup --reconfigure
   build` and `meson compile -C build` succeeded. Tigon build succeeded, with
@@ -977,3 +994,7 @@ uninjected. Each point's run.json entry has the shim's counters per site
   `LamportSleeperLock` initialization fix and inventory analyzer corrections:
   126 Python tests and all 10 Meson tests pass; the 90-row Linux inventory
   has no Checks. Step 4 (x86 fence-free check) is next.
+- **2026-11-30:** host step 4 attempted in tmux. The 540-row sweep's
+  `unfenced_ticket` control passed as expected on x86, contrary to the
+  step's acceptance criterion; other lock-level hangs are recorded in
+  Findings. Awaiting a decision before step 5.

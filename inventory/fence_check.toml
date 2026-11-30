@@ -11,8 +11,9 @@
 # listed at all, keeps the shim's full fence after each acquisition and
 # before each release (`tigon.shim_fence = "auto"`).
 #
-# Add a [[checks]] entry for each new sweep (the CXL host's x86-64 sweep is
-# still to do); a lock passes if it passed the newest check that ran it.
+# Add a [[checks]] entry for each accepted sweep; a lock passes if it passed
+# the newest check that ran it. The 2026-11-30 x86-64 attempt is inconclusive:
+# unfenced_ticket passed there as expected on x86; see LOCK_PERFORMANCE_PLAN.md.
 # mcs_local, halfnode and hopscotch_local were retired on 2026-11-29; they
 # stay in the 2026-11-23 results as recorded.
 
