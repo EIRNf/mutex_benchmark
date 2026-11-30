@@ -1248,3 +1248,14 @@ uninjected. Each point's run.json entry has the shim's counters per site
   end in DRAM; the earlier OOMs also killed the session's shell (adj 300)
   before the benchmark. Nothing else was run; the screen and full matrix
   remain paused.
+  Recorded in commit `5409ac7`.
+- **2026-11-30:** preflight before the user's suite run. The largest CXL
+  point, `cxl/tpcc-neworder-sites-latch+btree` at 46 threads with
+  linear_bl_elevator and `seconds = 3`, completed on node 1 with a 42.44 GiB
+  peak (node 1 had about 47 GiB free; no OOM), so CXL's 46-thread points fit
+  but with little margin for NewOrder. A test of `systemd-run --user --scope
+  -p OOMPolicy=continue` showed that with the default policy a child's OOM
+  kill takes the whole scope (parent shell and suite included) down, and with
+  `continue` only the victim dies. The other `tgrep` user is another person's
+  Copilot session, not ours. Evidence (gitignored): `data/footprint/runs/hi-tpcc-neworder`,
+  `samples-hi.log`.
