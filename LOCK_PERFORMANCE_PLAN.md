@@ -30,9 +30,9 @@ Phases 2–5 are now 5–8.
 
 **Next:** on the Linux CXL host, steps 1–3 are complete; step 4 remains
 inconclusive because the x86 positive control passed. The user chose to keep
-that result informational and proceed. Step 5 (pinning smoke test) is
-complete; step 6 (Tigon check) is next. The Tigon CXL matrix remains gated on
-showing its screen results and asking first. Phase 4 is pending.
+that result informational and proceed. Steps 5 (pinning smoke test) and 6
+(Tigon check) are complete. Next run only the short Tigon CXL screen; show
+its results and ask before starting the full matrix. Phase 4 is pending.
 
 ## Host session (the CXL machine)
 
@@ -86,13 +86,15 @@ the run folders in the log and copy them back with `rsync` when asked.
    for both locks (the baseline counts too). `tigon_stats.csv` in the run
    folder.
 7. **The DRAM/CXL matrix** (`experiments/suites/tigon_cxl.toml`; its comments
-   explain each workload). Set its two `node` values and `sweep.stop` for
-   this host, check the CXL node's free memory against the estimate in the
-   file, then screen: `venv/bin/python -m scripts suite
-   experiments/suites/tigon_cxl.toml -o seconds=2 -o repetitions=1`. Look in
-   suite.json and each run.json for failed or hung points (their reasons are
-   recorded), then run the full matrix (about 10 h of benchmark time, more
-   with Tigon's loading). Afterwards: `venv/bin/python -m scripts compare
+   explain each workload). Set its two `node` values for this host, retain
+   `sweep.stop = 47` per the user's decision, and check the CXL node's free
+   memory against the estimate in the file. Then screen:
+   `venv/bin/python -m scripts suite experiments/suites/tigon_cxl.toml
+   -o seconds=2 -o repetitions=1`. Look in suite.json and each run.json for
+   failed or hung points (their reasons are recorded). Stop, show the screen
+   results, and ask the user before starting the full matrix (about 10 h of
+   benchmark time, more with Tigon's loading). Afterwards:
+   `venv/bin/python -m scripts compare
    <suite folder>` (DRAM against CXL, per lock), each run's speedup table
    against `tigon_baseline`, and each run's `tigon_stats.csv`.
 8. **Report** under Findings, per workload and environment: which locks beat
@@ -738,6 +740,18 @@ uninjected. Each point's run.json entry has the shim's counters per site
   free and node 1 had 48,297 MB free. Evidence: the run folder's `run.json`
   and `raw/*.csv`.
 
+- **2026-11-30, host step 6 Tigon check.** Run
+  `data/runs/20261130T051643355686-tigon_tpcc` completed on `threadripper`
+  (Linux 7.0.0-mk1+, Ryzen Threadripper 7960X; `powersave`, boost and SMT
+  enabled; node 0 had 3,476 MB free and node 1 had 48,297 MB free). All four
+  points were written (ticket and `tigon_baseline`, 4 and 8 threads).
+  Ticket shim stats had `claimed_on_first_use=0`, `peak_live_threads` 5/6
+  and 9/10, and positive latch and B-tree claims. Both locks recorded
+  positive commits/s and nonzero latch acquisitions and B-tree writes;
+  `tigon_stats.csv` has four rows. Commits/s: ticket 119,774 (4T) and
+  167,969 (8T); baseline 147,056 (4T) and 229,488 (8T). Evidence:
+  the run folder's `run.json` and `tigon_stats.csv`.
+
 - **2026-11-30, Linux CXL host setup (step 1).** Created `venv/` from
   Python 3.14.4 and installed `requirements.txt`; `meson setup --reconfigure
   build` and `meson compile -C build` succeeded. Tigon build succeeded, with
@@ -1014,3 +1028,6 @@ uninjected. Each point's run.json entry has the shim's counters per site
 - **2026-11-30:** host step 5 pinning smoke test completed: all 100 worker
   rows report pinning to compact CPUs 0–3 on NUMA node 0. Step 6 (Tigon check)
   is next.
+- **2026-11-30:** host step 6 Tigon check completed: all four points and both
+  sites recorded valid counters for ticket and `tigon_baseline`. Next is the
+  short Tigon CXL screen; pause and ask before the full matrix.
