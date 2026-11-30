@@ -31,8 +31,9 @@ Phases 2–5 are now 5–8.
 **Next:** on the Linux CXL host, steps 1–3 are complete; step 4 remains
 inconclusive because the x86 positive control passed. The user chose to keep
 that result informational and proceed. Steps 5 (pinning smoke test) and 6
-(Tigon check) are complete. Next run only the short Tigon CXL screen; show
-its results and ask before starting the full matrix. Phase 4 is pending.
+(Tigon check) are complete. The short Tigon CXL screen was attempted in tmux
+but hit a node-0-local OOM during its first DRAM run. Pause before retrying
+the screen or starting the full matrix; see Findings. Phase 4 is pending.
 
 ## Host session (the CXL machine)
 
@@ -93,7 +94,8 @@ the run folders in the log and copy them back with `rsync` when asked.
    -o seconds=2 -o repetitions=1`. Look in suite.json and each run.json for
    failed or hung points (their reasons are recorded). Stop, show the screen
    results, and ask the user before starting the full matrix (about 10 h of
-   benchmark time, more with Tigon's loading). Afterwards:
+   benchmark time, more with Tigon's loading). If the screen hits an OOM,
+   pause before retrying it or starting the full matrix. Afterwards:
    `venv/bin/python -m scripts compare
    <suite folder>` (DRAM against CXL, per lock), each run's speedup table
    against `tigon_baseline`, and each run's `tigon_stats.csv`.
@@ -752,6 +754,21 @@ uninjected. Each point's run.json entry has the shim's counters per site
   167,969 (8T); baseline 147,056 (4T) and 229,488 (8T). Evidence:
   the run folder's `run.json` and `tigon_stats.csv`.
 
+- **2026-11-30, host step 7 screen (incomplete, OOM).** The short screen
+  selected all 36 environment/workload/site runs, 11 locks and 7 thread
+  counts (4, 11, 18, 25, 32, 39, 46); its estimate was 2 h 18 min. It
+  started `dram/ycsb-uniform-sites-latch` in tmux and reached the 32-thread
+  points. At 05:21:48 UTC the kernel reported
+  `CONSTRAINT_MEMORY_POLICY,nodemask=0`; at 05:21:52 it killed `bench_ycsb`
+  (about 4,989 MB anonymous RSS). The CXL node still had about 48 GB free,
+  but the process was bound to node 0. The OOM also killed the monitor's
+  `sleep` and other low-memory processes. The tmux screen ended without an
+  exit marker; `suite.json` and the child `run.json` remain `running`, and
+  the screen did not complete. No full matrix was started. Evidence:
+  `data/suites/20261130T051906862079-tigon_cxl/suite.json`,
+  `suite.log`, `dram/ycsb-uniform-sites-latch/logs/0.log`, partial `raw/`
+  files, and the kernel log at 05:21:48–05:21:52 UTC.
+
 - **2026-11-30, Linux CXL host setup (step 1).** Created `venv/` from
   Python 3.14.4 and installed `requirements.txt`; `meson setup --reconfigure
   build` and `meson compile -C build` succeeded. Tigon build succeeded, with
@@ -1031,3 +1048,7 @@ uninjected. Each point's run.json entry has the shim's counters per site
 - **2026-11-30:** host step 6 Tigon check completed: all four points and both
   sites recorded valid counters for ticket and `tigon_baseline`. Next is the
   short Tigon CXL screen; pause and ask before the full matrix.
+- **2026-11-30:** the short Tigon CXL screen started in tmux but was
+  interrupted by a node-0-local OOM during `dram/ycsb-uniform-sites-latch`.
+  The suite did not complete; no full matrix was started. Pause before
+  retrying the screen or starting the full matrix.
