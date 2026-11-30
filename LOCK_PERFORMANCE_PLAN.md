@@ -16,7 +16,7 @@ It is updated as the work proceeds; see "Keeping this file current".
 | Phase | What | Status |
 |---|---|---|
 | 0 | Fix the max benchmark | done on macOS; pinning and the old/new check still to repeat on the CXL host |
-| 1 | Inventory of what each lock is | done on macOS (arm64 and x86-64 builds); Linux facts to add on the CXL host |
+| 1 | Inventory of what each lock is | done on macOS; Linux facts generated, but host Checks are unresolved |
 | 2 | Fence correctness | sweep done on arm64: 20 locks fail, 17 for missing fences (see Phase 2); host sweep and catalog review to do |
 | 3 | Consolidate the software locks, and the Phase 1 fixes | done on arm64 apart from the fence-point review; the fence trims are measured on the host; the sleepers wait for Phase 4 |
 | 4 | Wait policies | pending (user, 2026-11-29): sleeping needs more study first; kernel waiting is unlikely to be available in the target environment |
@@ -28,9 +28,11 @@ It is updated as the work proceeds; see "Keeping this file current".
 Phases 2–4 were inserted on 2026-11-23 (see the decisions log); the old
 Phases 2–5 are now 5–8.
 
-**Next:** on the Linux CXL host, continue the "Host session" below. Steps 1
-(setup/build) and 2 (host facts) are complete; next run tests and generate
-the Linux x86-64 inventory (step 3). The Tigon plan is built
+**Next:** on the Linux CXL host, steps 1 (setup/build) and 2 (host facts)
+are complete. Step 3 is blocked: the Python tests passed, the C++ smoke test
+timed out at `lamport_sleeper`, and the generated Linux inventory has 38
+non-empty Checks. Resolve these before step 4; do not treat the current
+inventory output as accepted. The Tigon plan is built
 (`tigon_baseline`, Tigon's commits, aborts and per-site contention per point,
 the DRAM/CXL matrix `experiments/suites/tigon_cxl.toml`); Tigon's part is in
 the fork (`c52628e`) and the pin. Phase 4 is pending.
@@ -675,6 +677,23 @@ uninjected. Each point's run.json entry has the shim's counters per site
   threads, with both sites' acquisitions nonzero
   (`data/runs/20261129T212511800806-tigon_tpcc/run.json`).
 
+- **2026-11-30, host step 3 test and inventory results.** Python unittest:
+  124 passed. `ninja -C build test`: 9/10 passed; Meson's
+  `mutex_factory_smoketest` timed out after 30.53 s, with output ending at
+  `lamport` before the next catalog entry, `lamport_sleeper`. Meson supplied
+  `MALLOC_PERTURB_=127`; `LamportSleeperLock::init` mallocs `x`, `y` and `b`
+  without initializing them, so the timeout is consistent with entering its
+  semaphore wait on uninitialized state. No lock code was changed. The
+  inventory binary already existed; `venv/bin/python -m scripts inventory
+  --no-build` generated 90 Linux x86-64 fact rows (compiler 15.2.0), but its
+  Checks section has 38 entries: 33 shared-state/TLS warnings and 5 wait
+  policy mismatches. The TLS evidence includes `__stack_chk_fail` in the
+  same disassembly facts and may be stack-protector TLS rather than lock
+  state; the five wait-policy mismatches need review. The generated facts and
+  tables are left in the worktree but are not committed because Checks are
+  required to be empty. Evidence: `build/meson-logs/testlog.txt`,
+  `inventory/facts/linux-x86_64.csv`, `inventory/LOCK_INVENTORY.md`.
+
 - **2026-11-30, Linux CXL host setup (step 1).** Created `venv/` from
   Python 3.14.4 and installed `requirements.txt`; `meson setup --reconfigure
   build` and `meson compile -C build` succeeded. Tigon build succeeded, with
@@ -935,3 +954,7 @@ uninjected. Each point's run.json entry has the shim's counters per site
   resuming any suite: kernel OOM logs confirm a node-0-bound DRAM run was
   killed; YCSB RMW's zero B-tree write counters are expected. The suite
   remains incomplete and was not resumed.
+- **2026-11-30:** host step 3 attempted: 124 Python tests passed; the Meson
+  suite had one 30 s smoke-test timeout at `lamport_sleeper`. Linux inventory
+  generated 90 fact rows but 38 Checks, so its outputs were not committed;
+  steps 4 onward are paused pending review of the test and inventory results.
