@@ -26,10 +26,16 @@ run each of them in:
     file = "../tigon_ycsb.toml"        # start from an experiment file, relative to this one
     vary = { "tigon.partition_ratio" = ["threads", "half", "quarter"] }
     environments = ["cxl-high"]        # optional: run only in these environments
+    sweep_max = { "cxl-high" = 25 }    # optional: end the sweep early in some environments
 
 Each run's settings are layered: defaults < file < the entry's own keys <
 vary < the environment's memory < command-line overrides. ``vary`` expands
 one entry into one experiment per value (per combination for several keys).
+``sweep_max`` lowers the sweep's ``stop`` for the named environments only
+(never raises it), for an experiment that does not fit one environment at
+the larger points: the experiment keeps its name, so ``compare`` still pairs
+it across environments, and ``--list`` shows the shorter sweep as fewer
+points. A command-line ``-o sweep.stop=...`` overrides it.
 A max experiment's name declares its added work and pinning, however they
 were set: vary = { "workload.critical_ns" = [0, 200] } gives experiments
 "max" (the roof) and "max-cs200ns".
@@ -302,15 +308,27 @@ def _with_work_tag(name: str, data: dict, overrides) -> str:
 
 
 def _expand_experiment(index: int, raw, defaults: dict, base_dir: str, environment_names):
-    """One [[experiments]] entry -> [(name, raw config data, sets memory, environments)].
+    """One [[experiments]] entry -> [(name, raw config data, sets memory, environments, sweep_max)].
 
-    environments is the entry's `environments` filter, or None for all.
+    environments is the entry's `environments` filter, or None for all;
+    sweep_max maps environment names to the largest sweep value to run there.
     """
     where = f"experiments[{index}]"
     entry = copy.deepcopy(_table(raw, where))
     file_ref = entry.pop("file", None)
     vary = entry.pop("vary", None)
     only_in = entry.pop("environments", None)
+    sweep_max = entry.pop("sweep_max", None)
+    if sweep_max is not None:
+        _table(sweep_max, f"{where}.sweep_max")
+        for env_name, limit in sweep_max.items():
+            if env_name not in environment_names:
+                raise ConfigError(
+                    f"`{where}.sweep_max` names {env_name!r}, which is not an environment; "
+                    f"choose from {', '.join(environment_names) or '(none defined)'}"
+                )
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+                raise ConfigError(f"`{where}.sweep_max.{env_name}` must be a whole number >= 1; got {limit!r}")
     if only_in is not None:
         if not environment_names:
             raise ConfigError(f"`{where}.environments` needs [[environments]] to choose from")
@@ -357,7 +375,7 @@ def _expand_experiment(index: int, raw, defaults: dict, base_dir: str, environme
                 raise ConfigError(f"`{where}.vary`: {exc}") from None
             if key not in _WORK_TAG_KEYS:
                 parts.append(f"{key.rsplit('.', 1)[-1]}-{_label(value)}")
-        expanded.append(("-".join(parts), run_data, sets_memory, only_in))
+        expanded.append(("-".join(parts), run_data, sets_memory, only_in, sweep_max))
     return expanded
 
 
@@ -395,18 +413,24 @@ def suite_from_data(data: dict, overrides=(), *, base_dir: str = ".", default_na
     for index, raw in enumerate(raw_experiments):
         experiments.extend(_expand_experiment(index, raw, defaults, base_dir, environment_names))
     experiments = [
-        (_with_work_tag(exp_name, exp_data, overrides), exp_data, sets_memory, only_in)
-        for exp_name, exp_data, sets_memory, only_in in experiments
+        (_with_work_tag(exp_name, exp_data, overrides), exp_data, sets_memory, only_in, sweep_max)
+        for exp_name, exp_data, sets_memory, only_in, sweep_max in experiments
     ]
-    _check_unique([exp_name for exp_name, _, _, _ in experiments], "experiment")
+    _check_unique([exp_name for exp_name, _, _, _, _ in experiments], "experiment")
 
     runs = []
     for env in environments or [None]:
-        for exp_name, exp_data, sets_memory, only_in in experiments:
+        for exp_name, exp_data, sets_memory, only_in, sweep_max in experiments:
             if only_in is not None and env.name not in only_in:
                 continue
             key = f"{env.name}/{exp_name}" if env else exp_name
             run_data = copy.deepcopy(exp_data)
+            limit = (sweep_max or {}).get(env.name) if env else None
+            if limit is not None:
+                sweep = run_data.get("sweep")
+                if not isinstance(sweep, dict) or not isinstance(sweep.get("stop"), int):
+                    raise ConfigError(f"run {key}: `sweep_max` needs the experiment to have a sweep with a `stop`")
+                sweep["stop"] = min(sweep["stop"], limit)
             if env is not None and env.memory is not None:
                 if sets_memory:
                     raise ConfigError(

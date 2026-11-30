@@ -40,9 +40,13 @@ with `oom-kill` and left stale `running` records. The rest of the screen and
 the full matrix were not run. A separate CXL-node rerun of the same point
 completed at about 5.84 GiB RSS, confirming that the workload fits node 1 but
 not the available DRAM-node budget. The selected CXL point is complete; the
-suite remains incomplete because no other runs were selected. Do not retry
-the broader screen unchanged; ask the user before changing workload size,
-thread count or placement. Phase 4 is pending.
+suite remains incomplete because no other runs were selected. The user then
+chose per-workload DRAM thread caps (`sweep_max` in `tigon_cxl.toml`: YCSB 18,
+Payment 11, Mixed and NewOrder 4; CXL keeps the full sweep). An end-to-end
+DRAM check of the caps was stopped after a node-0 OOM caused by other
+processes (see Findings). The short screen and the full matrix have not been
+run; ask the user before running either, and before changing workload size or
+placement. Phase 4 is pending.
 
 ## Host session (the CXL machine)
 
@@ -659,6 +663,13 @@ uninjected. Each point's run.json entry has the shim's counters per site
   change the shim or Tigon patches.
 - **2026-11-30 (user):** keep the x86 fence sweep informational and
   inconclusive, without a `linux-x86_64` check entry, and continue to step 5.
+- **2026-11-30 (user):** run the DRAM environment of `tigon_cxl.toml` only up
+  to the thread count that fits node 0, per workload family, and leave CXL's
+  sweep as it is. Not chosen: one common cap, spilling DRAM onto the CXL
+  node, or a smaller workload in DRAM. Implemented as a new suite key,
+  `sweep_max`, which lowers one experiment's sweep `stop` in the named
+  environments only (`scripts/suite.py`, README, `tests/test_suite.py`); the
+  lock code, shim and Tigon patches are unchanged.
 
 ## Findings
 
@@ -873,6 +884,59 @@ uninjected. Each point's run.json entry has the shim's counters per site
   `Schema.h`, `apps/tigon_db_bench/tigon/common/FixedString.h`,
   `lib/lock/mcs_lock.cpp`, `lib/utils/region_layout.hpp`, and
   `inventory/facts/linux-x86_64.csv`.
+
+- **2026-11-30, DRAM thread caps, and what else lives on node 0.** Peak
+  memory (VmHWM) of each candidate point was measured on the CXL node, so an
+  overshoot could not OOM node 0: both sites (`latch,btree`), the two
+  largest locks (mcs and linear_bl_elevator; the worse is shown), one
+  repetition. GiB, with the run length in brackets:
+
+  | experiment | 4 threads | 11 | 18 | 25 |
+  |---|---|---|---|---|
+  | ycsb-uniform | | | 2.52 (5 s) | 4.13 (5 s) |
+  | ycsb-hot | | | 2.23 (3 s) | |
+  | ycsb-index | | | 2.55 (3 s), 2.84 (5 s) | 4.65 (5 s) |
+  | tpcc-payment | 1.03 (3 s), 1.28 (5 s) | 2.29 (3 s), 2.73 (5 s) | 6.25 (5 s) | |
+  | tpcc-mixed | 1.51 (3 s), 1.97 (5 s) | 3.58 (3 s), 5.17 (5 s) | 10.54 (5 s) | |
+  | tpcc-neworder | 2.95 (3 s), 4.49 (5 s) | 11.06 (5 s) | 19.48 (5 s) | |
+
+  TPC-C NewOrder and Mixed insert rows, each with its own lock, so their
+  footprint also grows with run time (NewOrder at 4 threads: 2.95 GiB at
+  3 s, 4.49 GiB at 5 s). The rule is a peak under 3.0 GiB at the suite's
+  `seconds = 3`: YCSB 18 threads, Payment 11, Mixed 4, NewOrder 4. In DRAM
+  that is 3, 2, 1 and 1 sweep points against CXL's 7 (`--list`). The caps
+  assume `seconds = 3`: at 5 s NewOrder's first point no longer fits node 0.
+  A first part of an end-to-end DRAM check agreed with the CXL numbers:
+  `dram/ycsb-uniform-sites-latch+btree`, 18 threads, all 11 locks, on node 0
+  itself peaked at 2.51 GiB (linear_bl_elevator; mcs 2.47, bakery 2.23).
+
+  What the three OOM events show about node 0 (15,268 MB; 2.5 GB is tmpfs
+  and swap is full at 8,185 of 8,191 MB, so nothing can be paged out). The
+  kernel's task table at 05:21:53 and 05:41:33 lists 8.2-8.4 GiB of anonymous
+  memory on node 0: `bench_ycsb` held 4.6-4.8 GiB and 4.25 GiB, and the rest
+  was other processes (`MainThread` and `copilot-runtime`, 0.4-0.85 GiB each;
+  `tgrep` 0.26 and 0.48 GiB). Those two OOMs were the benchmark's own
+  footprint. Killing the shell: at 05:21:54 the kernel killed `sleep`, `bash`
+  and `rg` of the session (`session-1035.scope`, `oom_score_adj` 300) and
+  another user's `pulseaudio` and `at-spi2-registryd` (adj 200) before
+  `bench_ycsb` (adj 0) at 05:21:58; this fits the kernel's scoring, where an
+  adj of 300 outweighs a benchmark that is still growing. In the 05:41
+  reproduction the benchmark had adj 1000, so only it was killed, and the
+  run's tmux scope then failed with `oom-kill`. At 06:32:16, during the DRAM
+  check, the benchmark held only 0.2 GiB but node 0 ran out: two `tgrep`
+  processes (the Copilot SDK's text-search index server; the instances now
+  running are children of the VS Code server's `copilot-runtime`) held 3.70
+  and 2.60 GiB. The kernel killed the session's `sleep`, `pulseaudio` and
+  `dbus-daemon` (uid 110) and one `tgrep`, the other has since exited, and
+  the benchmark survived. The check
+  was stopped there and not retried. So the caps bound the benchmark's own
+  footprint but cannot protect against other tenants of node 0 growing: look
+  at `numactl --hardware` before a DRAM run. Not done, needs a decision:
+  giving the benchmark `oom_score_adj` 1000 in the runner so it is killed
+  before the shell, and limiting `tgrep`. Evidence (gitignored):
+  `data/footprint/` (`samples.log`, `samples-t4.log`, `samples-3s.log`,
+  `runs/`, `verify-samples.log`, `verify-node0.log`, `dram-verify.console.log`);
+  `journalctl -k` at 05:21:54, 05:41:34 and 06:32:16.
 
 - **2026-11-30, Linux CXL host setup (step 1).** Created `venv/` from
   Python 3.14.4 and installed `requirements.txt`; `meson setup --reconfigure
@@ -1175,4 +1239,12 @@ uninjected. Each point's run.json entry has the shim's counters per site
   occurred. This isolates node-0 capacity as the failure cause and confirms
   that thread count affects both record count and per-lock MCS state, while
   keys per partition scale record count linearly. Only the single selected
-  point was run; the full matrix remains paused.
+  point was run; the full matrix remains paused. Recorded in commit `40f4c65`.
+- **2026-11-30:** per the user's choice, capped the DRAM sweeps per workload
+  (`sweep_max` in `tigon_cxl.toml`: YCSB 18, Payment 11, Mixed and NewOrder 4)
+  from peak memory measured on the CXL node, and added the `sweep_max` suite
+  key with a test and README text. The DRAM check was stopped after a node-0
+  OOM caused by `tgrep` processes, so the caps are not yet confirmed end to
+  end in DRAM; the earlier OOMs also killed the session's shell (adj 300)
+  before the benchmark. Nothing else was run; the screen and full matrix
+  remain paused.

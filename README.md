@@ -187,6 +187,7 @@ bench = "max"                       # named after the bench unless `name` is set
 file = "../tigon_ycsb.toml"         # start from an experiment file
 vary = { "tigon.partition_ratio" = ["threads", "half", "quarter"] }  # one experiment per value
 environments = ["cxl-slow"]         # optional: run only in these environments
+sweep_max   = { cxl-slow = 25 }     # optional: end the sweep early in some environments
 ```
 
 A run's settings are layered: `[defaults]`, then the experiment's `file`, its
@@ -194,6 +195,13 @@ own keys, its `vary` value, the environment's `memory`, and last the `-o`
 overrides. Overrides apply to every run in the suite, even with `--only`, and
 every run is validated before anything starts, so a setting that only some
 runs accept (such as `tigon.zipf`, YCSB only) belongs in the suite file.
+
+`sweep_max` lowers the sweep's `stop` for the named environments only (it never
+raises it), for an experiment that does not fit one environment at the larger
+points, such as a Tigon database that outgrows DRAM. The experiment keeps its
+name, so `compare` still pairs it across environments (over the points they
+share), and `--list` shows the shorter sweep as fewer points. It is applied
+before the `-o` overrides, so `-o sweep.stop=...` replaces it.
 
 The suite folder, `data/suites/<timestamp>-<name>/` (or `--dir`), holds
 `suite.toml` (the file as given), `suite.json` (the plan, each run's status,

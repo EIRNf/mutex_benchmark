@@ -155,8 +155,25 @@ class ExpansionTests(unittest.TestCase):
         self.assertEqual([run.key for run in s.runs], ["near/max", "far/max", "far/min"])
         self.assertTrue(describe_suite(s).startswith("Suite demo: 3 runs\n"))
 
+    def test_sweep_max_shortens_the_sweep_in_the_named_environment_only(self):
+        text = SUITE.replace('[[experiments]]\nbench = "min"',
+                             '[[experiments]]\nbench = "min"\nsweep_max = { far = 1 }')
+        s = suite(text)
+        stops = {run.key: run.cfg.sweep.stop for run in s.runs}
+        self.assertEqual(stops, {"near/max": 2, "near/min": 2, "far/max": 2, "far/min": 1})
+        self.assertEqual(executions(s.runs[3].cfg), 2)  # 2 locks x 1 thread count x 1 rep
+        # a limit above the sweep's stop never extends it
+        raised = suite(text.replace("far = 1", "far = 9"))
+        self.assertEqual(raised.runs[3].cfg.sweep.stop, 2)
+
     def test_mistakes_are_reported_with_their_location(self):
         cases = [
+            ('[[environments]]\nname = "a"\n[[experiments]]\nsweep_max = { b = 2 }\n',
+             "`experiments\\[0\\].sweep_max` names 'b', which is not an environment; choose from a"),
+            ('[[environments]]\nname = "a"\n[[experiments]]\nsweep_max = { a = 0 }\n',
+             "`experiments\\[0\\].sweep_max.a` must be a whole number >= 1"),
+            ('[[environments]]\nname = "a"\n[[experiments]]\nsweep_max = { a = 2 }\n',
+             "run a/max: `sweep_max` needs the experiment to have a sweep"),
             ('bench = "max"\n[[experiments]]\n', "`bench` is an experiment setting"),
             ("[[experiments]]\n[[experiments]]\n", "two experiments are named 'max'; give one a `name`"),
             ('[[environments]]\nname = "a"\nmemroy = {}\n[[experiments]]\n',

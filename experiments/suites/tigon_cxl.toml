@@ -24,7 +24,8 @@
 #     largest run here (TPC-C, 8 warehouses, about 0.6M latched records each)
 #     holds about 5M locks: about 0.5 GiB with ticket, 11 GiB with bakery or
 #     mcs (inventory `bytes_32`, plus ~128 B of shim wrapper each), all on the
-#     CXL node in the cxl environment. Check its free memory.
+#     CXL node in the cxl environment. Check its free memory. In DRAM the
+#     sweeps stop early; see Environments below.
 #
 # ── The comparison, in every run ─────────────────────────────────────────────
 # Each run lists three references next to the locks under test; the runner
@@ -57,14 +58,34 @@
 # injected locks' state all live in the same memory, so the baseline and the
 # injected locks are compared on equal terms. (Only the locks on CXL,
 # placement = "locks", would leave the baseline's latches in DRAM.)
+#
+# DRAM sweeps stop early (`sweep_max` on each experiment below); CXL keeps the
+# full sweep, and `compare` pairs the points the two share. The DRAM node is
+# small and shared: this host's node 0 has 15 GB, a process bound to it was
+# OOM-killed at 4.25 GiB, and other tenants (Copilot's tgrep servers once held
+# 6 GiB) shrink it further, so check `numactl --hardware` before a DRAM run. A
+# point that outgrows it takes the run's tmux pane with it (systemd's oom-kill
+# of the scope). Every record, and every row a run inserts, gets its own lock,
+# and mcs, bakery and the elevator hold about 64 B per thread each, so memory
+# grows faster than the thread count. The cap keeps each point's peak under
+# 3.0 GiB, measured on the CXL node with the largest lock (linear_bl_elevator)
+# at both sites:
+#   ycsb-uniform, ycsb-hot, ycsb-index   18 threads (2.2-2.5 GiB); 25 needs 4.1-4.7
+#   tpcc-payment                         11 (2.3 GiB); 18 needs 6.3
+#   tpcc-mixed                            4 (1.5 GiB); 11 needs 3.6
+#   tpcc-neworder                         4 (3.0 GiB); 11 needs 11
+# NewOrder and the mixed workload insert rows, each with a lock, so they also
+# grow with run time: at seconds = 5, NewOrder's 4-thread point needs 4.5 GiB
+# and does not fit. The caps assume seconds = 3; measure again (see
+# LOCK_PERFORMANCE_PLAN.md) before changing seconds, the workloads or the locks.
 
 name = "tigon_cxl"
 
 [defaults]
 capture     = "throughput"
-seconds     = 5
+seconds     = 3
 repetitions = 3
-sweep       = { var = "threads", start = 4, stop = 32, step = 7 }   # 4, 11, 18, 25, 32: set from the host's cores
+sweep       = { var = "threads", start = 4, stop =47, step = 7 }   # 4, 11, 18, 25, 32: set from the host's cores
 locks       = { include = [
     "tigon_baseline", "uninjected", "system",
     "exp_spin", "ticket", "mcs", "cxl_fast_exp",
@@ -95,6 +116,7 @@ memory = { placement = "process", node = 1 }   # this host's CXL node
 name  = "ycsb-uniform"
 bench = "tigon_ycsb"
 tigon = { query = "rmw", zipf = 0.0, partition_ratio = "threads", keys = 50000 }
+sweep_max = { dram = 18 }
 vary  = { "tigon.sites" = [["latch"], ["btree"], ["latch", "btree"]] }
 
 # 2. YCSB hot records: handoff under contention.
@@ -107,6 +129,7 @@ vary  = { "tigon.sites" = [["latch"], ["btree"], ["latch", "btree"]] }
 name  = "ycsb-hot"
 bench = "tigon_ycsb"
 tigon = { query = "rmw", zipf = 0.99, read_write_ratio = 50, partition_ratio = "quarter" }
+sweep_max = { dram = 18 }
 vary  = { "tigon.sites" = [["latch"], ["btree"], ["latch", "btree"]] }
 
 # 3. YCSB index churn: B+-tree writers and scans.
@@ -118,6 +141,7 @@ vary  = { "tigon.sites" = [["latch"], ["btree"], ["latch", "btree"]] }
 name  = "ycsb-index"
 bench = "tigon_ycsb"
 tigon = { query = "mixed", partition_ratio = "quarter" }
+sweep_max = { dram = 18 }
 vary  = { "tigon.sites" = [["latch"], ["btree"], ["latch", "btree"]] }
 
 # 4. TPC-C NewOrder: both sites hot at once.
@@ -129,6 +153,7 @@ vary  = { "tigon.sites" = [["latch"], ["btree"], ["latch", "btree"]] }
 name  = "tpcc-neworder"
 bench = "tigon_tpcc"
 tigon = { query = "neworder", partition_ratio = "quarter" }
+sweep_max = { dram = 4 }
 vary  = { "tigon.sites" = [["latch"], ["btree"], ["latch", "btree"]] }
 
 # 5. TPC-C Payment: the single hottest latch.
@@ -140,6 +165,7 @@ vary  = { "tigon.sites" = [["latch"], ["btree"], ["latch", "btree"]] }
 name  = "tpcc-payment"
 bench = "tigon_tpcc"
 tigon = { query = "payment", partition_ratio = "quarter" }
+sweep_max = { dram = 11 }
 vary  = { "tigon.sites" = [["latch"], ["btree"], ["latch", "btree"]] }
 
 # 6. TPC-C standard mix: the reference workload.
@@ -151,4 +177,5 @@ vary  = { "tigon.sites" = [["latch"], ["btree"], ["latch", "btree"]] }
 name  = "tpcc-mixed"
 bench = "tigon_tpcc"
 tigon = { query = "mixed", partition_ratio = "quarter" }
+sweep_max = { dram = 4 }
 vary  = { "tigon.sites" = [["latch"], ["btree"], ["latch", "btree"]] }
