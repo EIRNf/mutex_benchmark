@@ -33,7 +33,11 @@ inconclusive because the x86 positive control passed. The user chose to keep
 that result informational and proceed. Steps 5 (pinning smoke test) and 6
 (Tigon check) are complete. The short Tigon CXL screen was attempted in tmux
 but hit a node-0-local OOM during its first DRAM run. Pause before retrying
-the screen or starting the full matrix; see Findings. Phase 4 is pending.
+the screen or starting the full matrix; see Findings. The memory follow-up
+traced the failure to the 32-worker YCSB/MCS footprint exceeding node 0's
+available memory while the whole process was bound there. Do not retry
+unchanged; ask the user before changing workload size, thread count or
+placement. Phase 4 is pending.
 
 ## Host session (the CXL machine)
 
@@ -769,6 +773,31 @@ uninjected. Each point's run.json entry has the shim's counters per site
   `suite.log`, `dram/ycsb-uniform-sites-latch/logs/0.log`, partial `raw/`
   files, and the kernel log at 05:21:48–05:21:52 UTC.
 
+- **2026-11-30, memory follow-up for host step 7.** The failed child config
+  and log show uniform YCSB RMW at 32 workers, 32 partitions and 50,000 keys
+  per partition: 1.6M records. Each value has ten `FixedString<100>` fields;
+  `FixedString` stores 101 bytes per field, so the value payload alone is
+  about 1.51 GiB. The Linux inventory reports 2,104 bytes per MCS instance at
+  32 threads, or about 3.14 GiB across 1.6M record locks; the run's shim
+  limit is 34 threads, and the suite estimates another 128 bytes per shim
+  wrapper (about 0.19 GiB). Even this conservative estimate is about 4.83
+  GiB before B+-tree metadata and other runtime allocations. The suite's
+  startup snapshot had 4,639 MB free on node 0 versus 48,202 MB on node 1.
+  The runner binds the entire DRAM process with `numactl --membind=0`, and
+  the kernel recorded `CONSTRAINT_MEMORY_POLICY,nodemask=0` before killing
+  `bench_ycsb` at about 4,989 MB anonymous RSS. This supports node-0-local
+  memory exhaustion, rather than an MCS algorithm crash; the failed 32-thread
+  point has no completed MCS statistics. Separately, zero B-tree write
+  counters for this RMW workload are expected because it updates records in
+  place. Evidence: the failed suite's `suite.json`,
+  `dram/ycsb-uniform-sites-latch/config.toml` and `logs/0.log`;
+  `apps/tigon_db_bench/tigon/benchmark/ycsb/Schema.h`,
+  `apps/tigon_db_bench/tigon/common/FixedString.h`, and
+  `lib/lock/mcs_lock.cpp`; `inventory/facts/linux-x86_64.csv`; `scripts/config.py`
+  and `scripts/runner.py`; kernel log at 05:21:48–05:21:52 UTC. No suite
+  settings were changed and no benchmark was retried. Ask the user before
+  changing the workload size, thread count or placement.
+
 - **2026-11-30, Linux CXL host setup (step 1).** Created `venv/` from
   Python 3.14.4 and installed `requirements.txt`; `meson setup --reconfigure
   build` and `meson compile -C build` succeeded. Tigon build succeeded, with
@@ -1052,3 +1081,8 @@ uninjected. Each point's run.json entry has the shim's counters per site
   interrupted by a node-0-local OOM during `dram/ycsb-uniform-sites-latch`.
   The suite did not complete; no full matrix was started. Pause before
   retrying the screen or starting the full matrix.
+- **2026-11-30:** the memory follow-up estimated a conservative 4.83 GiB
+  for the 32-worker YCSB value payload, MCS record locks and shim wrappers,
+  exceeding node 0's 4,639 MB free at screen startup; process binding
+  excluded node 1's 48,202 MB free. No benchmark was retried. Ask before
+  changing the run's memory footprint or placement.
