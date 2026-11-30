@@ -482,7 +482,12 @@ contention over the same measured seconds: latch acquisitions and those that fou
 locks, reads that found a node write-locked, failed upgrades, restarts. Tigon counts these itself
 (`common/tigon_lock_sites.h`), the same way whether a site is on or off, so `tigon_baseline` and the injected
 locks compare directly; the harness keeps them in run.json (`tigon_stats`) and `tigon_stats.csv` in the run
-folder, beside the shim's own counters (`shim_stats`, injected locks only, loading included).
+folder, beside the shim's own counters (`shim_stats`, injected locks only, loading included). The point's
+throughput CSV (`raw/`, what the plots and `compare` read) holds Tigon's commits per second times the run's
+seconds. Runs recorded before 2026-11-30 hold the rate itself there instead, and 1 for any rate of a million or
+more (Tigon prints it as `1.23457e+06`), so their fastest points, often `tigon_baseline` and `uninjected`, read
+as zero; `python -m scripts.tigon_stats repair <suite or run folder>` rewrites them from the saved summaries,
+then re-plot with `python -m scripts plot <run folder>` and `python -m scripts compare <suite folder>`.
 
 Notes on what the sites measure. TwoPL is NO_WAIT: a transaction that finds a record 2PL-locked aborts rather
 than waits, so the latch site measures short latch holds (the lock-bit check and a row copy), and collisions on

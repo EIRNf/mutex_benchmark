@@ -5,7 +5,6 @@ from .          import shim, tigon_stats
 from .config    import TIGON_BASELINE_LOCK, UNINJECTED_LOCK
 import subprocess
 import os
-import re
 import signal
 
 
@@ -327,29 +326,19 @@ def get_command(run, mutex_name, *, threads=None, csv=True, thread_level=False,
 
 
 def _parse_tigon_output_to_csv(stdout_bytes, stderr_bytes, threads: int, seconds: float) -> bytes:
-    """Parse Tigon's commit counts and format as CSV rows matching other benchmarks."""
-    out = stdout_bytes.decode("utf-8", errors="replace")
-    err = stderr_bytes.decode("utf-8", errors="replace")
-    combined = out + "\n" + err
+    """Tigon's throughput as per-thread CSV rows, like the other benchmarks.
 
-    total_commit = 0
-    match = re.search(r"total_commit:\s*(\d+)", combined)
-    if match:
-        total_commit = int(match.group(1))
-    else:
-        avg_match = re.search(r"average commit:\s*([\d.]+)", combined)
-        if avg_match:
-            total_commit = int(float(avg_match.group(1)) * seconds)
-        else:
-            logger.warning("Could not parse total_commit or average commit from Tigon output")
-
-    lines = []
-    per_thread = total_commit // threads if threads > 0 else 0
-    rem = total_commit % threads if threads > 0 else 0
-    for t in range(threads):
-        cnt = per_thread + (1 if t < rem else 0)
-        lines.append(f"{t},{seconds:.6f},{cnt}\n")
-    return "".join(lines).encode("utf-8")
+    Tigon reports commits per second, averaged over its measured seconds, as
+    C++ doubles: a million or more prints as "1.23457e+06", so the rate is
+    read with its exponent (tigon_stats.commits_per_s). The rows hold rate x
+    seconds commits, which the plots divide by the seconds again.
+    """
+    combined = (stdout_bytes + b"\n" + stderr_bytes).decode("utf-8", errors="replace")
+    rate = tigon_stats.commits_per_s(combined)
+    if rate is None:
+        logger.warning("Could not parse Tigon's commit rate (average commit) from its output")
+        rate = 0.0
+    return tigon_stats.count_rows(rate, threads, seconds)
 
 
 def _run_command_to_csv(run, command, timeout_s: float, threads: int = 1, seconds: float = 1.0,

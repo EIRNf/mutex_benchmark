@@ -1004,6 +1004,21 @@ uninjected. Each point's run.json entry has the shim's counters per site
   with `mcs` or `bakery`, 41 GiB with `wf_bitonic_cas` (inventory
   `bytes_32`). Sized for 128 threads, as before, it was about 4× more.
 
+- **Tigon throughput read as zero (2026-11-30, host).** On the host's DRAM
+  runs, `tigon_baseline` and `uninjected` always plotted 0, and so did some
+  injected locks. Cause, in the harness: Tigon prints its rates as C++
+  doubles, so a million commits/s or more reads `1.23457e+06`, and the
+  runner took the integer before the exponent from Tigon's
+  `Global Stats: total_commit:` line, i.e. 1 commit, split over the threads.
+  That line is also a per-second rate, not a total, so every Tigon CSV held
+  the rate instead of rate × seconds (plotted throughput low by the run's
+  seconds, the same for every lock). Fixed: the runner reads `average
+  commit:` with its exponent and writes rate × seconds;
+  `python -m scripts.tigon_stats repair <folder>` rewrites recorded CSVs from
+  the per-point summaries (`logs/*.tigon.json`, which always parsed the
+  exponent, as did `tigon_stats.csv`). Checked on Tigon in a Linux container
+  (docker amd64, Tigon under qemu-user since its `libcxlalloc` needs AVX).
+
 - **2026-11-20, roof old vs new (macOS 4P+4E, unpinned).** New/old median
   throughput, geometric mean over 16 cells: 1.05 (warmup 0) and 1.07
   (warmup 0.5); bootstrap 95% CIs contain 1 in 10/16 and 12/16 cells. The
@@ -1259,3 +1274,10 @@ uninjected. Each point's run.json entry has the shim's counters per site
   `continue` only the victim dies. The other `tgrep` user is another person's
   Copilot session, not ours. Evidence (gitignored): `data/footprint/runs/hi-tpcc-neworder`,
   `samples-hi.log`.
+- **2026-11-30:** host DRAM runs plotted Tigon throughput as 0 for the
+  fastest points (`tigon_baseline`, `uninjected`, some injected locks): the
+  runner misread rates of 1e6 or more (Findings). Fixed in the runner, with
+  `python -m scripts.tigon_stats repair` for recorded runs (uncommitted;
+  127 tests pass; repair checked on container data). On 2026-11-29 the
+  user found the suite's crash was the DRAM node running out of memory (one
+  lock per latch; TPC-C inserts add latches without bound).

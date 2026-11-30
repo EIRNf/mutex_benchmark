@@ -212,6 +212,51 @@ class TigonSummaryTests(unittest.TestCase):
         self.assertAlmostEqual(sites["btree"]["lock_waits_per_write_lock"], 0.25)
         self.assertEqual(tigon_stats.parse("nothing here"), {})
 
+    # Tigon prints its rates as C++ doubles: a million or more has an exponent.
+    FAST_OUTPUT = (
+        "I1130 Coordinator.h:362] average commit: 1.23457e+06 abort: 15000 (0/15000/0), abort_rate: 0.012, "
+        "network size: 0\n"
+        "I1130 Coordinator.h:631] Global Stats: total_commit: 1.23457e+06 total_size_index_usage: 0\n"
+    )
+
+    def test_a_rate_of_a_million_or_more_keeps_its_exponent(self):
+        from scripts.runner import _parse_tigon_output_to_csv
+        self.assertEqual(tigon_stats.parse(self.FAST_OUTPUT)["commits_per_s"], 1234570.0)
+        rows = [line.split(",") for line in _parse_tigon_output_to_csv(b"", self.FAST_OUTPUT.encode(), 4, 5).decode().splitlines()]
+        self.assertEqual(len(rows), 4)
+        self.assertEqual({row[1] for row in rows}, {"5.000000"})
+        # rate x seconds in all, so the plots' sum / seconds is the rate
+        self.assertEqual(sum(int(row[2]) for row in rows), 1234570 * 5)
+
+    def test_the_global_total_commit_is_a_rate_too(self):
+        from scripts.runner import _parse_tigon_output_to_csv
+        csv = _parse_tigon_output_to_csv(b"Global Stats: total_commit: 2.5e+06 total_usage: 0\n", b"", 2, 4).decode()
+        self.assertEqual(csv, "0,4.000000,5000000\n1,4.000000,5000000\n")
+        self.assertEqual(_parse_tigon_output_to_csv(b"", b"no summary", 2, 4).decode(), "0,4.000000,0\n1,4.000000,0\n")
+
+    def test_repair_rewrites_old_counts_from_the_saved_summaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = os.path.join(tmp, "suite", "dram", "ycsb-uniform-sites-latch")
+            os.makedirs(os.path.join(run_dir, "raw"))
+            os.makedirs(os.path.join(run_dir, "logs"))
+            stem = "tigon_baseline-tigon_ycsb-sites-latch-throughput-rep0-threads=4"
+            with open(os.path.join(run_dir, "raw", stem + ".csv"), "w") as handle:
+                handle.write("0,5.000000,1\n1,5.000000,0\n2,5.000000,0\n3,5.000000,0\n")   # 1.23457e+06 read as 1
+            tigon_stats.save(tigon_stats.parse(self.FAST_OUTPUT), os.path.join(run_dir, "logs", stem + tigon_stats.SUFFIX))
+            stem2 = "ticket-tigon_ycsb-sites-latch-throughput-rep0-threads=4"
+            with open(os.path.join(run_dir, "raw", stem2 + ".csv"), "w") as handle:
+                handle.write("0,5.000000,3\n")
+            tigon_stats.save({}, os.path.join(run_dir, "logs", stem2 + tigon_stats.SUFFIX))
+            self.assertEqual(tigon_stats.repair_counts(os.path.join(tmp, "suite")), (1, 1))
+            with open(os.path.join(run_dir, "raw", stem + ".csv")) as handle:
+                rows = [line.split(",") for line in handle.read().splitlines()]
+            self.assertEqual(len(rows), 4)
+            self.assertEqual(sum(int(row[2]) for row in rows), 1234570 * 5)
+            with open(os.path.join(run_dir, "raw", stem2 + ".csv")) as handle:
+                self.assertEqual(handle.read(), "0,5.000000,3\n")
+            # repairing twice changes nothing
+            self.assertEqual(tigon_stats.repair_counts(run_dir), (1, 1))
+
     def test_the_runner_saves_each_points_summary(self):
         from unittest.mock import patch
         import subprocess as sp

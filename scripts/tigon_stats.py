@@ -17,6 +17,19 @@ injected lock compare directly.
 
 The runner keeps both per point in <logs>/<csv stem>.tigon.json; the run
 record collects them into run.json ("tigon_stats") and tigon_stats.csv.
+
+Tigon prints these figures as C++ doubles in the stream's default format, so a
+rate of a million or more reads "1.23457e+06": every number here is parsed
+with its exponent. (Tigon's "Global Stats: total_commit:" line is the same
+per-second rate, summed over coordinators; despite its name, not a total.)
+
+The point's throughput CSV (raw/<stem>.csv, read by the plots and `compare`)
+holds commits_per_s x the run's seconds, split over the threads (count_rows).
+Runs recorded before 2026-11-30 hold the rate itself there, and 1 for rates
+of a million or more (the integer before the exponent); repair_counts
+rewrites them from the summaries:
+
+    python -m scripts.tigon_stats repair data/suites/<suite>   # or a run folder
 """
 
 from __future__ import annotations
@@ -35,6 +48,7 @@ _AVERAGE = re.compile(
     + r"\s*\(\s*" + _NUMBER + r"/" + _NUMBER + r"/" + _NUMBER + r"\s*\),\s*abort_rate:\s*" + _NUMBER
 )
 _SITE_STATS = re.compile(r"site_stats:(.*)")
+_GLOBAL_COMMIT = re.compile(r"total_commit:\s*" + _NUMBER)
 
 
 def _float(text: str) -> float:
@@ -68,6 +82,66 @@ def parse(text: str) -> dict:
             btree["lock_waits_per_write_lock"] = btree.get("lock_waits", 0) / btree["write_locks"]
         summary["site_stats"] = {"sites_on": fields.get("sites", ""), "measured_s": measured, **sites}
     return summary
+
+
+def commits_per_s(text: str) -> float | None:
+    """Tigon's commits per second from its output (None if it printed none)."""
+    rate = parse(text).get("commits_per_s")
+    if rate is not None:
+        return rate
+    matches = _GLOBAL_COMMIT.findall(text)
+    return _float(matches[-1]) if matches else None
+
+
+def count_rows(rate: float, threads: int, seconds: float) -> bytes:
+    """Per-thread CSV rows (thread, seconds, count) holding rate x seconds commits.
+
+    Tigon runs whole seconds (scripts/compare.py run_seconds), and the plots
+    sum a point's counts and divide by those seconds, which gives the rate back.
+    """
+    run_seconds = max(1, int(seconds))
+    threads = max(1, threads)
+    total = max(0, round(rate * run_seconds))
+    share, extra = divmod(total, threads)
+    return "".join(
+        f"{t},{run_seconds:.6f},{share + (1 if t < extra else 0)}\n" for t in range(threads)
+    ).encode("utf-8")
+
+
+def repair_counts(folder: str) -> tuple[int, int]:
+    """Rewrite every Tigon throughput CSV under *folder* from its saved summary.
+
+    *folder* is a run folder (raw/ and logs/ inside) or any folder above
+    several, such as a suite. A point keeps its thread count (its rows) and
+    seconds; only the counts change. Returns (rewritten, skipped): a point is
+    skipped when its summary has no commit rate.
+    """
+    rewritten = skipped = 0
+    for root, dirs, _files in os.walk(folder):
+        if "raw" not in dirs or "logs" not in dirs:
+            continue
+        logs = os.path.join(root, "logs")
+        for name in sorted(os.listdir(logs)):
+            if not name.endswith(SUFFIX):
+                continue
+            data_file = os.path.join(root, "raw", name[: -len(SUFFIX)] + ".csv")
+            if not os.path.exists(data_file):
+                continue
+            try:
+                with open(os.path.join(logs, name), encoding="utf-8") as handle:
+                    rate = json.load(handle).get("commits_per_s")
+                with open(data_file, encoding="utf-8") as handle:
+                    rows = [line.split(",") for line in handle.read().splitlines() if line.strip()]
+                seconds = float(rows[0][1])
+            except (OSError, json.JSONDecodeError, IndexError, ValueError):
+                rate = None
+            if rate is None:
+                skipped += 1
+                continue
+            with open(data_file, "wb") as handle:
+                handle.write(count_rows(rate, len(rows), seconds))
+            rewritten += 1
+    return rewritten, skipped
 
 
 def path(logs_folder: str, data_file_name: str) -> str:
@@ -142,3 +216,22 @@ def write_csv(file_name: str, tigon: dict, shim: dict) -> None:
         writer = csv.DictWriter(handle, fieldnames=CSV_COLUMNS)
         writer.writeheader()
         writer.writerows(rows)
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+    parser = argparse.ArgumentParser(
+        prog="python -m scripts.tigon_stats",
+        description="Rewrite recorded Tigon throughput CSVs from their saved summaries "
+                    "(runs recorded before 2026-11-30); then re-plot with `python -m scripts plot`.")
+    parser.add_argument("command", choices=["repair"])
+    parser.add_argument("folders", nargs="+", help="run or suite folders")
+    args = parser.parse_args(argv)
+    for folder in args.folders:
+        rewritten, skipped = repair_counts(folder)
+        print(f"{folder}: rewrote {rewritten} throughput CSVs" + (f", skipped {skipped} without a commit rate" if skipped else ""))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
