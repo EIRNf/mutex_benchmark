@@ -28,12 +28,11 @@ It is updated as the work proceeds; see "Keeping this file current".
 Phases 2–4 were inserted on 2026-11-23 (see the decisions log); the old
 Phases 2–5 are now 5–8.
 
-**Next:** on the Linux CXL host, steps 1–3 are complete. Step 4 was attempted,
-but is not accepted as a valid check: `unfenced_ticket` passed all lock-level
-runs, as its source documents for x86. Pause before step 5 for a decision on
-whether to record the sweep as informational and proceed, or revise the x86
-validation. The Tigon CXL matrix remains gated on showing its screen results
-and asking first. Phase 4 is pending.
+**Next:** on the Linux CXL host, steps 1–3 are complete; step 4 remains
+inconclusive because the x86 positive control passed. The user chose to keep
+that result informational and proceed. Step 5 (pinning smoke test) is
+complete; step 6 (Tigon check) is next. The Tigon CXL matrix remains gated on
+showing its screen results and asking first. Phase 4 is pending.
 
 ## Host session (the CXL machine)
 
@@ -70,8 +69,9 @@ the run folders in the log and copy them back with `rsync` when asked.
    > fence-x86.txt` (every lock, about 15 minutes). The x86 run is valid only
    if `unfenced_ticket` fails lock-level; its source says x86 ordering hides
    the missing fences, so if it passes, record the run as inconclusive and
-   pause for a decision before step 5. Record any other failure or hang in
-   Findings. Add a `[[checks]]` entry for `linux-x86_64` to
+   pause for a decision before step 5. The user chose to keep the result
+   informational and continue on 2026-11-30. Record any other failure or hang
+   in Findings. Add a `[[checks]]` entry for `linux-x86_64` to
    `inventory/fence_check.toml` only for an accepted check.
 5. **Pinning smoke test** (Phase 0 on the host): `venv/bin/python -m scripts
    run -o capture=throughput -o locks.include=ticket -o sweep.var=threads -o
@@ -644,6 +644,8 @@ uninjected. Each point's run.json entry has the shim's counters per site
   `LamportSleeperLock`; keep inventory corrections limited to analyzer/catalog
   tooling; retain `tigon_cxl.toml`'s 46-thread sweep (`stop = 47`). Do not
   change the shim or Tigon patches.
+- **2026-11-30 (user):** keep the x86 fence sweep informational and
+  inconclusive, without a `linux-x86_64` check entry, and continue to step 5.
 
 ## Findings
 
@@ -725,6 +727,16 @@ uninjected. Each point's run.json entry has the shim's counters per site
   was added because the positive control did not validate the harness.
   Evidence: `fence-x86.txt`, `lib/lock/unfenced_ticket_control.cpp`,
   `scripts/fence_check.sh`.
+
+- **2026-11-30, host step 5 pinning smoke test.** Run
+  `data/runs/20261130T051451595139-max-pin-compact` completed on `threadripper`
+  (Linux 7.0.0-mk1+, Ryzen Threadripper 7960X); governor `powersave`, boost
+  enabled, SMT enabled. `run.json` records `pinning.mode=compact` and the
+  topology order. Across 40 raw CSVs (100 worker rows), every worker was
+  pinned; `cpu_start` and `cpu_end` matched its compact CPU assignment
+  (0–3), and `node_end` was 0 for all rows. At run time node 0 had 3,608 MB
+  free and node 1 had 48,297 MB free. Evidence: the run folder's `run.json`
+  and `raw/*.csv`.
 
 - **2026-11-30, Linux CXL host setup (step 1).** Created `venv/` from
   Python 3.14.4 and installed `requirements.txt`; `meson setup --reconfigure
@@ -998,3 +1010,7 @@ uninjected. Each point's run.json entry has the shim's counters per site
   `unfenced_ticket` control passed as expected on x86, contrary to the
   step's acceptance criterion; other lock-level hangs are recorded in
   Findings. Awaiting a decision before step 5.
+- **2026-11-30 (user decision):** keep step 4 informational and proceed.
+- **2026-11-30:** host step 5 pinning smoke test completed: all 100 worker
+  rows report pinning to compact CPUs 0–3 on NUMA node 0. Step 6 (Tigon check)
+  is next.
