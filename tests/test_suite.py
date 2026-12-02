@@ -211,12 +211,12 @@ class ShippedSuiteTests(unittest.TestCase):
             "dram/tigon_tpcc-partition_ratio-half", "dram/tigon_tpcc-partition_ratio-quarter",
             "dram/max", "dram/min",
         ])
-        self.assertEqual(sum(executions(run.cfg) for run in s.runs), 1144)  # as start.sh --list-runs
+        self.assertEqual(sum(executions(run.cfg) for run in s.runs), 1100)  # start.sh --list-runs gave 1144; the paper set lost `spin` on 2026-12-02 (44 runs)
 
     def test_one_lock_set_override_replaces_native_and_tigon_locks(self):
         path = str(ROOT / "experiments" / "suites" / "matrix.toml")
         s = load_suite(path, ["locks.sets=hardware_cxl"])
-        expected = ["spin", "exp_spin", "cxl_fast_exp", "ticket", "mcs"]
+        expected = ["exp_spin", "cxl_fast_exp", "ticket", "mcs"]
         self.assertTrue(all(resolve_lock_names(run.cfg.locks) == expected for run in s.runs))
         with self.assertRaisesRegex(ConfigError, "unknown lock set 'not_a_real_set'"):
             load_suite(path, ["locks.sets=not_a_real_set"])

@@ -63,70 +63,32 @@
 #include "counting_lock_common.hpp"
 #include "wire_indexed_counting_lock.hpp"
 #include "sequenced_counting_lock.hpp"
-#include "bounded_overtaking_counting_lock.hpp"
 #include "heartbeat_counting_lock.hpp"
 #include "waiting_filter_counting_lock.hpp"
-#include "skew_filter_counting_lock.hpp"
 
 // =============================================================================
 // SECTION 5: Concrete Type Aliases (benchmark names)
 // =============================================================================
 
 // ── Design A: Wire-Indexed (network-ordered; O(1)/O(W) unlock) ──────────────
-// Two aliases are still routed to fallback designs (marked FALLBACK): they
-// were parked there while Design A hung deterministically. The dominant
-// token-destruction race is fixed (2026-07-14), but residual timeout
-// instability remains under stress (see wire_indexed_counting_lock.hpp), so
-// the fallbacks stay until it is closed. NOTE the redundancy while they last:
-// lw_bitonic_cas
-// duplicates seq_bitonic_cas, lw_bitonic_bakery duplicates
-// wf_bitonic_bakery — benchmarking them adds no information.
-// TODO(label): lw_bitonic_cas and lw_bitonic_bakery are labelled Design A
-// but run Designs B and C. Point them back at WireIndexedBitonicLock once
-// Design A's residual hang is closed, or unregister them. Tracked in
-// LOCK_PERFORMANCE_PLAN.md ("Tracked source notes").
-using LWBitonicCASLock      = SeqBitonicLock<BnCASSync>;      // FALLBACK (== seq_bitonic_cas)
-using LWBitonicBLLock       = WireIndexedBitonicLock<BnBLSync>;
-using LWBitonicLamportLock  = WireIndexedBitonicLock<BnLamportSync>;
-using LWBitonicBakeryLock   = WFBitonicLock<BnBakerySync>;    // FALLBACK (== wf_bitonic_bakery)
-
+// The bitonic aliases that were parked on Designs B and C, and the other
+// balancer variants, were removed on 2026-12-02.
 using LWPeriodicCASLock      = WireIndexedPeriodicLock<BnCASSync>;
-using LWPeriodicBLLock       = WireIndexedPeriodicLock<BnBLSync>;
-using LWPeriodicLamportLock  = WireIndexedPeriodicLock<BnLamportSync>;
-using LWPeriodicBakeryLock   = WireIndexedPeriodicLock<BnBakerySync>;
 
 // ── Design B: Sequenced (network-ordered + slot handoff; O(1) unlock) ───────
 // CAS-sync variants only, as a historical selection; with network-derived
 // ordering (2026-07-14) software-sync variants would be coherent again —
 // adding them is an open option.
 using SeqBitonicCASLock      = SeqBitonicLock<BnCASSync>;
-using SeqPeriodicCASLock     = SeqPeriodicLock<BnCASSync>;
-
-// ── Design F: Bounded-overtaking — CAS only ─────────────────────────────────
-using BoBitonicCASLock  = BoBitonicLock<BnCASSync>;
-using BoPeriodicCASLock = BoPeriodicLock<BnCASSync>;
 
 // ── Design G: Heartbeat-overtaking — CAS only ───────────────────────────────
 using HbBitonicCASLock  = HbBitonicLock<BnCASSync>;
-using HbPeriodicCASLock = HbPeriodicLock<BnCASSync>;
 
 // ── Design C: Waiting-Filter (network-ordered + phase-bit ring; O(1) unlock) ─
-// All four sync flavors. With network-derived ordering (2026-07-14) the
-// non-CAS variants are coherent designs again — the balancers ARE the
-// ordering mechanism, so the balancer sync layer is a legitimate axis
-// (former redundancy R7 is dissolved).
+// One RMW balancer and one RMW-free one; the other variants were removed on
+// 2026-12-02. Designs D (skew_*) and F (bo_*) were removed the same day.
 using WFBitonicCASLock      = WFBitonicLock<BnCASSync>;
-using WFBitonicBLLock       = WFBitonicLock<BnBLSync>;
-using WFBitonicLamportLock  = WFBitonicLock<BnLamportSync>;
 using WFBitonicBakeryLock   = WFBitonicLock<BnBakerySync>;
 
-using WFPeriodicCASLock      = WFPeriodicLock<BnCASSync>;
-using WFPeriodicBLLock       = WFPeriodicLock<BnBLSync>;
-using WFPeriodicLamportLock  = WFPeriodicLock<BnLamportSync>;
-using WFPeriodicBakeryLock   = WFPeriodicLock<BnBakerySync>;
-
-// ── Design D: Skew-Filter (ticket + HSW-filter overhead model) — CAS only ───
-using SkewBitonicCASLock      = SkewBitonicLock<BnCASSync>;
-using SkewPeriodicCASLock     = SkewPeriodicLock<BnCASSync>;
 
 #endif // LINEARIZABLE_COUNTING_LOCK_HPP

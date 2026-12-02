@@ -234,8 +234,8 @@ class BuildVerificationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             build_dir = self.build_dir(tmp, ["-std=c++20", "-Dinc_umwait"])
             verify_build_matches(build_dir, hardware_cxl=False, mutex_names=["spin", "umwait"])
-            with self.assertRaisesRegex(RuntimeError, "built without -Dinc_boost"):
-                verify_build_matches(build_dir, hardware_cxl=False, mutex_names=["umwait", "boost"])
+            with self.assertRaisesRegex(RuntimeError, "built without -Dinc_nsync"):
+                verify_build_matches(build_dir, hardware_cxl=False, mutex_names=["umwait", "nsync"])
 
     def test_unconfigured_build_is_an_error(self):
         with tempfile.TemporaryDirectory() as tmp:

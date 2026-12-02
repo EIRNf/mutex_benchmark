@@ -14,7 +14,7 @@ Options:
   --compare-only            Run the lock comparison only
   --smoke-backends LIST     Backends to probe (default: mmap,shm,cxl)
   --compare-backends LIST   Backends for comparison (default: mmap)
-  --locks LIST              Locks (default: exp_spin,mcs,hclh,cohortTicket)
+  --locks LIST              Locks (default: exp_spin,mcs,hclh)
   --threads LIST            Thread counts (default: 1,2,4)
   --seconds N               Measured seconds per run (default: 10)
   --warmup N                Warmup seconds (default: 2)
@@ -37,7 +37,7 @@ smoke_only=0
 compare_only=0
 smoke_backends="mmap,shm,cxl"
 compare_backends="mmap"
-locks="exp_spin,mcs,hclh,cohortTicket"
+locks="exp_spin,mcs,hclh"
 threads="1,2,4"
 seconds=10
 warmup=2

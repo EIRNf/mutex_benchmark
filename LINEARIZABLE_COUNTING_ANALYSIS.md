@@ -1,5 +1,9 @@
 # Linearizable Counting Networks for Mutual Exclusion: Analysis & Design
 
+> **Historical record.** 47 locks were removed on 2026-12-02 (and `ring_ticket` renamed
+> `anderson`); names below that `inventory/catalog.toml` no longer lists are gone. See
+> `LOCK_PERFORMANCE_PLAN.md`, decisions log, and commit 8c7dda6 for their last sources.
+
 ## 1. Paper Summaries
 
 ### 1.1 Lynch, Shavit, Shvartsman, Touitou (PODC 1996) — "Counting Networks Are Practically Linearizable"

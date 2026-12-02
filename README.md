@@ -4,7 +4,6 @@ Benchmarking different mutex libraries and implementations
 
 ## Installation
 
-Install the Boost library [here](https://www.boost.org/doc/libs/1_53_0/doc/html/bbv2/installation.html).
 Install nsync [here](https://github.com/google/nsync).
 
 The Python driver needs Python 3.11 or newer (experiment configs are TOML,
@@ -56,7 +55,7 @@ therefore never forces a full rebuild. `--no-build` (or
 `MUTEX_BENCH_SKIP_BUILD=1`) reuses the existing build, and `--build-dir DIR`
 picks another folder. Before running, the build is checked: one configured
 for the other placement, or built without a conditionally compiled lock you
-selected (`nsync`, `boost`, `umwait`), is rejected.
+selected (`nsync`, `umwait`), is rejected.
 
 `-o KEY=VALUE` sets any setting by its dotted key and wins over the file.
 Values are read as TOML (`-o plot.show=true`, `-o seconds=2.5`); bare words are
@@ -283,11 +282,11 @@ early are included with the points they wrote. Both are reported as notes.
 ### Characterizing every lock (`python -m scripts characterize`)
 
 `experiments/suites/lock_characterization.toml` runs every registered lock
-(but the controls, aliases and locks built on request; its header lists
+(but the controls and the locks built on request; its header lists
 them) on the max benchmark: three workloads (no work, 200 ns critical section
 with 1 µs or 10 µs between acquisitions) × the lock's memory in DRAM or on the
 CXL node × 1 to 72 threads pinned compactly, 3 repetitions of 3 s (about
-7.3 h per environment). `characterize` then profiles each lock and proposes
+3.6 h per environment). `characterize` then profiles each lock and proposes
 the best lock of each family:
 
 ```bash
@@ -306,11 +305,17 @@ It writes to `<suite-folder>/characterize/` (or `--out DIR`):
 | `points.csv` | every execution: throughput, Jain's index, slowest-thread share, reacquire share |
 | `map-<env>-<workload>.png`, `scores.png` | single-thread cost against cost at saturation, coloured by family; every lock's score in every regime |
 
-A lock's score in a regime is the geometric mean over thread counts of its
-throughput divided by the median lock's at that point (1 = typical). Families
-come from `inventory/lock_inventory.csv`; behaviour groups come from the data
-alone (average-linkage clustering of log relative throughput), compared with
-the families by the adjusted Rand index.
+A lock's score in a regime is the geometric mean, over the thread counts up
+to one thread per physical core, of its throughput divided by the median
+lock's at that point (1 = typical). Beyond the cores, locks that hand the lock
+to a chosen waiter stall whenever that waiter is not running and vary by
+orders of magnitude between repetitions, so those points are reported as
+robustness (`beyond_worst`, `score_all`) rather than scored. Families come
+from `inventory/lock_inventory.csv`; behaviour groups come from the data alone
+(average-linkage clustering of log relative throughput, collapsed locks set
+apart), compared with families, orderings and wait policies by the adjusted
+Rand index. Locks with class-level shared state (unusable as many instances)
+and locks whose releaser mostly retakes the lock ("barging") are flagged.
 
 ### Lock inventory (`python -m scripts inventory`)
 
@@ -499,7 +504,7 @@ Tigon's original code. The shim claims only registered mutexes (`MUTEX_SHIM_SCOP
 creates it (while loading, for every record and initial node: outside the measured window), sizes each lock for the
 workers plus 2 threads, and adds no fences of its own for locks listed as passed in `inventory/fence_check.toml`.
 Since 2026-12-01 each registered mutex reaches its lock through a *site path* (`MUTEX_SHIM_SITE_PATH`, below):
-`spin`, `hard_spin` and `exp_spin` are built inside the mutex itself (`inline`); every other lock is built in
+`hard_spin` and `exp_spin` are built inside the mutex itself (`inline`); every other lock is built in
 storage Tigon allocates right after each record's TwoPL metadata (`colocated`, Tigon patch 0004): the lock object
 shares the latch's cache line and its own memory follows. Mutexes Tigon gives no storage (the B+-tree's, the hash
 tables' stripes) point to their lock instead (`direct`). `<lock>@direct`, `<lock>@inline`, `<lock>@colocated`
@@ -511,9 +516,9 @@ Two pseudo-locks run Tigon without the shim: `tigon_baseline` with every site of
 own synchronization as written: glibc's spinlock for the latch, the optimistic B+-tree with its restart back-off),
 and `uninjected` with the run's sites on (a glibc mutex there). Listed with the other locks, they are measured
 interleaved with them, in the same environment; `plot.speedup = "tigon_baseline"` gives every lock's ratio to the
-baseline. On Linux `system` is the same glibc mutex through the shim, so `system` against `uninjected` is the cost
+baseline. On Linux `cpp_std` (std::mutex) is the same glibc mutex through the shim, so `cpp_std` against `uninjected` is the cost
 of injection itself. A lock whose instances share state (class-level `static` or `thread_local` members in the
-inventory facts: `clh`, `cohortMCS`, `mcs_malloc`, `mcs_sleeper`, `ring_ticket`, `threadlocal_ticket`) is left
+inventory facts: `clh`, `anderson`) is left
 out of a Tigon run with a warning, recorded in run.json: Tigon needs one independent lock per record and per
 B+-tree node. So are the counting-network locks (`bitonic_*`, `periodic_*`) at the `btree` site, where they
 hang intermittently (LOCK_PERFORMANCE_PLAN.md, Findings).
@@ -594,7 +599,7 @@ workloads remain identifiable when using a shared data folder.
 
 The paper comparison lock list is available as `-s paper`:
 `bakery`, `boulangerie`, `lamport`, the four linear/tree elevator variants,
-`peterson`, `knuth`, `spin`, `exp_spin`, and `ticket`.
+`peterson`, `knuth`, `exp_spin`, `ticket`, `mcs`, and `cxl_fast_exp`.
 
 **Tigon/CXL environment check and basic lock comparison:**
 ```bash
@@ -726,7 +731,7 @@ meson setup build && meson compile -C build
 
 # Full sweep: locks x thread counts x reps, with a hang timeout
 # (gtimeout = GNU coreutils; brew install coreutils on macOS).
-for name in mcs ticket spin linear_lamport_elevator wf_bitonic_cas bo_bitonic_cas seq_periodic_cas periodic_cas; do
+for name in mcs ticket exp_spin linear_lamport_elevator wf_bitonic_cas hb_bitonic_cas seq_bitonic_cas periodic_cas; do
   for T in 1 2 4 8; do
     for rep in 1 2 3; do
       out=$(gtimeout -s KILL 10 ./build/apps/max_contention_bench/max_contention_bench \
@@ -749,7 +754,7 @@ gtimeout -s KILL 6 ./build/apps/max_contention_bench/max_contention_bench \
 case $? in 137) echo HANG;; 0) grep -q breached /tmp/out && echo BREACH || echo OK;; *) echo "CRASH/BREACH";; esac
 
 # Fairness spread (bounded-overtaking locks): min vs max per-thread iterations
-./build/apps/max_contention_bench/max_contention_bench bo_bitonic_cas 8 1.0 --thread-level --csv \
+./build/apps/max_contention_bench/max_contention_bench hb_bitonic_cas 8 1.0 --thread-level --csv \
   | awk -F, 'NF==3 {if(min==""||$3<min)min=$3; if($3>max)max=$3} END{print "min="min" max="max" ratio="max/min}'
 ```
 
@@ -796,7 +801,7 @@ acquisition. `MUTEX_SHIM_SITE_PATH` chooses: `direct` writes
 `{magic, lock*, owner}` over the mutex, so the lock is one load away;
 `inline` builds the lock in the mutex's own bytes after the magic (32 bytes
 on glibc x86-64), so no load is dependent at all, for locks that fit and
-allocate nothing in `init()` (`spin`, `hard_spin`, `exp_spin`); `colocated`
+allocate nothing in `init()` (`hard_spin`, `exp_spin`); `colocated`
 writes direct's header but builds the lock in storage the target allocated
 next to the mutex: the target asks `mutex_shim_site_storage("site")` how many
 bytes (8-byte aligned; 0 on any other path) and passes them with
@@ -818,7 +823,7 @@ acquisitions; the target counts its own (Tigon's `site_stats`).
 | `MUTEX_SHIM_LOCK` | *(unset = inert)* | lock to inject (`mcs`, `ticket`, `wf_bitonic_cas`, ...) |
 | `MUTEX_SHIM_MAX_THREADS` | `128` | dense thread-id pool; also `init(N)` for every claimed lock. Aborts loudly if exceeded *concurrently* |
 | `MUTEX_SHIM_SCOPE` | `all` | `all` = every claimable mutex; `app` = only mutexes first locked from the main executable's text (`MUTEX_SHIM_TARGET_LIBS=substr,substr` widens this); `region` = only mutexes living in tracked `mmap` regions (`MUTEX_SHIM_REGION_FLAGS=shared\|anon\|all`) or `mbind()`-ed NUMA/CXL ranges (Linux); `registered` = only mutexes the target registers with `mutex_shim_register(m, "site")` (found with `dlsym`), each claimed when it is registered (Tigon's lock sites) |
-| `MUTEX_SHIM_SITE_PATH` | `auto` | how a registered mutex reaches its lock: `inline` (built in the mutex; `spin`, `hard_spin`, `exp_spin` only, anything else stops the program), `direct` (the mutex points to it), `colocated` (built in storage the target passes with `mutex_shim_register_at`; direct without it), `wrapper` (as a mutex claimed on first use), `auto` (inline where the lock fits, else colocated). `with_lock.sh -P` |
+| `MUTEX_SHIM_SITE_PATH` | `auto` | how a registered mutex reaches its lock: `inline` (built in the mutex; `hard_spin`, `exp_spin` only, anything else stops the program), `direct` (the mutex points to it), `colocated` (built in storage the target passes with `mutex_shim_register_at`; direct without it), `wrapper` (as a mutex claimed on first use), `auto` (inline where the lock fits, else colocated). `with_lock.sh -P` |
 | `MUTEX_SHIM_STATS` / `MUTEX_SHIM_STATS_FILE` | off / stderr | dump claim/acquisition/cond-wait counters at exit — check `claimed_mutexes`/`shim_acquisitions` to confirm interception actually happened. Also the settings (`scope`, `site_path`, `fence`, `max_threads`), `claimed_at_register` vs `claimed_on_first_use`, `registered_inline`/`_direct`/`_wrapper`/`_colocated`, `colocated_bytes` (the storage each co-located lock takes) and `colocated_spills` (regions that did not fit it: should be 0), `peak_live_threads` (what `MUTEX_SHIM_MAX_THREADS` must cover), `max_rss_kb` (the process's peak resident memory), and per registered site `site.<name>.claimed`, `.acquisitions`, `.found_held` (acquisitions that found the lock held: an approximate contention count) and `.trylock_busy`. Acquisitions are counted on the wrapper only; `passthrough_locks` leaves out the shim's own calls (`system`'s inner glibc mutex) |
 | `MUTEX_SHIM_FENCE` | `1` | full fence after acquire / before release. Locks were first validated under fenced critical sections, and some (those listed under `missing_fences` in `inventory/fence_check.toml`) lose critical-section writes on arm64 without it. Disable for locks that pass the fence-free check (`inventory/fence_check.toml`; the Tigon harness does so for them) |
 | `MUTEX_SHIM_COND_STRICT` | `1` | `0` reverts to LiTL-level condvar handling (tiny lost-wakeup window, less signal overhead) |
@@ -842,14 +847,13 @@ acquisitions; the target counts its own (Tigon's `site_stats`).
   state (the `static_data` and `thread_local` columns of the inventory facts)
   shares it between instances and breaks with many mutexes per process:
   `clh` (static tail: every instance is one lock; hangs once a thread holds
-  two), `mcs_malloc`, `mcs_sleeper`, `threadlocal_ticket` (static state),
-  `cohortMCS`, `ring_ticket` (thread_local: a thread must not hold two).
-  The Tigon harness leaves these out. (`mcs_local`, `halfnode` and
-  `hopscotch_local`, which shared state too, were retired on 2026-11-29.) On
+  two) and `anderson` (thread_local: a thread must not hold two). The Tigon
+  harness leaves these out. (The others that shared state were retired on
+  2026-11-29 and 2026-12-02.) On
   2026-11-28 every other lock passed a stress test of Tigon's latch and
   B+-tree code under the shim (arm64, 8 threads, ~1000 instances, two held
   at once in the tree, no shim fences for fence-verified locks), the linear
-  elevators and `hopscotch`/`hopscotch_nca` included.
+  elevators and `hopscotch` included.
 - **Memory**: every claimed mutex gets its own lock instance sized for
   `MUTEX_SHIM_MAX_THREADS` — with `scope=all` an app with many mutexes can
   allocate a lot (bitonic locks are O(N log² N) per instance). Lower

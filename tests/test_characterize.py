@@ -21,8 +21,7 @@ SUITE_FILE = ROOT / "experiments" / "suites" / "lock_characterization.toml"
 # Left out of the characterization suite on purpose (its header says why).
 EXCLUDED = {
     "null", "broken", "unfenced_ticket",                                     # controls
-    "bakery_nonatomic", "dijkstra_nonatomic", "lw_bitonic_cas", "lw_bitonic_bakery",  # aliases
-    "boost", "nsync", "umwait",                                              # built on request
+    "nsync", "umwait",                                              # built on request
 }
 
 THROUGHPUT_SWEEP = ["capture=throughput", "sweep.var=threads"]
@@ -109,7 +108,7 @@ bench = "max"
 capture = "throughput"
 seconds = 2
 repetitions = 2
-locks = { include = ["spin", "exp_spin", "ticket", "mcs", "mcs_nca", "bakery", "peterson"] }
+locks = { include = ["hard_spin", "exp_spin", "ticket", "mcs", "hopscotch", "bakery", "peterson"] }
 sweep = { var = "threads", values = [1, 2, 4, 8] }
 plot = { layout = "none" }
 
@@ -128,9 +127,9 @@ workload = { critical_ns = 200, noncritical_ns = 10000 }
 """
 
 # ops/s for one thread; scaling exponent over threads (1 = linear, 0 = flat).
-LEVEL = {"spin": 9e6, "exp_spin": 1e7, "ticket": 6e6, "mcs": 5e6, "mcs_nca": 4.95e6,
+LEVEL = {"hard_spin": 9e6, "exp_spin": 1e7, "ticket": 6e6, "mcs": 5e6, "hopscotch": 4.95e6,
          "bakery": 1e6, "peterson": 2e6}
-SCALING = {"spin": 0.1, "exp_spin": 0.2, "ticket": 0.0, "mcs": 0.3, "mcs_nca": 0.3,
+SCALING = {"hard_spin": 0.1, "exp_spin": 0.2, "ticket": 0.0, "mcs": 0.3, "hopscotch": 0.3,
            "bakery": -0.5, "peterson": -0.6}
 TOPOLOGY = [[cpu, 0, cpu % 4, cpu // 4, 0] for cpu in range(8)]   # 4 cores, 8 CPUs
 
@@ -161,7 +160,7 @@ def make_synthetic_suite(suite_dir):
                         for thread in range(threads):
                             # ticket is perfectly fair; spin gives thread 0 most of the lock
                             share = (0.7 if thread == 0 else 0.3 / (threads - 1)) \
-                                if lock == "spin" and threads > 1 else 1 / threads
+                                if lock == "hard_spin" and threads > 1 else 1 / threads
                             handle.write(f"{thread},{seconds},{total * share}\n")
         record = {"status": "complete",
                   "pinning": {"mode": "compact", "topology_columns": ["cpu", "package", "core", "smt", "node"],
@@ -194,7 +193,7 @@ class CharacterizeTests(unittest.TestCase):
         self.assertAlmostEqual(ticket["single_ns"], 1e9 / (6e6 * 1.005), places=3)   # median of 2 reps
         self.assertEqual(ticket["cores_threads"], 4)                                  # 4 physical cores
         self.assertAlmostEqual(ticket["jain_cores"], 1.0)
-        self.assertLess(p.loc[("dram", "roof", "spin"), "jain_cores"], 0.6)            # unfair by construction
+        self.assertLess(p.loc[("dram", "roof", "hard_spin"), "jain_cores"], 0.6)            # unfair by construction
         self.assertTrue(pd.isna(ticket["oversub_threads"]))                           # 8 threads fit 8 CPUs
         self.assertAlmostEqual(ticket["smt_ratio"], 1.0)                              # flat ticket
         self.assertEqual(p.loc[("dram", "roof", "peterson"), "failed_points"], 1)
@@ -202,7 +201,7 @@ class CharacterizeTests(unittest.TestCase):
     def test_a_near_tie_is_flagged(self):
         champions = self.result.champions.set_index(["environment", "workload", "family"])
         queue = champions.loc[("dram", "roof", "queue")]
-        self.assertEqual((queue["champion"], queue["runner_up"]), ("mcs", "mcs_nca"))
+        self.assertEqual((queue["champion"], queue["runner_up"]), ("mcs", "hopscotch"))
         self.assertTrue(queue["tie"])          # 1% apart, within the noise floor
         self.assertFalse(champions.loc[("dram", "roof", "spin"), "tie"])
 
@@ -210,7 +209,7 @@ class CharacterizeTests(unittest.TestCase):
         clusters = self.result.clusters
         self.assertEqual(set(clusters["lock"]), set(LEVEL))
         same = clusters.set_index("lock")["cluster"]
-        self.assertEqual(same["mcs"], same["mcs_nca"])
+        self.assertEqual(same["mcs"], same["hopscotch"])
         out = Path(self.suite_dir, "characterize")
         names = {p.name for p in out.iterdir()}
         self.assertTrue({"points.csv", "profiles.csv", "champions.csv", "families.csv", "clusters.csv",

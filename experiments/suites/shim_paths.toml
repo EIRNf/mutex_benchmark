@@ -38,14 +38,14 @@
 #                   before; the 2026-12-02 screen ran ticket, mcs, bakery and
 #                   system bare, i.e. direct). They are named @direct now.
 #   inline          the lock lives in the mutex's own bytes (B): no dependent
-#                   load at all. spin, hard_spin and exp_spin fit.
+#                   load at all. hard_spin and exp_spin fit.
 #
 # Each lock appears once per path, interleaved within each repetition with
 # the references, so every comparison is made within one session:
 #   tigon_baseline  Tigon as written (glibc's spinlock in the record).
 #   uninjected      the sites on, no shim: a glibc pthread mutex there.
-#   spin            the calibration. Uncontended, its acquisition is the same
-#                   single exchange as glibc's spinlock, so spin (inline)
+#   hard_spin       the calibration (until 2026-12-02 `spin`, since removed). Uncontended, its acquisition is the same
+#                   single exchange as glibc's spinlock, so hard_spin (inline)
 #                   against tigon_baseline is the injection cost that is left.
 #                   Expected: within a few percent on ycsb-uniform, where the
 #                   2026-11-30 suite had exp_spin@wrapper at 0.54-0.91x.
@@ -80,12 +80,12 @@ repetitions = 3
 sweep       = { var = "threads", start = 4, stop = 46, step = 14 }   # 4, 18, 32, 46
 locks       = { include = [
     "tigon_baseline", "uninjected",
-    "spin", "spin@direct", "spin@wrapper",
+    "hard_spin", "hard_spin@direct", "hard_spin@wrapper",
     "exp_spin", "exp_spin@direct", "exp_spin@wrapper",
     "ticket@direct", "ticket@wrapper",
     "mcs@direct", "mcs@wrapper",
     "bakery@direct", "bakery@wrapper",
-    "system@direct", "system@wrapper",
+    "cpp_std@direct", "cpp_std@wrapper",
 ] }
 plot        = { layout = "faceted", speedup = "tigon_baseline" }
 

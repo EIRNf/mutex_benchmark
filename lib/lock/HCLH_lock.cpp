@@ -1,3 +1,8 @@
+// TODO(rework) (2026-12-02): kept in the library, but needs modification before its results
+// mean what its name says: its topology is made up (TODO(topology)) and its state is
+// allocated with new/vector, so lock placement on CXL misses it.
+// See LOCK_PERFORMANCE_PLAN.md (decisions log, 2026-12-02).
+
 // HCLH NUMA aware queue lock
 // Threads spin locally in per-core queues
 // They only escalate to parent queues if

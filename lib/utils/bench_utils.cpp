@@ -20,42 +20,31 @@
 #include <errno.h>
 
 
-#include "../lock/system_lock.cpp"
 #include "../lock/cpp_std_mutex.cpp"
 #include "../lock/dijkstra_lock.cpp"
-#include "../lock/dijkstra_nonatomic_lock.cpp"
 #include "../lock/dijkstra_nonatomic_sleeper_lock.cpp"
 #include "../lock/spin_lock.hpp"
 #include "../lock/exp_spin_lock.cpp"
 #include "../lock/cxl_fast_exp_lock.cpp"
 #include "../lock/wait_spin_lock.cpp"
 #include "../lock/bakery_mutex.cpp"
-#include "../lock/bakery_nonatomic_mutex.cpp"
 #include "../lock/lamport_lock.hpp"
 #include "../lock/lamport_sleeper_lock.cpp"
 #include "../lock/mcs_lock.cpp"
-#include "../lock/mcs_noncachealigned_lock.cpp"
-#include "../lock/mcs_sleeper_lock.cpp"
-#include "../lock/mcs_malloc_lock.cpp"
 #include "../lock/knuth_lock.cpp"
 #include "../lock/knuth_sleeper_lock.cpp"
 #include "../lock/peterson_lock.cpp"
 #include "../lock/boulangerie.cpp"
 #include "../lock/ticket_lock.cpp"
-#include "../lock/threadlocal_ticket_lock.cpp"
-#include "../lock/ring_ticket_lock.cpp"
+#include "../lock/anderson_lock.cpp"
 #include "../lock/null_mutex.cpp"
 #include "../lock/unfenced_ticket_control.cpp"
 #include "../lock/hopscotch_lock.cpp"
-#include "../lock/hopscotch_noncachealigned_lock.cpp"
 #include "../lock/clh_lock.cpp"
 #include "../lock/linear_elevator.cpp"
 #include "../lock/tree_elevator.cpp"
 #include "../lock/linear_elevator_nca.cpp"
-#include "../lock/tree_elevator_nca.cpp"
 #include "../lock/burns_lamport_lock.hpp"
-#include "../lock/elevator_mutex.hpp"
-#include "../lock/net_elevator_lock.hpp"
 #include "../lock/bitonic_networks.hpp"
 #include "../lock/linearizable_counting_lock.hpp"
 #include "../lock/szymanski.cpp"
@@ -63,10 +52,7 @@
 #include "../lock/yang_lock.cpp"
 #include "../lock/yang_sleeper_lock.cpp"
 #include "../lock/hardspin_lock.hpp"
-#include "../lock/cohortTicket_lock.cpp"
-#include "../lock/cohortMCS_lock.cpp"
 #include "../lock/hbo_lock.cpp"
-#include "../lock/cohortTAS_lock.cpp"
 #include "../lock/cohortPTicket_lock.cpp"
 #include "../lock/HCLH_lock.cpp"
 #include "../lock/HMCS_lock.cpp"
@@ -75,9 +61,6 @@
     #include "../lock/nsync_lock.cpp"
 #endif
 
-#ifdef inc_boost
-    #include "../lock/boost_lock.cpp"
-#endif
 
 #ifdef inc_umwait
     #include "../lock/umwait_lock.cpp"
@@ -261,98 +244,49 @@ T* numa_new(const char *type_name) {
 
 static const std::unordered_map<std::string, MutexKind> kMutexTable = {
     {"clh", MK(CLHMutex)},
-    {"elevator", MK(ElevatorMutex)},
     {"broken", MK(BrokenLock)},
-    {"system", MK(System)},
     {"cpp_std", MK(CPPMutex)},
     {"dijkstra", MK(DijkstraMutex)},
-    {"dijkstra_nonatomic", MK(DijkstraNonatomicMutex)},
     {"dijkstra_nonatomic_sleeper", MK(DijkstraNonatomicSleeperMutex)},
-    {"spin", MK(SpinLock)},
     {"hard_spin", MK(HardSpinLock)},
     {"exp_spin", MK(ExponentialSpinLock)},
     {"cxl_fast_exp", MK(CXLFastExpLock)},
     {"wait_spin", MK(WaitSpinLock)},
     {"bakery", MK(BakeryMutex)},
-    {"bakery_nonatomic", MK(BakeryNonAtomicMutex)},
     {"lamport", MK(LamportLock)},
     {"lamport_sleeper", MK(LamportSleeperLock)},
     {"mcs", MK(MCSMutex)},
-    {"mcs_nca", MK(MCSNonCacheAlignedMutex)},
-    {"mcs_sleeper", MK(MCSSleeperMutex)},
-    {"mcs_malloc", MK(MCSMallocMutex)},
     {"knuth", MK(KnuthMutex)},
     {"knuth_sleeper", MK(KnuthSleeperMutex)},
     {"peterson", MK(PetersonMutex)},
     {"boulangerie", MK(Boulangerie)},
     {"szymanski", MK(SzymanskiLock)},
     {"ticket", MK(TicketMutex)},
-    {"threadlocal_ticket", MK(ThreadlocalTicketMutex)},
-    {"ring_ticket", MK(RingTicketMutex)},
+    {"anderson", MK(AndersonMutex)},
     {"null", MK(NullMutex)},
     {"unfenced_ticket", MK(UnfencedTicketControl)},
     {"hopscotch", MK(HopscotchMutex)},
-    {"hopscotch_nca", MK(HopscotchNonCacheAlignedMutex)},
     {"linear_cas_elevator", MK(LinearElevatorMutex<SpinLock>)},
     {"tree_cas_elevator", MK(TreeElevatorMutex<SpinLock>)},
     {"linear_bl_elevator", MK(LinearElevatorMutex<BurnsLamportMutex>)},
     {"tree_bl_elevator", MK(TreeElevatorMutex<BurnsLamportMutex>)},
     {"linear_lamport_elevator", MK(LinearElevatorMutex<LamportLock>)},
     {"tree_lamport_elevator", MK(TreeElevatorMutex<LamportLock>)},
-    {"linear_cas_elevator_nca", MK(LinearElevatorNCAMutex<SpinLock>)},
-    {"tree_cas_elevator_nca", MK(TreeElevatorNCAMutex<SpinLock>)},
     {"linear_bl_elevator_nca", MK(LinearElevatorNCAMutex<BurnsLamportMutex>)},
-    {"tree_bl_elevator_nca", MK(TreeElevatorNCAMutex<BurnsLamportMutex>)},
-    {"linear_lamport_elevator_nca", MK(LinearElevatorNCAMutex<LamportLock>)},
-    {"tree_lamport_elevator_nca", MK(TreeElevatorNCAMutex<LamportLock>)},
     {"burns_lamport", MK(BurnsLamportMutex)},
-    {"net_elevator", MK(NetElevatorMutex)},
     {"yang", MK(YangMutex)},
     {"yang_sleeper", MK(YangSleeperMutex)},
-    {"cohortMCS", MK(CMCSLock)},
     {"hbo", MK(hbo_lock)},
-    {"cohortTicket", MK(CohortTicket)},
     {"hmcs", MK(hmcs::HMCSLock)},
-    {"cohortTAS", MK(CohortTASLock)},
     {"cohortPTicket", MK(CohortPTicketLock)},
     {"hclh", MK(hclh::HCLHMutex)},
-    {"bitonic_cas", MK(BitonicCASLock)},
-    {"bitonic_bl", MK(BitonicBLLock)},
-    {"bitonic_lamport", MK(BitonicLamportLock)},
-    {"bitonic_elevator", MK(BitonicElevatorLock)},
     {"bitonic_bakery", MK(BitonicBakeryLock)},
     {"periodic_cas", MK(PeriodicCASLock)},
-    {"periodic_bl", MK(PeriodicBLLock)},
-    {"periodic_lamport", MK(PeriodicLamportLock)},
-    {"periodic_elevator", MK(PeriodicElevatorLock)},
-    {"periodic_bakery", MK(PeriodicBakeryLock)},
-    {"lw_bitonic_cas", MK(LWBitonicCASLock)},
-    {"lw_bitonic_bl", MK(LWBitonicBLLock)},
-    {"lw_bitonic_lamport", MK(LWBitonicLamportLock)},
-    {"lw_bitonic_bakery", MK(LWBitonicBakeryLock)},
     {"lw_periodic_cas", MK(LWPeriodicCASLock)},
-    {"lw_periodic_bl", MK(LWPeriodicBLLock)},
-    {"lw_periodic_lamport", MK(LWPeriodicLamportLock)},
-    {"lw_periodic_bakery", MK(LWPeriodicBakeryLock)},
     {"seq_bitonic_cas", MK(SeqBitonicCASLock)},
-    {"seq_periodic_cas", MK(SeqPeriodicCASLock)},
-    {"bo_bitonic_cas", MK(BoBitonicCASLock)},
-    {"bo_periodic_cas", MK(BoPeriodicCASLock)},
     {"hb_bitonic_cas", MK(HbBitonicCASLock)},
-    {"hb_periodic_cas", MK(HbPeriodicCASLock)},
     {"wf_bitonic_cas", MK(WFBitonicCASLock)},
-    {"wf_bitonic_bl", MK(WFBitonicBLLock)},
-    {"wf_bitonic_lamport", MK(WFBitonicLamportLock)},
     {"wf_bitonic_bakery", MK(WFBitonicBakeryLock)},
-    {"wf_periodic_cas", MK(WFPeriodicCASLock)},
-    {"wf_periodic_bl", MK(WFPeriodicBLLock)},
-    {"wf_periodic_lamport", MK(WFPeriodicLamportLock)},
-    {"wf_periodic_bakery", MK(WFPeriodicBakeryLock)},
-    {"skew_bitonic_cas", MK(SkewBitonicCASLock)},
-    {"skew_periodic_cas", MK(SkewPeriodicCASLock)},
-#ifdef inc_boost
-    {"boost", MK(BoostMutex)},
-#endif
 #ifdef inc_nsync
     {"nsync", MK(NSync)},
 #endif

@@ -53,14 +53,6 @@ wait_detail = "nanosleep 1 s per failed attempt"
 
 # ── System and library locks ─────────────────────────────────────────────────
 
-[system]
-file = "system_lock.cpp"
-family = "system"
-design = "The OS lock: os_unfair_lock on macOS, pthread_mutex on Linux."
-ordering = "unfair"
-wait = "OS lock"
-wait_detail = "kernel-assisted; the Linux and macOS builds run different locks"
-
 [cpp_std]
 file = "cpp_std_mutex.cpp"
 family = "system"
@@ -70,14 +62,6 @@ wait = "OS lock"
 wait_detail = "kernel-assisted"
 
 # ── Test-and-set spin locks ──────────────────────────────────────────────────
-
-[spin]
-file = "spin_lock.hpp"
-family = "spin"
-design = "Test-and-set lock."
-ordering = "unfair"
-wait = "yield"
-wait_detail = "sched_yield after every failed attempt"
 
 [hard_spin]
 file = "hardspin_lock.hpp"
@@ -122,24 +106,15 @@ ordering = "FIFO"
 wait = "spin then yield"
 wait_detail = "LockSpinWait: spin hint, sched_yield every 1024 spins"
 
-[ring_ticket]
-file = "ring_ticket_lock.cpp"
+[anderson]
+file = "anderson_lock.cpp"
 family = "ticket"
 design = "Anderson array lock: fetch-add a ticket, spin on your own padded ring slot; unlock sets the next slot."
 ordering = "FIFO"
 wait = "spin then yield"
 wait_detail = "LockSpinWait"
-issues = "The holder's ticket is a static thread_local: a thread holding two ring_ticket locks at once releases the wrong slot."
+issues = "TODO(fix) (user, 2026-12-02): move the holder's ticket into the lock. Named ring_ticket until 2026-12-02. The holder's ticket is a static thread_local: a thread holding two of these locks at once releases the wrong slot."
 notes = "Rewritten 2026-07-12 (the old ring/waker design deadlocked)."
-
-[threadlocal_ticket]
-file = "threadlocal_ticket_lock.cpp"
-family = "ticket"
-design = "Not a ticket lock: waiters publish a flag in a shared array (guarded by an exchange-based inner lock); unlock scans round-robin from the last holder."
-ordering = "bounded overtaking"
-wait = "spin then yield"
-wait_detail = "LockSpinWait on its own thread_local flag"
-issues = "All state is static: one lock per process. The source notes an unfixed lost-wakeup window (a waiter registering after the unlocker's scan)."
 
 # ── Queue locks ──────────────────────────────────────────────────────────────
 
@@ -152,33 +127,6 @@ wait = "spin then yield"
 wait_detail = "LockSpinWait"
 notes = "Per-instance, cache-line-strided nodes. Release/acquire handoff since 2026-07-13."
 
-[mcs_nca]
-file = "mcs_noncachealigned_lock.cpp"
-family = "queue"
-design = "MCS with the per-thread nodes packed contiguously (not cache-line aligned), to measure false sharing."
-ordering = "FIFO"
-wait = "spin then yield"
-wait_detail = "LockSpinWait"
-
-[mcs_malloc]
-file = "mcs_malloc_lock.cpp"
-family = "queue"
-design = "MCS whose node is malloc'd in lock() and freed in unlock(); static thread_local node pointer and static tail."
-ordering = "FIFO"
-wait = "spin then yield"
-wait_detail = "LockSpinWait"
-issues = "Static tail and node: single instance only."
-notes = "CAS expected-value bug fixed 2026-07-12 (breaches, use-after-free)."
-
-[mcs_sleeper]
-file = "mcs_sleeper_lock.cpp"
-family = "queue"
-design = "MCS whose waiters block on a semaphore in their node; unlock releases the successor's."
-ordering = "FIFO"
-wait = "block"
-wait_detail = "binary semaphore per node"
-issues = "Static tail and thread_local node: single instance only."
-
 [clh]
 file = "clh_lock.cpp"
 family = "queue"
@@ -186,7 +134,7 @@ design = "CLH: exchange a fresh node onto the tail, spin on the predecessor's no
 ordering = "FIFO"
 wait = "spin then yield"
 wait_detail = "LockSpinWait"
-issues = "Static tail and thread_local node: single instance only."
+issues = "TODO(rework) (user, 2026-12-02): allocates and frees a node per acquisition instead of recycling nodes. Static tail and thread_local node: single instance only."
 
 [hopscotch]
 file = "hopscotch_lock.cpp"
@@ -197,23 +145,6 @@ wait = "spin then yield"
 wait_detail = "LockSpinWait"
 notes = "Redesigned 2026-07 (epoch scheme) after the two-slot version let two threads in."
 
-[hopscotch_nca]
-file = "hopscotch_noncachealigned_lock.cpp"
-family = "queue"
-design = "hopscotch with the per-thread slots packed contiguously (not cache-line aligned)."
-ordering = "FIFO"
-wait = "spin then yield"
-wait_detail = "LockSpinWait"
-
-[elevator]
-file = "elevator_mutex.hpp"
-family = "queue"
-design = "Despite the name, an MCS queue lock (exchange onto the tail, one heap node per thread); waiters yield on every spin."
-ordering = "FIFO"
-wait = "yield"
-wait_detail = "sched_yield on every check"
-notes = "CAS expected-value bug fixed 2026-07-13 (deterministic 2-thread deadlock)."
-
 # ── Hierarchical and cohort locks ────────────────────────────────────────────
 
 [hmcs]
@@ -223,7 +154,7 @@ design = "Hierarchical MCS (Chabbi et al.): MCS queues at each level (thread, co
 ordering = "bounded overtaking"
 wait = "spin then yield"
 wait_detail = "LockSpinWait"
-issues = "Topology is made up: 8 threads per core, 16 cores per socket, 8 sockets, by thread number (TODO(topology))."
+issues = "TODO(rework) (user, 2026-12-02): kept, but needs modification (real topology; state through ALLOCATE so CXL placement reaches it). Topology is made up: 8 threads per core, 16 cores per socket, 8 sockets, by thread number (TODO(topology))."
 
 [hclh]
 file = "HCLH_lock.cpp"
@@ -232,26 +163,7 @@ design = "Hierarchical CLH: per-cohort CLH queues splice into the parent queue; 
 ordering = "bounded overtaking"
 wait = "spin then yield"
 wait_detail = "LockSpinWait"
-issues = "Topology is made up: every thread is placed on the init thread's socket (TODO(topology))."
-
-[cohortMCS]
-file = "cohortMCS_lock.cpp"
-family = "hierarchical"
-design = "Cohort MCS (Dice, Marathe, Shavit): per-cohort MCS lock plus a global MCS lock; a cohort keeps the global lock for up to 10 local handoffs."
-ordering = "bounded overtaking"
-wait = "spin then yield"
-wait_detail = "LockSpinWait"
-issues = "Cohort = thread id mod 2 (TODO(topology)). The local queue node is a static thread_local: a thread holding two cohortMCS locks at once breaks."
-notes = "Rewritten 2026-07-12 (hang at 12+ threads, latent double grant)."
-
-[cohortTicket]
-file = "cohortTicket_lock.cpp"
-family = "hierarchical"
-design = "Cohort ticket lock: per-cohort ticket lock plus a global ticket lock, released only when no local waiter remains."
-ordering = "deadlock-free only"
-wait = "spin then yield"
-wait_detail = "LockSpinWait"
-issues = "No cap on local handoffs: a cohort with two or more busy threads keeps the global lock indefinitely. Measured 2026-11-23 (macOS, roof, 8 threads = 2 per cohort): per-thread throughput 92K to 2.2M acquisitions/s across cohorts, equal within a cohort. Cohort = thread id mod 4 (TODO(topology))."
+issues = "TODO(rework) (user, 2026-12-02): kept, but needs modification (real topology; state through ALLOCATE so CXL placement reaches it). Topology is made up: every thread is placed on the init thread's socket (TODO(topology))."
 
 [cohortPTicket]
 file = "cohortPTicket_lock.cpp"
@@ -260,16 +172,7 @@ design = "Cohort lock: per-cohort ticket locks plus a global partitioned ticket 
 ordering = "bounded overtaking"
 wait = "spin then yield"
 wait_detail = "LockSpinWait"
-issues = "Cohort = thread id mod 2 (TODO(topology))."
-
-[cohortTAS]
-file = "cohortTAS_lock.cpp"
-family = "hierarchical"
-design = "Two test-and-set locks taken in sequence (per-cohort, then global); both released on every unlock, so there is no local handoff."
-ordering = "unfair"
-wait = "spin then yield"
-wait_detail = "LockSpinWait"
-issues = "Not a cohort lock in effect (no handoff within a cohort). Cohort = thread id mod 2 (TODO(topology))."
+issues = "TODO(rework) (user, 2026-12-02): kept, but needs modification (real topology; state through ALLOCATE so CXL placement reaches it). Cohort = thread id mod 2 (TODO(topology))."
 
 [hbo]
 file = "hbo_lock.cpp"
@@ -278,7 +181,7 @@ design = "Hierarchical back-off lock (Radović and Hagersten): CAS the holder's 
 ordering = "unfair"
 wait = "backoff"
 wait_detail = "back-off is a loop of sched_yield calls (10 to 5000)"
-issues = "Node = thread id mod N (TODO(topology))."
+issues = "TODO(rework) (user, 2026-12-02): kept, but needs modification (real topology; state through ALLOCATE so CXL placement reaches it). Node = thread id mod N (TODO(topology))."
 
 # ── Software mutual exclusion (classic) ──────────────────────────────────────
 
@@ -286,24 +189,15 @@ issues = "Node = thread id mod N (TODO(topology))."
 rmw_free = true
 file = "dijkstra_lock.cpp"
 family = "software"
-design = "Dijkstra (1965): flags and a turn variable. The one Dijkstra implementation (formerly dijkstra_nonatomic)."
+design = "Dijkstra (1965): flags and a turn variable. The one Dijkstra implementation (the alias dijkstra_nonatomic was removed 2026-12-02)."
 ordering = "deadlock-free only"
 wait = "pure spin"
 notes = "Consolidated 2026-11-23 (LOCK_PERFORMANCE_PLAN.md, Phase 3): plain loads and stores with fences. Was a std::atomic copy with no explicit fence."
 
-[dijkstra_nonatomic]
-rmw_free = true
-file = "dijkstra_nonatomic_lock.cpp"
-family = "software"
-design = "Alias of dijkstra since 2026-11-23 (kept so earlier data stays comparable)."
-ordering = "deadlock-free only"
-wait = "pure spin"
-notes = "2026-11-23: release fence added to unlock() (it lost updates on arm64)."
-
 [dijkstra_nonatomic_sleeper]
 file = "dijkstra_nonatomic_sleeper_lock.cpp"
 family = "software"
-design = "dijkstra_nonatomic whose waiters block on the lock's semaphore."
+design = "dijkstra whose waiters block on the lock's semaphore."
 ordering = "deadlock-free only"
 wait = "block"
 wait_detail = "one binary semaphore per lock: each unlock wakes at most one sleeper"
@@ -316,15 +210,6 @@ design = "Lamport's bakery: take a number above everyone's, wait for every small
 ordering = "FIFO"
 wait = "pure spin"
 notes = "Consolidated 2026-11-23 (LOCK_PERFORMANCE_PLAN.md, Phase 3): plain loads and stores with fences. Replaces three copies: std::atomic, volatile without a release fence, and the balancers' own."
-
-[bakery_nonatomic]
-rmw_free = true
-file = "bakery_nonatomic_mutex.cpp"
-family = "software"
-design = "Alias of bakery since 2026-11-23 (kept so earlier data stays comparable)."
-ordering = "FIFO"
-wait = "pure spin"
-notes = "Was a separate volatile copy with no release fence in unlock() and an int number."
 
 [boulangerie]
 rmw_free = true
@@ -452,30 +337,11 @@ wait = "spin then yield"
 wait_detail = "LockSpinWait"
 notes = "2026-11-23: acquire fence at the end of lock() (lost updates on arm64 without it); one template with the _nca variant."
 
-[linear_cas_elevator_nca]
-file = "linear_elevator_nca.cpp"
-family = "elevator"
-design = "linear_cas_elevator with packed (not cache-line aligned) flags."
-ordering = "bounded overtaking"
-wait = "spin then yield"
-wait_detail = "LockSpinWait"
-notes = "Since 2026-11-23 the one linear elevator with a one-byte stride (it was a copy with two fences fewer)."
-
 [linear_bl_elevator_nca]
 rmw_free = true
 file = "linear_elevator_nca.cpp"
 family = "elevator"
 design = "linear_bl_elevator with packed (not cache-line aligned) flags."
-ordering = "bounded overtaking"
-wait = "spin then yield"
-wait_detail = "LockSpinWait"
-notes = "Since 2026-11-23 the one linear elevator with a one-byte stride (it was a copy with two fences fewer)."
-
-[linear_lamport_elevator_nca]
-rmw_free = true
-file = "linear_elevator_nca.cpp"
-family = "elevator"
-design = "linear_lamport_elevator with packed (not cache-line aligned) flags."
 ordering = "bounded overtaking"
 wait = "spin then yield"
 wait_detail = "LockSpinWait"
@@ -510,44 +376,6 @@ wait = "spin then yield"
 wait_detail = "LockSpinWait"
 notes = "2026-11-23: val[] plain instead of std::atomic, acquire at the end of lock(), release before every grant; one template with the _nca variant."
 
-[tree_cas_elevator_nca]
-file = "tree_elevator_nca.cpp"
-family = "elevator"
-design = "tree_cas_elevator with packed (not cache-line aligned) flags."
-ordering = "bounded overtaking"
-wait = "spin then yield"
-wait_detail = "LockSpinWait"
-notes = "Since 2026-11-23 the one tree elevator with a one-byte stride (its flags were std::atomic, the padded copy's volatile). SIGBUS on arm64 fixed 2026-07-13."
-
-[tree_bl_elevator_nca]
-rmw_free = true
-file = "tree_elevator_nca.cpp"
-family = "elevator"
-design = "tree_bl_elevator with packed (not cache-line aligned) flags."
-ordering = "bounded overtaking"
-wait = "spin then yield"
-wait_detail = "LockSpinWait"
-notes = "Since 2026-11-23 the one tree elevator with a one-byte stride (its flags were std::atomic, the padded copy's volatile). SIGBUS on arm64 fixed 2026-07-13."
-
-[tree_lamport_elevator_nca]
-rmw_free = true
-file = "tree_elevator_nca.cpp"
-family = "elevator"
-design = "tree_lamport_elevator with packed (not cache-line aligned) flags."
-ordering = "bounded overtaking"
-wait = "spin then yield"
-wait_detail = "LockSpinWait"
-notes = "Since 2026-11-23 the one tree elevator with a one-byte stride (its flags were std::atomic, the padded copy's volatile). SIGBUS on arm64 fixed 2026-07-13."
-
-[net_elevator]
-file = "net_elevator_lock.hpp"
-family = "elevator"
-design = "Elevator lock whose floors come from a bitonic counting network (fetch-xor toggle balancers); unlock sweeps the floors up then down. Waker lock: Burns-Lamport."
-ordering = "bounded overtaking"
-wait = "spin then yield"
-wait_detail = "LockSpinWait"
-notes = "The source claims O(W²) overtaking per elevator cycle. 2026-11-23: acquire fence at the end of lock() (lost updates on arm64 under load); its own Burns-Lamport copy replaced by burns_lamport."
-
 # ── Counting-network locks (Herlihy and Shavit ch. 12) ───────────────────────
 # A counting network of width about sqrt(n) hands out tickets; unlock scans
 # the waiting threads for the next ticket (O(n)). The suffix names how each
@@ -555,41 +383,6 @@ notes = "The source claims O(W²) overtaking per elevator cycle. 2026-11-23: acq
 # lamport (Lamport fast mutex), elevator (MCS-style queue per balancer),
 # bakery (bakery lock per balancer). Service follows network tickets, which
 # are not linearizable: a later arrival can get an earlier ticket.
-
-[bitonic_cas]
-file = "bitonic_networks.hpp"
-family = "network"
-design = "Ticket lock over a bitonic counting network; fetch-add balancers."
-ordering = "starvation-free"
-wait = "spin then yield"
-wait_detail = "LockSpinWait for the grant; balancer doorways spin"
-
-[bitonic_bl]
-rmw_free = true
-file = "bitonic_networks.hpp"
-family = "network"
-design = "Ticket lock over a bitonic counting network; Burns-Lamport balancers."
-ordering = "starvation-free"
-wait = "spin then yield"
-wait_detail = "LockSpinWait for the grant; balancer doorways spin"
-follow = ["BasicBurnsLamport<lockwait::Spin>::trylock(unsigned long)"]
-
-[bitonic_lamport]
-rmw_free = true
-file = "bitonic_networks.hpp"
-family = "network"
-design = "Ticket lock over a bitonic counting network; Lamport fast-mutex balancers."
-ordering = "starvation-free"
-wait = "spin then yield"
-wait_detail = "LockSpinWait for the grant; balancer doorways spin"
-
-[bitonic_elevator]
-file = "bitonic_networks.hpp"
-family = "network"
-design = "Ticket lock over a bitonic counting network; balancers guarded by an MCS-style queue lock."
-ordering = "starvation-free"
-wait = "spin then yield"
-wait_detail = "LockSpinWait for the grant; balancer doorways spin"
 
 [bitonic_bakery]
 rmw_free = true
@@ -608,85 +401,11 @@ ordering = "starvation-free"
 wait = "spin then yield"
 wait_detail = "LockSpinWait for the grant; balancer doorways spin"
 
-[periodic_bl]
-rmw_free = true
-file = "bitonic_networks.hpp"
-family = "network"
-design = "Ticket lock over a periodic counting network; Burns-Lamport balancers."
-ordering = "starvation-free"
-wait = "spin then yield"
-wait_detail = "LockSpinWait for the grant; balancer doorways spin"
-follow = ["BasicBurnsLamport<lockwait::Spin>::trylock(unsigned long)"]
-
-[periodic_lamport]
-rmw_free = true
-file = "bitonic_networks.hpp"
-family = "network"
-design = "Ticket lock over a periodic counting network; Lamport fast-mutex balancers."
-ordering = "starvation-free"
-wait = "spin then yield"
-wait_detail = "LockSpinWait for the grant; balancer doorways spin"
-
-[periodic_elevator]
-file = "bitonic_networks.hpp"
-family = "network"
-design = "Ticket lock over a periodic counting network; balancers guarded by an MCS-style queue lock."
-ordering = "starvation-free"
-wait = "spin then yield"
-wait_detail = "LockSpinWait for the grant; balancer doorways spin"
-
-[periodic_bakery]
-rmw_free = true
-file = "bitonic_networks.hpp"
-family = "network"
-design = "Ticket lock over a periodic counting network; bakery-lock balancers."
-ordering = "starvation-free"
-wait = "spin then yield"
-wait_detail = "LockSpinWait for the grant; balancer doorways spin"
-
 # ── Linearizable and overtaking counting locks ───────────────────────────────
 # Designs A, B, C, D, F, G of linearizable_counting_lock.hpp. Only A orders
 # service by the network alone; B and C do too for bitonic but fall back to a
 # dense global fetch-add ticket for periodic; D, F and G use a global ticket
 # and the network only shapes arrivals.
-
-[lw_bitonic_cas]
-file = "linearizable_counting_lock.hpp"
-family = "counting"
-design = "Registered as Design A, but runs Design B (seq_bitonic_cas)."
-ordering = "starvation-free"
-wait = "spin then yield"
-wait_detail = "LockSpinWait"
-issues = "A fallback alias kept while Design A's residual hang is open: benchmarking it adds nothing to seq_bitonic_cas."
-
-[lw_bitonic_bl]
-file = "wire_indexed_counting_lock.hpp"
-family = "counting"
-design = "Design A (wire-indexed): service order from the network (wire, round); per-wire slots; unlock predicts the successor's wire or sweeps the W wire heads. Burns-Lamport balancers."
-ordering = "starvation-free"
-wait = "spin then yield"
-wait_detail = "LockSpinWait"
-issues = "Residual hang in about 1-3% of short lock-level runs (open since 2026-07-14)."
-follow = ["BasicBurnsLamport<lockwait::Spin>::trylock(unsigned long)"]
-
-[lw_bitonic_lamport]
-file = "wire_indexed_counting_lock.hpp"
-family = "counting"
-design = "Design A over a bitonic network; Lamport fast-mutex balancers."
-ordering = "starvation-free"
-wait = "spin then yield"
-wait_detail = "LockSpinWait"
-issues = "Residual hang in about 1-3% of short lock-level runs (open since 2026-07-14)."
-
-[lw_bitonic_bakery]
-rmw_free = true
-file = "linearizable_counting_lock.hpp"
-family = "counting"
-design = "Registered as Design A, but runs Design C (wf_bitonic_bakery)."
-ordering = "starvation-free"
-wait = "spin then yield"
-wait_detail = "LockSpinWait"
-issues = "A fallback alias kept while Design A's residual hang is open: benchmarking it adds nothing to wf_bitonic_bakery."
 
 [lw_periodic_cas]
 file = "wire_indexed_counting_lock.hpp"
@@ -697,47 +416,11 @@ wait = "spin then yield"
 wait_detail = "LockSpinWait"
 issues = "Residual hang in about 1-3% of short lock-level runs (open since 2026-07-14)."
 
-[lw_periodic_bl]
-file = "wire_indexed_counting_lock.hpp"
-family = "counting"
-design = "Design A over a periodic network; Burns-Lamport balancers."
-ordering = "starvation-free"
-wait = "spin then yield"
-wait_detail = "LockSpinWait"
-issues = "Residual hang in about 1-3% of short lock-level runs (open since 2026-07-14)."
-follow = ["BasicBurnsLamport<lockwait::Spin>::trylock(unsigned long)"]
-
-[lw_periodic_lamport]
-file = "wire_indexed_counting_lock.hpp"
-family = "counting"
-design = "Design A over a periodic network; Lamport fast-mutex balancers."
-ordering = "starvation-free"
-wait = "spin then yield"
-wait_detail = "LockSpinWait"
-issues = "Residual hang in about 1-3% of short lock-level runs (open since 2026-07-14)."
-
-[lw_periodic_bakery]
-file = "wire_indexed_counting_lock.hpp"
-family = "counting"
-design = "Design A over a periodic network; bakery-lock balancers."
-ordering = "starvation-free"
-wait = "spin then yield"
-wait_detail = "LockSpinWait"
-issues = "Residual hang in about 1-3% of short lock-level runs (open since 2026-07-14). The July audit saw it reproduce here most readily."
-
 [seq_bitonic_cas]
 file = "sequenced_counting_lock.hpp"
 family = "counting"
 design = "Design B (sequenced): token from the bitonic network (round × W + wire); a token-versioned slot array gives unlock an O(1) direct handoff."
 ordering = "starvation-free"
-wait = "spin then yield"
-wait_detail = "LockSpinWait"
-
-[seq_periodic_cas]
-file = "sequenced_counting_lock.hpp"
-family = "counting"
-design = "Design B with a periodic network: a dense global fetch-add ticket (the network only shapes arrivals)."
-ordering = "FIFO"
 wait = "spin then yield"
 wait_detail = "LockSpinWait"
 
@@ -750,80 +433,12 @@ wait = "spin then yield"
 wait_detail = "LockSpinWait"
 notes = "Handoff fence fixed 2026-07-14 (lost updates in lock-level mode). The phase-bit handoff is a plain store after a release fence, and a plain spin load followed by an acquire fence, since 2026-11-29 (it was release/acquire byte atomics)."
 
-[wf_bitonic_bl]
-rmw_free = true
-file = "waiting_filter_counting_lock.hpp"
-family = "counting"
-design = "Design C over a bitonic network; Burns-Lamport balancers."
-ordering = "starvation-free"
-wait = "spin then yield"
-wait_detail = "LockSpinWait"
-follow = ["BasicBurnsLamport<lockwait::Spin>::trylock(unsigned long)"]
-
-[wf_bitonic_lamport]
-rmw_free = true
-file = "waiting_filter_counting_lock.hpp"
-family = "counting"
-design = "Design C over a bitonic network; Lamport fast-mutex balancers."
-ordering = "starvation-free"
-wait = "spin then yield"
-wait_detail = "LockSpinWait"
-
 [wf_bitonic_bakery]
 rmw_free = true
 file = "waiting_filter_counting_lock.hpp"
 family = "counting"
 design = "Design C over a bitonic network; bakery-lock balancers."
 ordering = "starvation-free"
-wait = "spin then yield"
-wait_detail = "LockSpinWait"
-
-[wf_periodic_cas]
-file = "waiting_filter_counting_lock.hpp"
-family = "counting"
-design = "Design C with a periodic network: dense global fetch-add tickets. Fetch-add balancers."
-ordering = "FIFO"
-wait = "spin then yield"
-wait_detail = "LockSpinWait"
-
-[wf_periodic_bl]
-file = "waiting_filter_counting_lock.hpp"
-family = "counting"
-design = "Design C with a periodic network and dense global tickets; Burns-Lamport balancers."
-ordering = "FIFO"
-wait = "spin then yield"
-wait_detail = "LockSpinWait"
-follow = ["BasicBurnsLamport<lockwait::Spin>::trylock(unsigned long)"]
-
-[wf_periodic_lamport]
-file = "waiting_filter_counting_lock.hpp"
-family = "counting"
-design = "Design C with a periodic network and dense global tickets; Lamport fast-mutex balancers."
-ordering = "FIFO"
-wait = "spin then yield"
-wait_detail = "LockSpinWait"
-
-[wf_periodic_bakery]
-file = "waiting_filter_counting_lock.hpp"
-family = "counting"
-design = "Design C with a periodic network and dense global tickets; bakery-lock balancers."
-ordering = "FIFO"
-wait = "spin then yield"
-wait_detail = "LockSpinWait"
-
-[bo_bitonic_cas]
-file = "bounded_overtaking_counting_lock.hpp"
-family = "counting"
-design = "Design F: Design B's ticket skeleton (bitonic network, then a global fetch-add); unlock may skip an unregistered successor within a window of K tickets, and skipped threads re-draw."
-ordering = "bounded overtaking"
-wait = "spin then yield"
-wait_detail = "LockSpinWait"
-
-[bo_periodic_cas]
-file = "bounded_overtaking_counting_lock.hpp"
-family = "counting"
-design = "Design F over a periodic network."
-ordering = "bounded overtaking"
 wait = "spin then yield"
 wait_detail = "LockSpinWait"
 
@@ -835,39 +450,7 @@ ordering = "starvation-free"
 wait = "spin then yield"
 wait_detail = "LockSpinWait; waiters bump a heartbeat counter as they spin"
 
-[hb_periodic_cas]
-file = "heartbeat_counting_lock.hpp"
-family = "counting"
-design = "Design G over a periodic network."
-ordering = "starvation-free"
-wait = "spin then yield"
-wait_detail = "LockSpinWait; waiters bump a heartbeat counter as they spin"
-
-[skew_bitonic_cas]
-file = "skew_filter_counting_lock.hpp"
-family = "counting"
-design = "Design D: a global ticket lock plus a filter-shaped traversal whose result is discarded: an overhead model, not the HSW skew filter."
-ordering = "FIFO"
-wait = "spin then yield"
-wait_detail = "LockSpinWait"
-
-[skew_periodic_cas]
-file = "skew_filter_counting_lock.hpp"
-family = "counting"
-design = "Design D over a periodic network (overhead model)."
-ordering = "FIFO"
-wait = "spin then yield"
-wait_detail = "LockSpinWait"
-
 # ── Optional builds (registered only with a -Dinc_<name> flag) ───────────────
-
-[boost]
-file = "boost_lock.cpp"
-family = "system"
-design = "boost::mutex (a pthread mutex underneath)."
-ordering = "unfair"
-wait = "OS lock"
-wait_detail = "kernel-assisted"
 
 [nsync]
 file = "nsync_lock.cpp"

@@ -1,3 +1,8 @@
+// TODO(rework) (2026-12-02): kept in the library, but needs modification before its results
+// mean what its name says: its cohort is thread id mod 2 (TODO(topology)) and its state
+// uses posix_memalign, so lock placement on CXL misses it.
+// See LOCK_PERFORMANCE_PLAN.md (decisions log, 2026-12-02).
+
 #ifdef __linux__
 #define _GNU_SOURCE
 #include <malloc.h>

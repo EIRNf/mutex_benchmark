@@ -19,9 +19,9 @@ It is updated as the work proceeds; see "Keeping this file current".
 | 1 | Inventory of what each lock is | done on macOS and the Linux CXL host |
 | 2 | Fence correctness | arm64 sweep done; Linux x86-64 attempt inconclusive (control passes; see Findings) |
 | 3 | Consolidate the software locks, and the Phase 1 fixes | done on arm64 apart from the fence-point review; the fence trims are measured on the host; the sleepers wait for Phase 4 |
-| 4 | Wait policies | pending (user, 2026-11-29): sleeping needs more study first; kernel waiting is unlikely to be available in the target environment |
+| 4 | Wait policies | planned 2026-12-02 (user): a generalized wait policy for every lock, which then replaces the five sleeper locks; not started |
 | 5 | Correctness check on the target host | not started |
-| 6 | Measurements (stages A, B, C, D) | stages A–C not started; stage D (Tigon lock sites): first full `tigon_cxl` suite run on the host 2026-11-30, analysed 2026-12-01 (Findings); injection-cost work (steps A and B of "Injection cost" in Findings) implemented 2026-12-01; its validation suite `shim_paths.toml` screened on the host (1 rep), analysed 2026-12-01: inline matches the baseline, direct halves the cost (Findings). Step C (`colocated`) implemented 2026-12-01 and screened on the host 2026-12-02: co-location brings `ticket` and `system` to co-located `exp_spin`'s level, `mcs` gains little, `bakery` none (Findings) |
+| 6 | Measurements (stages A, B, C, D) | stage A: CXL half done 2026-12-02 (3 repetitions, 1-72 threads), DRAM only a 1 s, 1-repetition, 1-12 thread screen; B and C not started; stage D (Tigon lock sites): first full `tigon_cxl` suite run on the host 2026-11-30, analysed 2026-12-01 (Findings); injection-cost work (steps A and B of "Injection cost" in Findings) implemented 2026-12-01; its validation suite `shim_paths.toml` screened on the host (1 rep), analysed 2026-12-01: inline matches the baseline, direct halves the cost (Findings). Step C (`colocated`) implemented 2026-12-01 and screened on the host 2026-12-02: co-location brings `ticket` and `system` to co-located `exp_spin`'s level, `mcs` gains little, `bakery` none (Findings) |
 | 7 | Analysis | not started |
 | 8 | Act on the results | not started |
 
@@ -497,22 +497,81 @@ elevators; the network locks.
 ### Tracked source notes
 
 Known mismatches are marked in the lock sources with greppable tags
-(`grep -rn 'TODO(label)\|FIXME(cohort)\|TODO(topology)' lib/lock`). When a
+(`grep -rn 'TODO(rework)\|TODO(fix)\|TODO(topology)' lib/lock`). When a
 lock is fixed, renamed or removed, delete its tag and update this table.
 
 | Tag | Meaning | Where |
 |---|---|---|
-| `TODO(label)` | the implementation does not match its registered name | `elevator` (an MCS lock that yields), `threadlocal_ticket` (round-robin flag array, no tickets), `cohortTAS` (no cohort behaviour), `skew_bitonic_cas` / `skew_periodic_cas` (ticket lock plus overhead), `lw_bitonic_cas` / `lw_bitonic_bakery` (labelled Design A, run B and C) |
-| `FIXME(cohort)` with a `TODO(cohort)` fix | incomplete cohort lock | `cohortTicket` (no cap on local handoffs; measured starvation), `cohortTAS` (never hands off within a cohort), `cohortMCS` (algorithm complete; its per-thread node is shared by every instance). `cohortPTicket` is complete apart from topology |
-| `TODO(topology)` | hierarchical lock with a made-up topology | `cohortTicket`, `cohortMCS`, `cohortTAS`, `cohortPTicket`, `hbo`, `HMCS`, `HCLH`, and `HIERARCHICAL_SERIES` in `constants.py` |
+| `TODO(rework)` | kept, but needs modification before its results mean what its name says (user, 2026-12-02) | `clh` (a node allocated per acquisition, static tail), `hclh`, `hmcs`, `hbo`, `cohortPTicket` (topology made up; state outside ALLOCATE) |
+| `TODO(fix)` | known defect | `anderson` (was `ring_ticket`): the holder's ticket is a static thread_local shared by every instance |
+| `TODO(topology)` | hierarchical lock with a made-up topology | `cohortPTicket`, `hbo`, `HMCS`, `HCLH`, and `HIERARCHICAL_SERIES` in `constants.py` |
 
 
 ## Phase 4: wait policies
 
-**Pending** (user, 2026-11-29): how the locks should sleep needs to be
-explored more deeply first. The target environment is unlikely to support
-kernel waiting, so `park` and anything else that blocks in the kernel may
-not apply. Nothing below is started until then; Phase 3 is finished first.
+**Planned, not started** (user, 2026-12-02): make waiting and sleeping a
+generalized policy, so every lock can be compared under different waiting
+dynamics, and use it to replace the sleeper locks. Earlier (user,
+2026-11-29): the target environment is unlikely to support kernel waiting, so
+`park` is for comparison here, not a default.
+
+### Replacing the sleeper locks with wait policies (plan, 2026-12-02)
+
+**Where the library stands** (survey of `lib/lock`, 46 locks):
+
+| How the lock waits today | Locks |
+|---|---|
+| `Wait` template, calls `Wait::notify` | `bakery`, `boulangerie`, `burns_lamport`, `dijkstra`, `knuth`, `lamport`, `peterson`, `szymanski`, the linear and tree elevators |
+| `Wait` template, no `notify` yet | `yang` |
+| fixed spin-then-yield macro (`LockSpinWait` or the network and counting macros) | `mcs`, `clh`, `hopscotch`, `ticket`, `anderson`, `hclh`, `hmcs`, `cohortPTicket`, the network and counting locks |
+| own retry loop on an atomic | `exp_spin`, `hard_spin`, `cxl_fast_exp`, `hbo` |
+| own sleeping code: the locks to replace | `wait_spin`, `lamport_sleeper`, `dijkstra_nonatomic_sleeper` (one `SleepSlot` semaphore per lock), `knuth_sleeper` (a semaphore per thread, 50 us timed waits), `yang_sleeper` (a semaphore per thread) |
+
+Each sleeper is a separate copy of an algorithm, so it misses fixes made to
+the original (three of the five lose updates fence-free on arm64), and it
+answers only "this lock, sleeping one way".
+
+**What must change in the interface.** `while (cond) w.pause();` does not tell
+the policy what it is waiting for, so nothing can block on it. The wait needs
+the address and the value last seen, `w.pause(addr, seen)`, and every store
+that can end a wait needs `Wait::notify(addr)`. Spinning policies ignore both.
+
+1. **W0, interface.** Extend `wait_policy.hpp` as above; add `notify` to
+   `yang`; keep each lock's current waiting as its default, and check that its
+   throughput does not move beyond the repetition spread.
+2. **W1, policies.** The table below. `sleep-d` first: it needs no `notify`
+   and no kernel wait queue. `park` needs 32-bit watched words and a lost
+   wake-up argument per lock.
+3. **W2, names.** Register chosen pairs as `<lock>~<policy>` (`@` is taken by
+   Tigon's site paths), from one macro, so a policy costs no copy of a lock and
+   no run-time branch in the wait loop. A plain name keeps the default.
+4. **W3, convert the rest.** Handoff locks next (one watched word each):
+   `ticket`, `mcs`, `hopscotch`, `anderson`, `clh`; then the network and
+   counting locks; then the test-and-set locks, where the policy is the
+   back-off. The hierarchical locks wait for their rework.
+5. **W4, screen and compare.** Stage W1 below, then every converted lock x the
+   chosen policies on the Stage A workloads, at 1-24 threads and, separately,
+   at 32, 48 and 72, where waiting policy should matter most.
+6. **W5, remove the sleepers.** One at a time, when its replacement passes the
+   lock-level correctness runs on arm64 (fence-free) and x86, has no hang in
+   the Stage A grid, and is not slower than the sleeper beyond noise at any
+   thread count, or the user accepts the difference:
+
+| Sleeper | Replaced by |
+|---|---|
+| `wait_spin` | test-and-set (`hard_spin`'s loop) ~ `park`, and ~ `sleep-d` |
+| `lamport_sleeper` | `lamport` ~ `park`, `sleep-d` |
+| `dijkstra_nonatomic_sleeper` | `dijkstra` ~ `park`, `sleep-d` |
+| `knuth_sleeper` | `knuth` ~ `sleep-d` (it is a 50 us poll today) |
+| `yang_sleeper` | `yang` ~ `park`, `sleep-d` |
+| `mcs_sleeper` (removed 2026-12-02 as a shared-state copy) | `mcs` ~ `park` |
+
+   Then delete `sleep_slot.hpp` and `SLEEPER_SET`.
+
+**Open for the user:** whether `park` (kernel waiting) is worth building given
+the target environment, or `sleep-d` and `monitor` are enough; and whether
+policies may use atomic read-modify-write for the hardware locks (the software
+locks may not).
 
 The fastest way to wait that still obeys the rule (no RMW on the lock's
 memory), chosen per regime from measurements; it becomes the software locks'
@@ -694,6 +753,17 @@ uninjected. Each point's run.json entry has the shim's counters per site
   change the shim or Tigon patches.
 - **2026-11-30 (user):** keep the x86 fence sweep informational and
   inconclusive, without a `linux-x86_64` check entry, and continue to step 5.
+- **2026-12-02 (user), pruning the library:** remove the aliases, the
+  shared-state copies and the locks that do not match their description;
+  keep `clh` with a note that it needs rework; keep `burns_lamport`
+  (historical, and its try is used); keep `cpp_std`, remove `system`. Keep the
+  elevator suite but only the control `_nca` variant; network and counting
+  locks as proposed; keep `boulangerie`. Keep the hierarchical locks, marked as
+  needing modification. Remove `net_elevator`. Rename `ring_ticket` after its
+  origin (Anderson's array lock) with a TODO to fix it. Keep the classic
+  locks even if slow, and `cxl_fast_exp`. The sleepers stay until a
+  generalized wait policy replaces them: plan that first (Phase 4), so every
+  lock can be compared under different waiting and sleeping dynamics.
 - **2026-12-02 (user):** before implementing the native try, characterize
   every lock on the CXL host with the max workload: each lock's behaviour,
   the common sets and patterns across designs, and an updated champions set
@@ -1362,6 +1432,191 @@ uninjected. Each point's run.json entry has the shim's counters per site
     it for the rest. What remains for them is the pointer to the lock
     object and the lock's own memory, which is step C.
 
+- **Stage A, CXL half: behaviour follows how a lock waits and hands over,
+  not its family (host run 2026-12-02 09:10-17:46 UTC, `8c7dda6`, suite
+  `data/20261202T091037002938-lock_characterization`, environment `cxl` only:
+  lock memory on node 1, everything else in DRAM; 83 locks x 3 workloads x
+  threads 1-72 compact x 3 reps of 3 s; 7,415 of 7,470 points, the other 55
+  hangs). Analysed with `python -m scripts characterize`; scores below are
+  over 1-24 threads (one per core), relative to the median lock (1 = typical).**
+  - *Conditions:* governor `powersave`, boost on, load average 11.6 when the
+    run started (the suite header's quiet-machine and clock steps were not
+    applied). Median repetition spread 5% (contended), 7% (light), 13% (roof).
+  - *Five behaviours* (average-linkage groups of relative throughput; adjusted
+    Rand index with the inventory: wait policy 0.77, family 0.16, ordering
+    0.16):
+
+    | group | locks | uncontended ns (1 thread, roof) | ns per acquisition at 24 threads (roof) | releaser retakes (roof, 24 thr) | beyond the cores |
+    |---|---|---|---|---|---|
+    | handoff | 52: queue, ticket, elevator, network and counting locks, `hmcs`, `cohortMCS`/`Ticket`/`PTicket` | 29 (median) | 175-1050, median 700 | 0% | bimodal: some repetitions 100-1000x slower |
+    | barging test-and-set | `exp_spin`, `spin`, `hbo` | 26-38 | ~100 (one core keeps the lock) | ~100% | degrades (worst 0.4-0.6) |
+    | test-and-set or yield | `system`, `cpp_std`, `cxl_fast_exp`, `hard_spin`, `cohortTAS`, `dijkstra`, `lamport`, `yang`, `yang_sleeper` | 23-38 | 380-730 | mostly ~100% | holds or degrades |
+    | sleepers | `wait_spin`, `lamport_sleeper`, `dijkstra_nonatomic_sleeper` | 410-450 (a wake per release) | ~1,200 | ~0% | holds (worst 0.7-0.85) |
+    | O(n) scans | `bakery`, `boulangerie`, `knuth`; also `peterson` (O(n^2), 4.8 us at 24), `szymanski` | 23-38 | 550-1,100 | 0% | collapses (worst ~1e-4) |
+
+  - *Collapsed:* Burns-Lamport used as a blocking lock (`burns_lamport` and the
+    `*_bl` network and counting locks: 7 locks) runs ~1,000x below the median
+    from 4-8 threads (corrected 2026-12-02: first recorded as "from 2"; at 2
+    threads they run at 0.15-0.97 of it, except `burns_lamport` on roof at
+    0.007), starving some threads (Jain 0.07-0.37, slowest thread 0), and
+    accounts for most hangs (at 72 threads, and `periodic_bl`/`lw_periodic_bl`
+    at 24 and 48). The same algorithm as the elevators' waker, only tried,
+    makes the best handoff lock. `clh` (8.7 us uncontended) is an artifact: it
+    ALLOCATEs a node per acquisition, an mmap in the -Dhardware_cxl build.
+    `knuth_sleeper` polls with sleeps (34 us at 24 threads).
+  - *Other hangs:* `tree_lamport_elevator` once at 2 threads, `threadlocal_ticket`
+    4x at 8-12 threads, `lw_periodic_bakery` once at 16, `yang_sleeper` once at
+    32: liveness bugs to chase.
+  - *Patterns inside the handoff group:* padded linear elevators hand over
+    fastest (175-217 ns at 24 threads; MCS 394, ticket 799); the packed `_nca`
+    variants take longer by an amount that depends on the lock (corrected
+    2026-12-02: first recorded as 3-4x for all): linear elevators 3.2-4.3x,
+    `hopscotch` 2.3x, tree elevators 1.4-1.5x, `mcs` 1.2x; tree elevators
+    take 3.4x longer than linear. Uncontended, RMW-free locks tend to be
+    cheaper (median 25.7 ns, quartiles 24.7-29.0, against 32.5, 26.6-40.9),
+    but the ranges overlap, and the DRAM screen does not show it (next entry) (`linear_cas_elevator` 23 ns uses an exchange,
+    `bakery` 37 ns does not) and the cause is untested; the first version of
+    this entry claimed they are the cheapest because no locked instruction
+    reaches CXL memory. Designs B, F and G of the counting locks (`seq_`, `bo_`, `hb_`)
+    pay ~820-890 ns per uncontended acquisition, 30x the rest. In the light
+    workload the counting designs (`wf_`, `lw_`, `bo_`, `skew_`) keep 56-89% of
+    their throughput from 24 to 48 threads where queue, ticket and elevator
+    locks keep 2-13% (medians of bimodal points: to confirm).
+  - *Champions on CXL, by family (score; usable as many instances unless
+    noted):* spin `exp_spin` 1.90 (= `spin` 1.84 within noise); elevator
+    `linear_bl_elevator` 1.57 = `linear_lamport_elevator` 1.55, both RMW-free;
+    counting `wf_bitonic_cas` 1.34 (`wf_bitonic_bakery` 1.23 RMW-free);
+    queue `mcs` 1.31 (`mcs_malloc` 1.39 has shared state); ticket `ticket`
+    1.06 (`threadlocal_ticket` 1.31 and `ring_ticket` 1.28 have shared
+    state); software `yang` 1.26, also robust beyond the cores; system
+    `system` 1.11 = `cpp_std`; network `periodic_cas` 0.99, all eight non-BL
+    network locks within 0.93-0.99. Hierarchical (`hbo` 1.71, `hclh` 1.60,
+    `hmcs` 1.34): undecided, see the next point.
+  - *Placement escapes:* in the `cxl` environment only ALLOCATE'd memory and
+    the lock object go to node 1. `hbo`, `hclh`, `hmcs`, `cohortTAS`,
+    `cohortTicket`, `cohortPTicket`, `cohortMCS`, `elevator`, `mcs_malloc`,
+    `threadlocal_ticket` and `mcs_sleeper` keep their hot state in
+    `new`/`malloc`/`vector`/static memory (DRAM), `ring_ticket` part of it; their
+    CXL results are DRAM results. The DRAM screen agrees for them (next entry).
+  - *Against the old CHAMPIONS_SET (Mac, unpinned):* confirmed `exp_spin`,
+    `mcs`, `linear_bl_elevator`, `periodic_cas` (tie), `wf_bitonic_cas`;
+    replaced `tree_lamport_elevator` (1.07) by `linear_lamport_elevator` (1.55),
+    `bitonic_bakery` (0.93) by `wf_bitonic_bakery` (1.23) as the RMW-free
+    counting lock; `cohortTicket` (1.13, unfair: Jain 0.25) and `hclh`
+    (unfair: slowest thread 0.2%) wait for DRAM; `seq_periodic_cas` (0.78),
+    `bo_bitonic_cas` (0.74), `hb_*` (0.69-0.71) are the slow-path designs.
+
+- **Stage A, DRAM screen against the CXL run (2026-12-02,
+  `data/20261202T214213121590-lock_characterization-dram`; per-lock table in
+  its `cxl_vs_dram.csv`): the two agree on which locks are good; the DRAM half
+  is a screen, not the matching experiment.**
+  - *What it is:* 1 s, 1 repetition, threads 1-12 (the CXL run: 3 s, 3
+    repetitions, 1-72), same 83 pre-pruning locks, same commit `8c7dda6`
+    (dirty), same host and governor. All 1,245 points ran, no hang. It says
+    nothing about 16-72 threads, so the "handoff locks are bimodal past 24
+    threads" entry is still untested. Its noise was measured by one pair only:
+    `system` and `cpp_std` (same mutex) differ by 5% (median of 15 points), 34%
+    at one.
+  - *CXL roof, repetition 0, was disturbed at low thread counts:* median
+    throughput 0.71 of DRAM at 1 thread and 0.85-0.86 at 2-4, against 0.94-1.01
+    in repetitions 1-2. Load average was 11.6 when that run started, 1.1 for
+    DRAM. The 1-4 thread roof medians of the CXL run carry some of this
+    (1-thread spread 32% of the median).
+  - *Agreement:* scores over 1-12 threads rank alike (Spearman CXL vs DRAM:
+    roof 0.95, contended 0.92, light 0.82, all 83 locks); the kept locks agree
+    within 19% on roof 35 of 39, contended 37, light 39 (`clh` and
+    `burns_lamport` left out). The barging flag agrees for all 41 kept locks.
+    Family champions are the same in 19 of 27 (workload x family) cells;
+    7 of the other 8 are within 8% (ties), the eighth is `clh`.
+  - *Contended, 8-12 threads: about 10% slower on CXL, where the state moved.*
+    Median CXL/DRAM 0.87-0.90 for locks whose state is on node 1 (32) or partly
+    (35), 0.98-1.00 for the 8 whose state stayed in DRAM (`hclh`, `hmcs`,
+    `cohortTAS`, `cohortPTicket`, `threadlocal_ticket`, `mcs_malloc`,
+    `mcs_sleeper`, `yang_sleeper`). Permutation p = 0.04/0.01 (node 1), 0.001
+    (mixed). Suggestive only: 30 such comparisons were run, the groups were
+    drawn from the source after the per-lock ratios had been seen, the 8
+    controls are mostly hierarchical or sleeping locks, and DRAM is one
+    repetition. Nothing of the kind at 1-4 threads, where a lock's lines may
+    stay inside one L3 (untested). A clean test: one lock, node 0 vs node 1
+    object memory in the same build.
+  - *Unexplained:* `hard_spin` and `cxl_fast_exp` are 23-55% faster on CXL in
+    the contended workload at 8-12 threads; the CXL repetitions agree within
+    about 5%. One DRAM repetition.
+  - *`clh`:* the `ALLOCATE` in `lock()` is an `mmap`+`mbind`+`munmap` in the CXL
+    build: 8.7 us per acquisition on CXL, 32 ns in DRAM, where it scores 1.17
+    roof, 1.19 contended, 1.03 light (`mcs`: 1.41, 1.23, 1.03). Judge the algorithm by
+    the DRAM row until it allocates once.
+  - *Corrects earlier entries:* the uncontended RMW-free advantage (25.7 vs
+    32.5 ns) is not in DRAM (24.8 vs 25.5 ns, 1 thread roof) and in CXL varies
+    by repetition (34.8/25.3/25.8 vs 39.6/27.3/33.9 ns), so it is not supported.
+    The packed `_nca` factors (linear 3.2-4.3x) are at 24 threads on roof, which DRAM
+    has not run; at 8-12 threads both environments give 1.7-2.6x (linear) and
+    1.3-1.7x (`hopscotch`, 1.2-1.8x contended for the linear ones), and `mcs_nca`
+    costs 1.2-1.6x (more than the 1.2x recorded for 24 threads).
+    `burns_lamport` collapses by 2 threads on roof, 4 on contended and light,
+    in both environments.
+
+- **Pruning proposal (2026-12-02, from the Stage A CXL data, the inventory
+  and the source; the user asked which locks are redundant or do not run as
+  described). Applied 2026-12-02 as the user decided (decisions log), which
+  differs from the tiers below.** All 93
+  registered locks are classified once (checked by script):
+  - *Keep (25):* the controls `null`, `broken`, `unfenced_ticket`; `system`;
+    `exp_spin`, `hard_spin`, `cxl_fast_exp`; `ticket`; `mcs`, `hopscotch`;
+    `bakery`, `dijkstra`, `lamport`, `yang`; `linear_bl_elevator`,
+    `linear_cas_elevator`, `tree_bl_elevator`, `linear_bl_elevator_nca`
+    (the false-sharing control); `periodic_cas`, `bitonic_bakery`;
+    `wf_bitonic_cas`, `wf_bitonic_bakery`, `lw_periodic_cas` (Design A, the
+    only network-ordered design), `seq_bitonic_cas` (B), `hb_bitonic_cas` (G).
+  - *Tier 1, remove: duplicates, single-instance copies, or not the lock their
+    name says (23):* aliases `bakery_nonatomic`, `dijkstra_nonatomic`,
+    `lw_bitonic_cas` (runs B), `lw_bitonic_bakery` (runs C); shared-state
+    copies of kept algorithms `mcs_malloc`, `mcs_sleeper`, `clh` (also a node
+    allocated per acquisition), `threadlocal_ticket` (not a ticket lock, one
+    lock per process, a lost-wakeup window: 4 hangs at 8-12 threads),
+    `cohortMCS`; not as described: `elevator` (an MCS queue that yields,
+    below `hopscotch` in every workload: 0.81 vs 1.23), `skew_bitonic_cas` and
+    `skew_periodic_cas` (a ticket lock plus a modelled overhead, not the skew
+    filter; the closest pair in the library, 0.038), `cohortTAS` (no handoff
+    within a cohort), `cohortTicket` (no cap on local handoffs; Jain 0.25);
+    Burns-Lamport as a blocking lock (`burns_lamport`, `bitonic_bl`,
+    `periodic_bl`, `lw_bitonic_bl`, `lw_periodic_bl`, `wf_bitonic_bl`,
+    `wf_periodic_bl`: ~1,000x below the median, most of the hangs; the class
+    stays as the elevators' waker); `cpp_std` (std::mutex over the same
+    pthread mutex as `system`: 1.08 vs 1.11, 0.100 apart) and `boost` (the
+    same, not built here).
+  - *Tier 2, remove: variants that change only a sub-lock, balancer, network
+    or layout and measure the same or worse (29):* `spin` (= `exp_spin`,
+    0.133); `linear_lamport_elevator` (= `linear_bl`, 0.041),
+    `tree_cas_elevator`, `tree_lamport_elevator` (= `tree_bl`); the `_nca`
+    copies `linear_cas`, `linear_lamport`, `tree_bl`, `tree_cas`,
+    `tree_lamport` elevators, `mcs_nca`, `hopscotch_nca` (packing measured
+    1.2-4.3x slower handoff, by lock; one control kept); network `bitonic_cas`,
+    `bitonic_lamport`, `bitonic_elevator`, `periodic_bakery`,
+    `periodic_lamport`, `periodic_elevator` (all within 0.93-0.99 of each
+    other); counting `wf_bitonic_lamport`, `wf_periodic_{cas,bakery,lamport}`,
+    `lw_bitonic_lamport`, `lw_periodic_{lamport,bakery}`, `seq_periodic_cas`,
+    `bo_bitonic_cas`, `bo_periodic_cas`, `hb_periodic_cas` (balancer and
+    network variants; F is G's fallback step, COUNTING_LOCKS.md R5-R7);
+    `boulangerie` (= `bakery`, 0.075).
+  - *Tier 3, the user's call (16):* hierarchical locks with made-up topology
+    on a one-socket host, whose state also escaped the CXL placement: `hbo`
+    (in `exp_spin`'s group, not the same: roof 7.78 vs 4.96, contended 0.76
+    vs 1.24), `hclh`, `hmcs`, `cohortPTicket`; the OS-wait
+    sleepers (target environment lacks kernel waiting; three fail the arm64
+    fence-free check; Phase 4 will make waiting a policy, `lockwait::`):
+    `wait_spin`, `dijkstra_nonatomic_sleeper`, `knuth_sleeper`,
+    `lamport_sleeper`, `yang_sleeper`; dominated designs `net_elevator` (0.98
+    vs `linear_bl_elevator` 1.57), `ring_ticket` (Anderson's array lock, 1.28,
+    but its holder's ticket is a static thread_local: fix or remove); classics
+    that lose everywhere `peterson`, `szymanski`, `knuth`; not measured
+    `nsync`, `umwait` (Intel-only).
+  - *Run not as described, beyond the removals:* `cxl_fast_exp` has no
+    exponential back-off (it yields every 64 failures); `spin` yields after
+    every failed attempt; the counting designs B, C (periodic), F and G order
+    by a global fetch-add ticket, the network only shapes arrival; the
+    hierarchical locks take their topology from the thread id.
+
 - **2026-11-20, roof old vs new (macOS 4P+4E, unpinned).** New/old median
   throughput, geometric mean over 16 cells: 1.05 (warmup 0) and 1.07
   (warmup 0.5); bootstrap 95% CIs contain 1 in 10/16 and 12/16 cells. The
@@ -1714,3 +1969,43 @@ uninjected. Each point's run.json entry has the shim's counters per site
   checked to cover every catalog lock but the 10 listed). End to end in the
   Linux container (no NUMA there, so without the environments): 12 locks x 3
   workloads x threads 1-8, all points written, characterize output complete.
+- **2026-12-02:** analysed the CXL half of Stage A (Findings). `characterize`
+  now scores over one thread per core and reports beyond-the-cores robustness
+  separately (handoff locks are bimodal there), clips relative throughput and
+  sets collapsed locks apart before grouping, and flags shared-state and
+  barging locks (148 Python tests pass). Uncommitted.
+- **2026-12-02:** pruning proposal from the Stage A CXL data (Findings): 25
+  locks to keep, 23 + 29 to remove in two tiers, 16 for the user to decide.
+  Nothing removed yet.
+- **2026-12-02:** pruned the library from 93 to 46 registered locks (decisions
+  log): 47 names removed, 17 source files deleted (`dijkstra_nonatomic_lock.cpp`
+  became `dijkstra_lock.cpp`), `ring_ticket` renamed `anderson`, TODO(rework)
+  on `clh` and the four hierarchical locks. `SpinLock` stays as a class (the
+  CAS elevators' waker, `hard_spin`'s base). Updated: lock sets, shim inline
+  locks, catalog, saved facts (removed rows dropped, the rename applied to the
+  recorded rows, not re-measured), suites, tests, README; older comparison
+  docs marked historical. Unused balancer policies and network variants remain
+  as templates in `bitonic_networks.hpp` and the counting headers.
+  `CHAMPIONS_SET` only lost removed names. Wait-policy plan written (Phase 4).
+  Uncommitted.
+- **2026-12-02:** compared the DRAM screen with the CXL half of Stage A
+  (Findings). Rankings and behaviour flags agree; contended 8-12 threads is
+  about 10% slower on CXL for locks whose state moved (suggestive); `clh`'s CXL
+  collapse is its allocator; the uncontended RMW-free advantage is withdrawn.
+  Removed a stray empty file (`lib/lock/SpinW`) an earlier survey command made.
+- **2026-12-02:** inventory rerun after the pruning. Every kept lock's facts
+  (atomic operations, fences, waiting, memory, shared state) are identical to
+  the last recorded ones on arm64 and x86-64 macOS (Apple clang 17), except the
+  `ring_ticket` -> `anderson` rename; Checks empty. Not rerun: Linux x86-64 with
+  the host's GCC 15.2 (`facts/linux-x86_64.csv` keeps the host's rows). A
+  container comparison (GCC 13.3, pre-prune commit against the current tree)
+  shows the same facts but for `mcs`, whose release store was an out-of-line
+  call before and is inlined now; **`lock()`/`unlock()` machine code differs for
+  8 of 44 locks** (`hb_bitonic_cas`, `lw_periodic_cas`, `periodic_cas`,
+  `seq_bitonic_cas`, `wf_bitonic_cas`, `mcs`, and `hclh`/`hmcs` with equal
+  instruction counts). All locks compile in one translation unit
+  (`bench_utils.cpp`), so removing some changes the compiler's inlining of the
+  others: pre-prune and post-prune measurements of a lock are not the same
+  binary. The tool itself was corrected: the shim's arena pointer
+  `t_lock_storage` (`72847da`) was counted as `clh`'s shared state and, on
+  macOS, as 24 B of every `ALLOCATE` lock's 1-thread memory.

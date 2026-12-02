@@ -19,7 +19,6 @@ class Constants:
 
         # -- Unfair spin locks (throughput baselines; no ordering) -----------
         SPIN_SERIES = [
-            "spin",
             "exp_spin",
             "hard_spin",
             # "wait_spin",  # sleep-based variant; excluded from defaults
@@ -28,15 +27,12 @@ class Constants:
         # -- Ticket locks (FIFO via a serving counter) ------------------------
         TICKET_SERIES = [
             "ticket",
-            "ring_ticket",          # Anderson array lock (rewritten 2026-07-12)
-            "threadlocal_ticket",
+            "anderson",  # array queue lock (was ring_ticket); TODO(fix): shared state
         ]
 
         # -- Queue locks (FIFO via per-thread nodes; hardware RMW) ------------
         QUEUE_SERIES = [
             "mcs",
-            "mcs_nca",
-            "mcs_malloc",           # CAS expected-arg bug fixed 2026-07-12
             "clh",                  # note: one allocation per lock() — slow
         ]
 
@@ -48,19 +44,14 @@ class Constants:
         HIERARCHICAL_SERIES = [
             "hmcs",
             "hclh",
-            "cohortMCS",            # rewritten 2026-07-12 (cohort-owned global node)
-            "cohortTicket",
             "cohortPTicket",
-            "cohortTAS",
             "hbo",
         ]
 
         # -- Classic software mutual exclusion (no RMW atomics) ----------------
         SOFTWARE_CLASSIC_SERIES = [
             "dijkstra",
-            "dijkstra_nonatomic",
             "bakery",
-            "bakery_nonatomic",
             "boulangerie",
             "lamport",
             "knuth",
@@ -80,59 +71,26 @@ class Constants:
             "tree_cas_elevator",
             "tree_bl_elevator",
             "tree_lamport_elevator",   # passes all 2026-07 sweeps (old deadlock note stale)
-            "elevator",
         ]
-        ELEVATOR_NCA_SERIES = [        # non-cache-aligned variants
-            "mcs_nca",
-            "tree_cas_elevator_nca",
-            "linear_cas_elevator_nca",
+        ELEVATOR_NCA_SERIES = [        # the one packed layout kept, as the false-sharing control
             "linear_bl_elevator_nca",
-            "linear_lamport_elevator_nca",
-            "tree_lamport_elevator_nca",
-            # "tree_bl_elevator_nca",  # its arm64 SIGBUS (an unaligned atomic) is gone
-                                       # since the Phase 3 layout (2026-11-23); left out
-                                       # until Phase 8 rebuilds the sets
         ]
 
         # -- Counting-network base locks (Herlihy Ch.12; O(n) unlock scan) -----
         NETWORK_BASE_SERIES = [
-            "bitonic_cas",
-            "bitonic_bl",
-            "bitonic_lamport",
-            "bitonic_elevator",
             "bitonic_bakery",
             "periodic_cas",
-            "periodic_bl",
-            "periodic_lamport",
-            "periodic_elevator",
-            "periodic_bakery",
         ]
 
         # -- NEW DESIGNS: linearizable / overtaking counting locks -------------
-        # (linearizable_counting_lock.hpp + net_elevator_lock.hpp; the
+        # (linearizable_counting_lock.hpp; the
         #  designs this project contributes — see LINEARIZABLE_COUNTING_ANALYSIS.md)
         NEW_DESIGN_SERIES = [
-            "net_elevator",         # network-assigned floors + elevator handoff
             "wf_bitonic_cas",       # Design C: waiting filter, O(1) unlock
-            "wf_bitonic_bl",
-            "wf_bitonic_lamport",
             "wf_bitonic_bakery",    # RMW-free + distributed + O(1) unlock
-            "wf_periodic_cas",
-            "wf_periodic_bl",
-            "wf_periodic_lamport",
-            "wf_periodic_bakery",
             "seq_bitonic_cas",      # Design B: global ticket (repaired 2026-07-11)
-            "seq_periodic_cas",
-            "lw_bitonic_cas",       # Design A: per-wire O(W) unlock (repaired 2026-07-11)
-            "lw_bitonic_bakery",
             "lw_periodic_cas",
-            "lw_periodic_bakery",
-            "skew_bitonic_cas",     # ticket + filter-overhead model (see §4b)
-            "skew_periodic_cas",
-            "bo_bitonic_cas",       # Design F: bounded overtaking (2026-07-12)
-            "bo_periodic_cas",
             "hb_bitonic_cas",       # Design G: heartbeat overtaking (2026-07-12)
-            "hb_periodic_cas",
         ]
 
         # =====================================================================
@@ -146,7 +104,6 @@ class Constants:
         #   ticket .......... ticket             (robustness-per-line champion)
         #   queue ........... mcs                (best strict FIFO at 2-8T)
         #   hierarchical .... hclh               (best ordered at 12T+)
-        #   cohort .......... cohortTicket       (best cohort variant)
         #   elevator ........ tree_lamport_elevator (best RMW-free elevator)
         #   elevator ........ linear_bl_elevator (RMW-free, best at 8T)
         #   network base .... periodic_cas       (best base CAS network)
@@ -157,21 +114,14 @@ class Constants:
             # "ticket",
             "mcs",
             "hclh",
-            "cohortTicket",
             "tree_lamport_elevator",
             "linear_bl_elevator",
             "periodic_cas",
             "bitonic_bakery",
             # new designs (one representative per design; add variants as needed)
-            "net_elevator",
             "wf_bitonic_cas",
             "wf_bitonic_bakery",
-            "seq_periodic_cas",
-            "lw_bitonic_cas",
-            "skew_bitonic_cas",
-            "bo_bitonic_cas",
             "hb_bitonic_cas",
-            "hb_periodic_cas",
         ]
 
         # Everything network-related vs the two key baselines.
@@ -189,25 +139,19 @@ class Constants:
             + NETWORK_BASE_SERIES
             + [
                 "wf_bitonic_cas",
-                "wf_bitonic_bl",
-                "wf_bitonic_lamport",
                 "wf_bitonic_bakery",
-                "skew_bitonic_cas",
-                "bo_bitonic_cas",
                 "hb_bitonic_cas",
             ]
             + ELEVATOR_NCA_SERIES
         )
 
         SLEEPER_SET = [
-            "dijkstra_nonatomic",
+            "dijkstra",
             "dijkstra_nonatomic_sleeper",
-            "spin",
             "exp_spin",
             "wait_spin",
-            "system",
+            "cpp_std",
             "mcs",
-            "mcs_sleeper",
             "lamport",
             "lamport_sleeper",
             # "yang",           # fixed, see above; left out until Phase 8
@@ -217,9 +161,7 @@ class Constants:
 
         FENCING_SET = [
             "dijkstra",
-            "dijkstra_nonatomic",
             "bakery",
-            "bakery_nonatomic",
             "exp_spin",
             "hard_spin",
         ]
@@ -236,7 +178,6 @@ class Constants:
             "tree_bl_elevator",
             "peterson",
             "knuth",
-            "spin",
             "exp_spin",
             "ticket",
             "mcs",
@@ -246,17 +187,15 @@ class Constants:
         # Broad kitchen-sink set (one of everything that works).
         BASE_SET = (
             SPIN_SERIES
-            + ["ticket", "mcs", "clh", "hopscotch", "system", "nsync"]
+            + ["ticket", "mcs", "clh", "hopscotch", "cpp_std", "nsync"]
             + SOFTWARE_CLASSIC_SERIES
             + ELEVATOR_SERIES
             + NETWORK_BASE_SERIES
             + [
-                "net_elevator",
-                "wf_bitonic_cas", "wf_bitonic_bl",
-                "wf_periodic_cas", "wf_periodic_bl",
-                "seq_bitonic_cas", "seq_periodic_cas",
-                "lw_bitonic_cas", "lw_periodic_cas",
-                "bo_bitonic_cas", "hb_bitonic_cas",
+                "wf_bitonic_cas",
+                "seq_bitonic_cas",
+                "lw_periodic_cas",
+                "hb_bitonic_cas",
             ]
         )
 
@@ -264,8 +203,8 @@ class Constants:
         # note: CLH allocates per lock() — too slow; peterson very slow.
         CXL_SET = (
             [
-                "bakery", "bakery_nonatomic", "boulangerie", "burns_lamport",
-                "dijkstra", "dijkstra_nonatomic", "spin", "exp_spin",
+                "bakery", "boulangerie", "burns_lamport",
+                "dijkstra", "exp_spin",
                 "cxl_fast_exp",
                 "knuth", "lamport", "mcs", "peterson", "ticket",
                 "linear_lamport_elevator", "tree_lamport_elevator",
@@ -279,7 +218,7 @@ class Constants:
 
         # RMW-free locks only (pure loads/stores/fences).
         SOFTWARE_CXL_SET = [
-            "bakery_nonatomic",
+            "bakery",
             "lamport",
             "linear_bl_elevator",
             "linear_lamport_elevator",
@@ -293,7 +232,6 @@ class Constants:
         ]
 
         HARDWARE_CXL_SET = [
-            "spin",
             "exp_spin",
             "cxl_fast_exp",
             "ticket",
@@ -330,7 +268,6 @@ class Constants:
 
         CONDITIONAL_COMPILATION_MUTEXES = [
             "nsync",
-            "boost",
             "umwait",
         ]
 

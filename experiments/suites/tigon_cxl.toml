@@ -36,7 +36,8 @@
 #                   against (plot.speedup below).
 #   uninjected      the run's sites on, no shim: a glibc pthread mutex there.
 #                   What a standard OS mutex does at the same site.
-#   system          the same glibc mutex, through the shim: system / uninjected
+#   cpp_std         the same glibc mutex (std::mutex), through the shim; `system`
+#                   in runs before 2026-12-02. cpp_std / uninjected
 #                   is the cost of injection itself.
 # Hardware locks (the `tigon` set: exp_spin, ticket, mcs, cxl_fast_exp) and
 # software locks (plain loads and stores with fences, fence-verified, small
@@ -87,7 +88,7 @@ seconds     = 3
 repetitions = 3
 sweep       = { var = "threads", start = 4, stop =47, step = 7 }   # 4, 11, 18, 25, 32: set from the host's cores
 locks       = { include = [
-    "tigon_baseline", "uninjected", "system",
+    "tigon_baseline", "uninjected", "cpp_std",
     "exp_spin", "ticket", "mcs", "cxl_fast_exp",
     "bakery", "burns_lamport", "szymanski", "linear_bl_elevator",
 ] }

@@ -74,7 +74,7 @@
 //      inline    - the lock is built in the mutex's own bytes after the
 //                  magic: no dependent load at all. Only for a lock whose
 //                  whole state fits (kInlineBytes: 32 on glibc x86-64) and
-//                  whose init() allocates nothing: spin, hard_spin, exp_spin.
+//                  whose init() allocates nothing: hard_spin, exp_spin.
 //      colocated - direct's header, with the lock (object and the regions its
 //                  init() ALLOCATEs) built in storage the target allocated
 //                  next to the mutex: mutex_shim_site_storage() says how many
@@ -699,15 +699,12 @@ constexpr size_t kInlineBytes = sizeof(pthread_mutex_t) - kInlineOffset;
 template <class T>
 constexpr bool kFitsInline = sizeof(T) <= kInlineBytes && alignof(T) <= kInlineOffset;
 
-enum class InlineKind : uint8_t { None, Spin, HardSpin, ExpSpin };
+enum class InlineKind : uint8_t { None, HardSpin, ExpSpin };
 
 // The inline lock for `name`, or None if that lock cannot live in a
 // pthread_mutex_t on this platform: its object must fit and its init() must
 // allocate nothing. Keep in step with INLINE_LOCKS in scripts/shim.py.
 InlineKind inline_kind_for(const char* name) {
-    if (strcmp(name, "spin") == 0) {
-        return kFitsInline<SpinLock> ? InlineKind::Spin : InlineKind::None;
-    }
     if (strcmp(name, "hard_spin") == 0) {
         return kFitsInline<HardSpinLock> ? InlineKind::HardSpin : InlineKind::None;
     }
@@ -754,7 +751,6 @@ inline bool inline_apply(pthread_mutex_t* m, InlineOp op) {
 __attribute__((always_inline))
 inline bool inline_op(pthread_mutex_t* m, InlineOp op) {
     switch (g_inline_kind) {
-        case InlineKind::Spin:     return inline_apply<SpinLock>(m, op);
         case InlineKind::HardSpin: return inline_apply<HardSpinLock>(m, op);
         case InlineKind::ExpSpin:  return inline_apply<ExponentialSpinLock>(m, op);
         case InlineKind::None:     break;
@@ -1016,7 +1012,6 @@ void destroy_direct_lock(DirectHeader* h) {
 // Site path inline: the lock built in `m` itself, after the magic.
 bool install_inline(pthread_mutex_t* m, uint32_t site) {
     switch (g_inline_kind) {
-        case InlineKind::Spin:     inline_build<SpinLock>(m); break;
         case InlineKind::HardSpin: inline_build<HardSpinLock>(m); break;
         case InlineKind::ExpSpin:  inline_build<ExponentialSpinLock>(m); break;
         case InlineKind::None:     return false;
@@ -1641,7 +1636,7 @@ void shim_init() {
         InlineKind kind = inline_kind_for(g_cfg.lock_name);
         if (path == SitePath::Inline && kind == InlineKind::None) {
             shim_msg("mutex_shim: %s cannot live inside a pthread_mutex_t (%zu bytes "
-                     "after the header; inline locks: spin, hard_spin, exp_spin)\n",
+                     "after the header; inline locks: hard_spin, exp_spin)\n",
                      g_cfg.lock_name, kInlineBytes);
             shim_fatal("MUTEX_SHIM_SITE_PATH=inline for a lock that does not fit");
         }

@@ -128,16 +128,16 @@ class SitePathTests(unittest.TestCase):
         self.assertEqual(shim.site_path("exp_spin"), "auto")
         self.assertEqual(shim.resolved_site_path("exp_spin"), "inline")
         self.assertEqual(shim.resolved_site_path("exp_spin@direct"), "direct")
-        self.assertEqual(shim.resolved_site_path("spin@auto"), "inline")
+        self.assertEqual(shim.resolved_site_path("hard_spin@auto"), "inline")
         self.assertEqual(shim.resolved_site_path("ticket@auto"), "colocated")
         self.assertEqual(shim.resolved_site_path("ticket"), "colocated")
         self.assertEqual(shim.resolved_site_path("ticket@direct"), "direct")
-        self.assertEqual(shim.resolved_site_path("exp_spin@inline"), "inline")
+        self.assertEqual(shim.resolved_site_path("exp_hard_spin@inline"), "inline")
         self.assertEqual(shim.resolved_site_path("mcs@colocated"), "colocated")
         self.assertEqual(shim.resolved_site_path("bakery@wrapper"), "wrapper")
 
     def test_site_paths_are_validated(self):
-        load_config(None, [*BASE, "locks.include=exp_spin@wrapper,ticket@direct,spin@inline,"
+        load_config(None, [*BASE, "locks.include=exp_spin@wrapper,ticket@direct,hard_spin@inline,"
                                   "mcs@colocated,bakery@colocated,tigon_baseline"])
         for locks, message in [
             ("ticket@inline", "cannot live inside a pthread_mutex_t"),
@@ -160,23 +160,23 @@ class SitePathTests(unittest.TestCase):
         self.assertIn("exp_spin@wrapper-tigon_ycsb", get_data_file_name(run, "exp_spin@wrapper", 0, threads=4))
 
     def test_a_lock_that_cannot_be_injected_is_refused_on_every_path(self):
-        run = tigon_run("locks.include=ticket@direct,mcs_malloc@wrapper", "tigon.sites=latch")
+        run = tigon_run("locks.include=ticket@direct,clh@wrapper", "tigon.sites=latch")
         self.assertEqual(run.mutex_names, ["ticket@direct"])
-        self.assertIn("class-level", run.refused_locks["mcs_malloc@wrapper"])
+        self.assertIn("class-level", run.refused_locks["clh@wrapper"])
 
 
 class InstanceTests(unittest.TestCase):
     def test_locks_whose_instances_share_state_are_left_out(self):
         for sites in ("latch", "btree", "latch,btree"):
-            run = tigon_run("locks.include=ticket,mcs_malloc,cohortMCS", f"tigon.sites={sites}")
+            run = tigon_run("locks.include=ticket,clh,anderson", f"tigon.sites={sites}")
             self.assertEqual(run.mutex_names, ["ticket"])
-            self.assertIn("class-level", run.refused_locks["mcs_malloc"])
-            self.assertIn("per-thread", run.refused_locks["cohortMCS"])
+            self.assertIn("class-level", run.refused_locks["clh"])
+            self.assertIn("per-thread", run.refused_locks["anderson"])
 
     def test_the_network_locks_stay_off_the_btree_site(self):
-        self.assertIsNone(shim.tigon_unusable("bitonic_cas", ["latch"]))
-        self.assertIn("B+-tree site", shim.tigon_unusable("bitonic_cas", ["btree"]))
-        self.assertIn("B+-tree site", shim.tigon_unusable("periodic_bl", ["latch", "btree"]))
+        self.assertIsNone(shim.tigon_unusable("bitonic_bakery", ["latch"]))
+        self.assertIn("B+-tree site", shim.tigon_unusable("bitonic_bakery", ["btree"]))
+        self.assertIn("B+-tree site", shim.tigon_unusable("periodic_cas", ["latch", "btree"]))
         self.assertIsNone(shim.tigon_unusable("wf_bitonic_bl", ["btree"]))
 
     def test_a_function_local_static_does_not_make_one_lock(self):
@@ -206,7 +206,7 @@ class StatsTests(unittest.TestCase):
     def test_run_json_records_the_injection_and_every_points_counters(self):
         with tempfile.TemporaryDirectory() as tmp:
             run_dir = os.path.join(tmp, "run")
-            run = tigon_run("locks.include=ticket,mcs_malloc,uninjected", "tigon.sites=latch,btree",
+            run = tigon_run("locks.include=ticket,clh,uninjected", "tigon.sites=latch,btree",
                             run_dir=run_dir)
             record = RunRecord(run)
             with self.assertLogs("scripts.logger", level="WARNING"):
@@ -223,7 +223,7 @@ class StatsTests(unittest.TestCase):
         injection = data["tigon_injection"]
         self.assertEqual(injection["sites"], ["latch", "btree"])
         self.assertEqual(injection["shim_scope"], "registered")
-        self.assertIn("mcs_malloc", injection["refused_locks"])
+        self.assertIn("clh", injection["refused_locks"])
         self.assertEqual(injection["locks"]["ticket"]["shim_fence"], False)
         self.assertEqual(injection["locks"]["ticket"]["fence_check"]["result"], "passed")
         self.assertEqual(injection["locks"]["uninjected"], {"injected": False, "sites": ["latch", "btree"]})
@@ -361,7 +361,7 @@ class SuiteTests(unittest.TestCase):
                     self.assertIn(f"{env}/{workload}-sites-{sites}", names)
         for run in suite.runs:
             locks = run.cfg.locks.include
-            self.assertTrue({"tigon_baseline", "uninjected", "system"} <= set(locks), run.key)
+            self.assertTrue({"tigon_baseline", "uninjected", "cpp_std"} <= set(locks), run.key)
             self.assertEqual(run.cfg.plot.speedup, "tigon_baseline")
             self.assertEqual(run.cfg.memory.placement, "process")
 
@@ -373,9 +373,9 @@ class SuiteTests(unittest.TestCase):
         self.assertNotIn("dram/tpcc-neworder", names)
         for run in suite.runs:
             locks = run.cfg.locks.include
-            self.assertTrue({"tigon_baseline", "uninjected", "spin", "spin@direct", "spin@wrapper",
+            self.assertTrue({"tigon_baseline", "uninjected", "hard_spin", "hard_spin@direct", "hard_spin@wrapper",
                              "exp_spin", "exp_spin@direct", "exp_spin@wrapper"} <= set(locks))
-            for lock in ("ticket", "mcs", "bakery", "system"):
+            for lock in ("ticket", "mcs", "bakery", "cpp_std"):
                 self.assertIn(f"{lock}@direct", locks)
                 self.assertIn(f"{lock}@wrapper", locks)
             self.assertEqual(run.cfg.plot.speedup, "tigon_baseline")
@@ -390,7 +390,7 @@ class SuiteTests(unittest.TestCase):
             locks = run.cfg.locks.include
             self.assertTrue({"tigon_baseline", "uninjected", "exp_spin", "exp_spin@direct",
                              "exp_spin@colocated"} <= set(locks))
-            for lock in ("ticket", "mcs", "bakery", "system"):
+            for lock in ("ticket", "mcs", "bakery", "cpp_std"):
                 self.assertIn(f"{lock}@direct", locks)
                 self.assertIn(f"{lock}@colocated", locks)
             self.assertEqual(run.cfg.tigon.sites, ["latch"])

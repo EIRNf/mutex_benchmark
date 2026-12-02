@@ -1,5 +1,9 @@
 # Elevator Lock Set — Overhead Comparison
 
+> **Historical record.** 47 locks were removed on 2026-12-02 (and `ring_ticket` renamed
+> `anderson`); names below that `inventory/catalog.toml` no longer lists are gone. See
+> `LOCK_PERFORMANCE_PLAN.md`, decisions log, and commit 8c7dda6 for their last sources.
+
 Comparison of all locks in the `ELEVATOR_SET` benchmark group, focusing on
 algorithmic overhead, space cost, contention behaviour, and
 hardware requirements.

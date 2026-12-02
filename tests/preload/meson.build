@@ -14,7 +14,7 @@ test('preload_victim_baseline', preload_victim, args : ['4', '5000'], timeout : 
 
 preload_runner = find_program('run_preload_test.sh')
 
-foreach lockname : ['mcs', 'ticket', 'exp_spin', 'system']
+foreach lockname : ['mcs', 'ticket', 'exp_spin', 'cpp_std']
   test(
     'preload_shim_' + lockname,
     preload_runner,
@@ -42,9 +42,9 @@ registered_runner = find_program('run_registered_test.sh')
 
 # 'default' leaves MUTEX_SHIM_SITE_PATH unset.
 foreach combo : [
-  ['spin', 'auto', 'inline'],
-  ['spin', 'direct', 'direct'],
-  ['spin', 'wrapper', 'wrapper'],
+  ['hard_spin', 'auto', 'inline'],
+  ['hard_spin', 'direct', 'direct'],
+  ['hard_spin', 'wrapper', 'wrapper'],
   ['exp_spin', 'default', 'inline'],
   ['exp_spin', 'inline', 'inline'],
   ['exp_spin', 'colocated', 'colocated'],
@@ -59,9 +59,9 @@ foreach combo : [
   ['mcs', 'colocated', 'colocated'],
   ['bakery', 'direct', 'direct'],
   ['bakery', 'colocated', 'colocated'],
-  ['system', 'direct', 'direct'],
-  ['system', 'wrapper', 'wrapper'],
-  ['system', 'colocated', 'colocated'],
+  ['cpp_std', 'direct', 'direct'],
+  ['cpp_std', 'wrapper', 'wrapper'],
+  ['cpp_std', 'colocated', 'colocated'],
 ]
   test(
     'registered_' + combo[0] + '_' + combo[1],

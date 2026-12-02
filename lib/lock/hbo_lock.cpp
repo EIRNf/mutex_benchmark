@@ -1,3 +1,8 @@
+// TODO(rework) (2026-12-02): kept in the library, but needs modification before its results
+// mean what its name says: its node is thread id mod N (TODO(topology)) and its per-node
+// state is allocated with new/vector, so lock placement on CXL misses it.
+// See LOCK_PERFORMANCE_PLAN.md (decisions log, 2026-12-02).
+
 // hbo lock: A hierarchial test and set back off lock designed for NUMA systems
 // This lock optimizes NUMA architecture and reduces cache invalidations and bus traffic
 // Threads in the same NUMA node get more priority for acquiring the lock then threas in other NUMA nodes

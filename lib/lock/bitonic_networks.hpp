@@ -1002,17 +1002,9 @@ private:
 // =============================================================================
 
 // ── Bitonic network locks ────────────────────────────────────────────────────
-using BitonicCASLock      = BitonicCountingLock<BnCASSync>;
-using BitonicBLLock       = BitonicCountingLock<BnBLSync>;
-using BitonicLamportLock  = BitonicCountingLock<BnLamportSync>;
-using BitonicElevatorLock = BitonicCountingLock<BnElevatorSync>;
 using BitonicBakeryLock   = BitonicCountingLock<BnBakerySync>;
 
 // ── Periodic network locks ───────────────────────────────────────────────────
 using PeriodicCASLock      = PeriodicCountingLock<BnCASSync>;
-using PeriodicBLLock       = PeriodicCountingLock<BnBLSync>;
-using PeriodicLamportLock  = PeriodicCountingLock<BnLamportSync>;
-using PeriodicElevatorLock = PeriodicCountingLock<BnElevatorSync>;
-using PeriodicBakeryLock   = PeriodicCountingLock<BnBakerySync>;
 
 #endif // BITONIC_NETWORKS_HPP

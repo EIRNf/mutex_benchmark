@@ -1,7 +1,7 @@
 mutex_factory_smoketest = executable(
   'mutex_factory_smoketest',
   'mutex_factory_smoketest.cpp',
-  dependencies : [lock_dep, utils_dep, boost_dep, nsync_dep, numa_dep],
+  dependencies : [lock_dep, utils_dep, nsync_dep, numa_dep],
 )
 
 test('mutex_factory_smoketest', mutex_factory_smoketest)
@@ -9,7 +9,7 @@ test('mutex_factory_smoketest', mutex_factory_smoketest)
 ticket_lock_test = executable(
   'ticket_lock_test',
   'ticket_lock_test.cpp',
-  dependencies : [lock_dep, utils_dep, boost_dep, nsync_dep, numa_dep],
+  dependencies : [lock_dep, utils_dep, nsync_dep, numa_dep],
 )
 
 test('ticket_lock_test', ticket_lock_test)
@@ -17,7 +17,7 @@ test('ticket_lock_test', ticket_lock_test)
 lamport_lock_test = executable(
   'lamport_lock_test',
   'lamport_lock_test.cpp',
-  dependencies : [lock_dep, utils_dep, boost_dep, nsync_dep, numa_dep],
+  dependencies : [lock_dep, utils_dep, nsync_dep, numa_dep],
 )
 
 test('lamport_lock_test', lamport_lock_test)

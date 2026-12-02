@@ -655,7 +655,9 @@ def facts_from(probe: ProbeResult, binary: Binary, follow: dict[str, list[str]] 
             "allocations_per_acquisition": max(float(r["allocations_per_cycle"]) for r in rows),
             "throws": "yes" if any("throws" in f.calls for f in both) else "",
             "static_data": _join({s for f in both for s in f.static_data}),
-            "thread_local": _join({s for f in both for s in f.thread_local if not s.startswith("__tls_guard")}),
+            # t_lock_storage is the preload shim's arena, which ALLOCATE consults: not a lock's state.
+            "thread_local": _join({s for f in both for s in f.thread_local
+                                   if not s.startswith(("__tls_guard", "t_lock_storage"))}),
             "indirect_calls": lock.indirect_calls + unlock.indirect_calls,
             "followed": _join(set(followed_lock) | set(followed_unlock)),
             "other_calls": _join({c for f in both for c in f.other_calls}),

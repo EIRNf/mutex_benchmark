@@ -48,10 +48,10 @@ EXTRA_THREADS = 2
 # MUTEX_SHIM_SITE_PATH values, and the locks the shim can build inside a
 # pthread_mutex_t (inline_kind_for in preload/pthread_lock_shim.cpp; keep the
 # two in step). On glibc x86-64 the mutex leaves 32 bytes after the shim's
-# header: these three fit and allocate nothing in init().
+# header: these two fit and allocate nothing in init().
 SITE_PATHS = ("auto", "inline", "direct", "colocated", "wrapper")
 DEFAULT_SITE_PATH = "auto"
-INLINE_LOCKS = frozenset({"spin", "hard_spin", "exp_spin"})
+INLINE_LOCKS = frozenset({"hard_spin", "exp_spin"})
 SITE_PATH_SEPARATOR = "@"
 
 
@@ -174,11 +174,7 @@ def _instance_state(pattern: str = FACTS_GLOB) -> dict[str, dict[str, list[str]]
 # by taking and releasing the node's lock: with that wait removed, 16 of 16
 # runs passed; every other lock family passes with it. Under investigation
 # (LOCK_PERFORMANCE_PLAN.md, Findings).
-BTREE_SITE_HANGS = frozenset(
-    f"{network}_{balancer}"
-    for network in ("bitonic", "periodic")
-    for balancer in ("cas", "bl", "lamport", "bakery", "elevator")
-)
+BTREE_SITE_HANGS = frozenset({"bitonic_bakery", "periodic_cas"})
 
 
 def tigon_unusable(lock: str, sites) -> str | None:
@@ -187,7 +183,7 @@ def tigon_unusable(lock: str, sites) -> str | None:
     Tigon needs many independent instances: one latch per record, one per
     B+-tree node, and the B+-tree holds two node latches at once. Any state
     shared by all instances rules a lock out. Per-thread state would be
-    enough for some locks used one at a time (cohortMCS, ring_ticket), but
+    enough for some locks used one at a time (anderson), but
     not for others (hopscotch_local, retired since, hung at the latch site,
     which is never nested), and the facts cannot tell them apart.
     """

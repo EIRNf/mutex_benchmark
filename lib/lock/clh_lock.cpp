@@ -1,3 +1,8 @@
+// TODO(rework) (2026-12-02): kept in the library, but needs modification before its results
+// mean what its name says: it allocates and frees a node on every acquisition (an mmap each in a
+// -Dhardware_cxl build) instead of recycling nodes, and its tail is static.
+// See LOCK_PERFORMANCE_PLAN.md (decisions log, 2026-12-02).
+
 #include "../utils/cxl_utils.hpp"
 
 #include "lock.hpp"

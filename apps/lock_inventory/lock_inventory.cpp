@@ -13,6 +13,7 @@
 // block as still in use, so a new object that reuses it looks free.
 
 #include "bench_utils.hpp"
+#include "cxl_utils.hpp"
 
 #include <cxxabi.h>
 #include <dlfcn.h>
@@ -215,6 +216,10 @@ const char* arch() {
 }
 
 void probe(const std::string& name) {
+    // ALLOCATE consults the preload shim's thread-local arena (lock_storage.hpp).
+    // macOS allocates a thread's thread_locals on first touch: do it before
+    // counting, or the first thread count's memory includes it.
+    FREE(ALLOCATE(1), 1);
     for (size_t threads : kThreadCounts) {
         heap.start();
         SoftwareMutex* lock = get_mutex(name.c_str(), threads);

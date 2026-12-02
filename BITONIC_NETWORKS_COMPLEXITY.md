@@ -1,5 +1,9 @@
 # Bitonic Counting Networks — Complexity & Reference
 
+> **Historical record.** 47 locks were removed on 2026-12-02 (and `ring_ticket` renamed
+> `anderson`); names below that `inventory/catalog.toml` no longer lists are gone. See
+> `LOCK_PERFORMANCE_PLAN.md`, decisions log, and commit 8c7dda6 for their last sources.
+
 Implementation of Herlihy's bitonic counting networks (Ch. 12, "The Art of
 Multiprocessor Programming") with support for differing hardware ISA memory
 models and synchronisation primitives.

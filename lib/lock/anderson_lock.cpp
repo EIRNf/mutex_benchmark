@@ -4,7 +4,13 @@
 #include <atomic>
 #include <new>
 
-// Ring ticket lock — Anderson-style array queue lock.
+// Anderson's array-based queue lock (T. Anderson, IEEE TPDS 1990). Registered
+// as "ring_ticket" until 2026-12-02, when it was renamed after its origin.
+//
+// TODO(fix): the holder's ticket (my_ticket_) is a static thread_local, shared
+// by every instance, so a thread that holds two of these locks at once
+// releases the wrong slot, and the harness refuses it in Tigon. Keep the
+// ticket in the lock instead (written by the holder, read at unlock).
 //
 // Rewritten 2026-07-12. The previous implementation (see git history)
 // combined a ring queue with a designated-waker protocol and a racy
@@ -22,7 +28,7 @@
 // pointers). FIFO. Correctness needs size >= num_threads so tickets in
 // flight (<= 1 per thread) never alias a slot; init rounds up to a power
 // of two >= num_threads + 1.
-class RingTicketMutex : public virtual SoftwareMutex {
+class AndersonMutex : public virtual SoftwareMutex {
 public:
     void init(size_t num_threads) override {
         size_t size = 1;
@@ -64,7 +70,7 @@ public:
     }
 
     std::string name() override {
-        return "ring_ticket";
+        return "anderson";
     }
 
 private:
@@ -80,8 +86,8 @@ private:
     size_t ring_size_ = 0;
     size_t modulo_mask_ = 0;
     // The holder's ticket, written under the lock and read at unlock by
-    // the same thread. thread_local so the class needn't be singleton.
+    // the same thread. Shared by all instances: see TODO(fix) above.
     static thread_local size_t my_ticket_;
 };
 
-thread_local size_t RingTicketMutex::my_ticket_ = 0;
+thread_local size_t AndersonMutex::my_ticket_ = 0;

@@ -40,6 +40,7 @@
 #                     bare name means since 2026-12-02 for every lock that
 #                     does not fit in the mutex; the 2026-12-02 screen ran the
 #                     bare ticket, system, mcs and bakery entries as direct).
+#   cpp_std           std::mutex; `system` in the 2026-12-02 screen (removed since).
 #   exp_spin          the default (auto) for a lock that fits in the mutex:
 #                     inline, the floor, no dependent load.
 #
@@ -78,7 +79,7 @@ locks       = { include = [
     "tigon_baseline", "uninjected",
     "exp_spin", "exp_spin@direct", "exp_spin@colocated",
     "ticket@direct", "ticket@colocated",
-    "system@direct", "system@colocated",
+    "cpp_std@direct", "cpp_std@colocated",
     "mcs@direct", "mcs@colocated",
     "bakery@direct", "bakery@colocated",
 ] }

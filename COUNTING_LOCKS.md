@@ -1,5 +1,9 @@
 # Counting-Lock Family — implementation guide, measured comparison, redundancy register
 
+> **Historical record.** 47 locks were removed on 2026-12-02 (and `ring_ticket` renamed
+> `anderson`); names below that `inventory/catalog.toml` no longer lists are gone. See
+> `LOCK_PERFORMANCE_PLAN.md`, decisions log, and commit 8c7dda6 for their last sources.
+
 Status date: 2026-07-14. Companion to `LINEARIZABLE_COUNTING_ANALYSIS.md`
 (theory) — this document describes **what is actually implemented**, how it
 performs against the rest of the suite on real hardware, and where the family

@@ -14,7 +14,7 @@ mutex_preload_shim = shared_library(
   'mutex_preload',
   utils_core_srcs + files('pthread_lock_shim.cpp'),
   include_directories : [lock_includes, utils_includes],
-  dependencies : [boost_dep, nsync_dep, numa_dep, shim_dl_dep, shim_thread_dep],
+  dependencies : [nsync_dep, numa_dep, shim_dl_dep, shim_thread_dep],
   cpp_args : ['-fno-strict-aliasing'],
   gnu_symbol_visibility : 'default',
   build_by_default : true,

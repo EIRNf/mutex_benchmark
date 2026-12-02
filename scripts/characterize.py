@@ -24,20 +24,38 @@ locks. Writes to SUITE_DIR/characterize/:
   scores.png     every lock's score in every regime
 
 The score of a lock in one regime (environment x workload) is the geometric
-mean, over the thread counts, of its throughput divided by the median lock's
-throughput at that point: 1 is typical, 2 twice as fast as the median lock.
-Its score over all regimes is the geometric mean of those. Throughput is the
+mean, over the thread counts up to the physical cores (one thread per core),
+of its throughput divided by the median lock's throughput at that point: 1 is
+typical, 2 twice as fast as the median lock. Its score over all regimes is
+the geometric mean of those. Beyond the cores (SMT siblings,
+oversubscription) a lock that hands the lock to a chosen waiter can stall
+whenever that waiter is not running, which makes those points bimodal from
+one repetition to the next (on the CXL host, 2026-12-02: 0.002 and 2.3
+Mops/s for the same point); they are kept out of the score and reported as
+robustness instead: `beyond_worst` is the worst repetition at any thread
+count beyond the cores, relative to the median at all cores (1 = holds up,
+0.001 = collapses), and `score_all` is the score over every thread count. Throughput is the
 total over all threads divided by the run's seconds, median over
 repetitions. "Within noise" means the two scores differ by less than the
 larger of the two locks' median spread over repetitions ((max - min) /
 median), and at least 2%.
 
 Families, ordering guarantees and wait policies come from
-inventory/lock_inventory.csv (the Phase 1 inventory). Behaviour groups come
-from the data alone: average-linkage clustering of each lock's log relative
-throughput at every point, compared with the families by the adjusted Rand
-index (1 = the same partition, 0 = no better than chance). A lock grouped
-away from most of its family is listed as a finding to explain.
+inventory/lock_inventory.csv (the Phase 1 inventory); "shared state" (class
+static or thread_local data: every instance is the same lock, so Tigon
+cannot inject it) from the inventory's facts. A lock "barges" in a regime
+when, at all cores, the releasing thread took the lock straight back in at
+least half the acquisitions (reacquire share >= 0.5): its throughput then
+measures one core's loop, not a handoff between cores.
+
+Behaviour groups come from the data alone: average-linkage clustering of
+each lock's log2 relative throughput at every point (clipped to +/-4, i.e.
+16x the median lock, so one collapse does not dominate), compared with the
+families, orderings and wait policies by the adjusted Rand index (1 = the
+same partition, 0 = no better than chance). A lock whose score is below
+0.1 in some regime has collapsed there; it is set apart as group -1 rather
+than clustered. A lock grouped away from most of its family is listed as a
+finding to explain.
 """
 
 from __future__ import annotations
@@ -61,6 +79,9 @@ INVENTORY_CSV = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__f
 OUT_DIR = "characterize"
 MIN_NOISE = 0.02
 FAIR_JAIN = 0.9
+BARGING_REACQUIRE = 0.5
+COLLAPSE_SCORE = 0.1
+CLIP_LOG2 = 4.0
 
 POINT_COLUMNS = ["environment", "workload", "lock", "threads", "rep", "throughput",
                  "jain", "slowest_share", "reacquire_share"]
@@ -116,6 +137,16 @@ def read_inventory(path: str = INVENTORY_CSV) -> dict[str, dict]:
             }
     except OSError:
         return {}
+
+
+def shared_state_locks() -> set[str]:
+    """Locks with class-level static or thread_local state (scripts/shim.py's facts)."""
+    try:
+        from . import shim
+        return {name for name, state in shim._instance_state().items()
+                if state.get("static") or state.get("thread_local")}
+    except Exception:  # noqa: BLE001 - the facts are optional here
+        return set()
 
 
 def _topology(record: dict) -> tuple[int | None, int | None]:
@@ -200,6 +231,7 @@ def point_medians(points: pd.DataFrame) -> pd.DataFrame:
     med = grouped[["throughput", "jain", "slowest_share", "reacquire_share"]].median()
     spread = grouped["throughput"].agg(lambda s: (s.max() - s.min()) / s.median() if s.median() > 0 else np.nan)
     med["spread"] = spread
+    med["min_throughput"] = grouped["throughput"].min()
     med["reps"] = grouped.size()
     med = med.reset_index()
     typical = med.groupby(["environment", "workload", "threads"])["throughput"].transform("median")
@@ -220,7 +252,9 @@ def _at(series: pd.Series, limit: int | None, *, above: bool = False):
     return (threads, float(series[threads])) if threads is not None else (None, np.nan)
 
 
-def build_profiles(regimes: list[Regime], med: pd.DataFrame, inventory: dict) -> pd.DataFrame:
+def build_profiles(regimes: list[Regime], med: pd.DataFrame, inventory: dict,
+                   shared: set | None = None) -> pd.DataFrame:
+    shared = shared or set()
     rows = []
     by_regime = {(r.environment, r.workload): r for r in regimes}
     for (environment, workload, lock), frame in med.groupby(["environment", "workload", "lock"]):
@@ -235,6 +269,10 @@ def build_profiles(regimes: list[Regime], med: pd.DataFrame, inventory: dict) ->
         peak_threads = int(thr.idxmax()) if len(thr) else None
         peak = float(thr.max()) if len(thr) else np.nan
         missing = sum(1 for name in regime.failures if os.path.basename(name).startswith(f"{lock}-"))
+        within = frame[frame.index <= regime.cores] if regime.cores else frame
+        beyond = frame[frame.index > regime.cores] if regime.cores else frame.iloc[0:0]
+        beyond_worst = float(beyond["min_throughput"].min() / cores_thr) \
+            if cores_t and cores_thr > 0 and not beyond.empty else np.nan
         rows.append({
             "environment": environment, "workload": workload, "lock": lock,
             "family": facts.get("family", "unknown"), "ordering": facts.get("ordering", ""),
@@ -249,7 +287,11 @@ def build_profiles(regimes: list[Regime], med: pd.DataFrame, inventory: dict) ->
             "jain_cores": float(frame["jain"].get(cores_t, np.nan)) if cores_t else np.nan,
             "slowest_cores": float(frame["slowest_share"].get(cores_t, np.nan)) if cores_t else np.nan,
             "reacquire_cores": float(frame["reacquire_share"].get(cores_t, np.nan)) if cores_t else np.nan,
-            "score": _geomean(frame["relative"]),
+            "barging": bool(cores_t and frame["reacquire_share"].get(cores_t, 0) >= BARGING_REACQUIRE),
+            "shared_state": lock in shared,
+            "score": _geomean(within["relative"]),
+            "score_all": _geomean(frame["relative"]),
+            "beyond_worst": beyond_worst,
             "spread": float(frame["spread"].median()),
             "points": int(len(frame)),
             "failed_points": missing,
@@ -287,7 +329,11 @@ def build_champions(profiles: pd.DataFrame) -> pd.DataFrame:
 
 
 def build_families(profiles: pd.DataFrame) -> pd.DataFrame:
-    """Per family: the best lock over every regime, and over each environment."""
+    """Per family: the best lock over every regime, and over each environment.
+
+    champion_usable is the best lock without shared state (one Tigon can inject).
+    """
+    shared = set(profiles.loc[profiles["shared_state"], "lock"]) if "shared_state" in profiles else set()
     overall = profiles.groupby(["family", "lock"])["score"].apply(_geomean).rename("score").reset_index()
     per_env = profiles.groupby(["family", "lock", "environment"])["score"].apply(_geomean).reset_index()
     wins = profiles.loc[profiles.groupby(["environment", "workload", "family"])["score"].idxmax()]
@@ -308,6 +354,8 @@ def build_families(profiles: pd.DataFrame) -> pd.DataFrame:
         for environment, env_frame in per_env[per_env["family"] == family].groupby("environment"):
             top = env_frame.sort_values("score", ascending=False).iloc[0]
             row[f"champion_{environment}"] = top["lock"]
+        usable = ranked[~ranked["lock"].isin(shared)]
+        row["champion_usable"] = usable.iloc[0]["lock"] if not usable.empty else ""
         rows.append(row)
     families = pd.DataFrame(rows)
     return families.sort_values("score", ascending=False, ignore_index=True) if not families.empty else families
@@ -321,7 +369,7 @@ def _features(med: pd.DataFrame) -> pd.DataFrame:
     """Per lock: log2 relative throughput at every (environment, workload, threads)."""
     table = med.pivot_table(index="lock", columns=["environment", "workload", "threads"],
                             values="relative", aggfunc="first")
-    return np.log2(table)
+    return np.clip(np.log2(table.clip(lower=2.0 ** -CLIP_LOG2)), -CLIP_LOG2, CLIP_LOG2)
 
 
 def _distances(features: np.ndarray) -> np.ndarray:
@@ -374,8 +422,10 @@ def adjusted_rand_index(a, b) -> float:
     return float((index - expected) / (maximum - expected)) if maximum != expected else 1.0
 
 
-def build_clusters(med: pd.DataFrame, inventory: dict, k: int | None) -> tuple[pd.DataFrame, dict]:
-    features = _features(med)
+def build_clusters(med: pd.DataFrame, inventory: dict, k: int | None,
+                   collapsed: set | None = None) -> tuple[pd.DataFrame, dict]:
+    collapsed = collapsed or set()
+    features = _features(med[~med["lock"].isin(collapsed)])
     locks = list(features.index)
     if len(locks) < 3:
         return pd.DataFrame(columns=["lock", "cluster", "family", "ordering", "wait", "outlier",
@@ -402,6 +452,15 @@ def build_clusters(med: pd.DataFrame, inventory: dict, k: int | None) -> tuple[p
     frame["family_split"] = [not majority[family] for family in frame["family"]]
     agreement = {attribute: adjusted_rand_index(frame["cluster"], frame[attribute])
                  for attribute in ("family", "ordering", "wait")}
+    if collapsed:
+        gone = sorted(collapsed)
+        frame = pd.concat([frame, pd.DataFrame({
+            "lock": gone, "cluster": -1,
+            "family": [inventory.get(lock, {}).get("family", "unknown") for lock in gone],
+            "ordering": [inventory.get(lock, {}).get("ordering", "") for lock in gone],
+            "wait": [inventory.get(lock, {}).get("wait", "") for lock in gone],
+            "outlier": False, "family_split": False,
+        })], ignore_index=True)
     return frame.sort_values(["cluster", "family", "lock"], ignore_index=True), agreement
 
 
@@ -424,6 +483,7 @@ def _family_colors(families) -> dict:
 
 def plot_map(profiles: pd.DataFrame, champions: set, path: str, title: str, written: list[str]):
     frame = profiles.dropna(subset=["single_ns", "saturated_ns"])
+    frame = frame[frame["score"] >= COLLAPSE_SCORE]   # collapsed locks are listed in the summary
     if frame.empty:
         return
     plt = _pyplot()
@@ -495,14 +555,15 @@ def write_summary(result: Characterization, suite_name: str, path: str):
     lines.append("## Proposed champions (one per family)")
     lines.append("")
     environments = list(dict.fromkeys(r.environment for r in regimes if r.environment))
-    header = ["family", "champion", "score", "regimes won", "runner-up (score)"] + \
+    header = ["family", "champion", "score", "regimes won", "runner-up (score)", "best without shared state"] + \
         [f"best in {e}" for e in environments]
     lines.append("| " + " | ".join(header) + " |")
     lines.append("|" + "---|" * len(header))
     for _, row in families.iterrows():
         cells = [row["family"], f"`{row['champion']}`", _fmt(row["score"]),
                  f"{row['regimes_won']}/{row['regimes']}",
-                 f"`{row['runner_up']}` ({_fmt(row['runner_up_score'])})" if row["runner_up"] else ""]
+                 f"`{row['runner_up']}` ({_fmt(row['runner_up_score'])})" if row["runner_up"] else "",
+                 f"`{row['champion_usable']}`" if row.get("champion_usable") else ""]
         cells += [f"`{row.get(f'champion_{e}', '')}`" for e in environments]
         lines.append("| " + " | ".join(str(c) for c in cells) + " |")
     lines.append("")
@@ -511,11 +572,14 @@ def write_summary(result: Characterization, suite_name: str, path: str):
     for (environment, workload), frame in profiles.groupby(["environment", "workload"]):
         top = frame.sort_values("score", ascending=False).head(5)
         fair = frame[frame["jain_cores"] >= FAIR_JAIN].sort_values("score", ascending=False).head(1)
+        handoff = frame[~frame["barging"].astype(bool)].sort_values("score", ascending=False).head(3)
         label = f"{environment}/{workload}" if environment else workload
-        best = ", ".join(f"`{r.lock}` {r.score:.2f}" for r in top.itertuples())
+        best = ", ".join(f"`{r.lock}`{' (barging)' if r.barging else ''} {r.score:.2f}" for r in top.itertuples())
         fair_text = f"; best fair (Jain >= {FAIR_JAIN} at all cores): `{fair.iloc[0]['lock']}` " \
                     f"{fair.iloc[0]['score']:.2f}" if not fair.empty else ""
-        lines.append(f"- **{label}**: {best}{fair_text}")
+        handoff_text = "; best that hand off: " + ", ".join(
+            f"`{r.lock}` {r.score:.2f}" for r in handoff.itertuples()) if not handoff.empty else ""
+        lines.append(f"- **{label}**: {best}{fair_text}{handoff_text}")
     lines.append("")
     ties = champions[champions["tie"]]
     if not ties.empty:
@@ -536,12 +600,17 @@ def write_summary(result: Characterization, suite_name: str, path: str):
         lines.append("")
         lines.append("| group | locks | families |")
         lines.append("|---|---|---|")
-        for cluster, frame in result.clusters.groupby("cluster"):
+        collapsed = result.clusters[result.clusters["cluster"] == -1]
+        for cluster, frame in result.clusters[result.clusters["cluster"] >= 0].groupby("cluster"):
             mix = frame["family"].value_counts()
             lines.append(f"| {cluster} | {', '.join(f'`{l}`' for l in frame['lock'])} | "
                          f"{', '.join(f'{f} {n}' for f, n in mix.items())} |")
         outliers = result.clusters[result.clusters["outlier"]]
         lines.append("")
+        if not collapsed.empty:
+            lines.append(f"Collapsed (score below {COLLAPSE_SCORE} in some regime; not grouped): " +
+                         ", ".join(f"`{l}`" for l in collapsed["lock"]))
+            lines.append("")
         if not outliers.empty:
             lines.append("Locks grouped away from most of their family (each a finding to explain):")
             lines.append("")
@@ -567,6 +636,22 @@ def write_summary(result: Characterization, suite_name: str, path: str):
             f"`{r.lock}` {r.score:.2f}" for r in ranked.itertuples()) +
             (f"; best/worst {spread:.2f}x" if len(ranked) > 1 else ""))
     lines.append("")
+    if "beyond_worst" in profiles and profiles["beyond_worst"].notna().any():
+        worst = profiles.groupby("lock")["beyond_worst"].min()
+        worst = worst[worst.notna()].sort_values(ascending=False)
+        lines.append("## Beyond the cores")
+        lines.append("")
+        lines.append("Worst repetition at any thread count beyond one thread per core (SMT, "
+                     "oversubscription), relative to the median at all cores, worst over the regimes. "
+                     "These points are left out of the scores.")
+        lines.append("")
+        for label, low, high in (("holds up (>= 0.5)", 0.5, np.inf), ("degrades (0.1-0.5)", 0.1, 0.5),
+                                 ("collapses (< 0.1)", -np.inf, 0.1)):
+            chosen = worst[(worst >= low) & (worst < high)]
+            if not chosen.empty:
+                lines.append(f"- {label}, {len(chosen)}: " +
+                             ", ".join(f"`{lock}` {value:.3g}" for lock, value in chosen.items()))
+        lines.append("")
     failed = [(r.label, name, reason) for r in regimes for name, reason in r.failures.items()]
     lines.append("## Failed or hung points")
     lines.append("")
@@ -594,10 +679,12 @@ def characterize_suite(suite_dir: str, *, only=(), out_dir: str | None = None,
     if unknown:
         notes.append(f"not in the inventory (family unknown): {', '.join(unknown)}")
     med = point_medians(points) if not points.empty else points
-    profiles = build_profiles(regimes, med, inventory) if not points.empty else pd.DataFrame()
+    profiles = build_profiles(regimes, med, inventory, shared_state_locks()) \
+        if not points.empty else pd.DataFrame()
     champions = build_champions(profiles) if not profiles.empty else pd.DataFrame()
     families = build_families(profiles) if not profiles.empty else pd.DataFrame()
-    cluster_frame, agreement = build_clusters(med, inventory, clusters) if not points.empty \
+    collapsed = set(profiles.loc[profiles["score"] < COLLAPSE_SCORE, "lock"]) if not profiles.empty else set()
+    cluster_frame, agreement = build_clusters(med, inventory, clusters, collapsed) if not points.empty \
         else (pd.DataFrame(), {})
 
     out_dir = out_dir or os.path.join(suite_dir, OUT_DIR)
