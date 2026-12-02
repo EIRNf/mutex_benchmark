@@ -9,6 +9,7 @@
 #include <memory>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -54,6 +55,13 @@ void report_thread_latency(struct per_thread_stats *stats, bool csv, bool thread
 
 void busy_sleep(size_t iterations);
 SoftwareMutex *get_mutex(const char *mutex_name, size_t num_threads);
+// What get_mutex() calls to build a `mutex_name` (a new, uninitialized lock),
+// or nullptr for an unknown name. For callers that build many instances of
+// one lock (the preload shim builds one per mutex it claims): look the name
+// up once, then call the factory. Valid until the program's static objects
+// are destroyed.
+using MutexFactory = std::function<SoftwareMutex *()>;
+const MutexFactory *mutex_factory(const char *mutex_name);
 // Every name get_mutex() accepts in this build, sorted.
 std::vector<std::string> mutex_names();
 #ifdef __linux__

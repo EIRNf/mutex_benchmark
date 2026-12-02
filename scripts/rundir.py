@@ -174,6 +174,12 @@ def tigon_injection_record(run) -> dict | None:
             continue
         locks[lock] = {
             "injected": True,
+            "lock": shim.base_lock(lock),
+            # How each registered mutex reaches the lock (MUTEX_SHIM_SITE_PATH):
+            # asked for, and what the shim takes. A record without it is from
+            # before 2026-12-01, when every lock went through the wrapper.
+            "site_path": shim.site_path(lock),
+            "site_path_taken": shim.resolved_site_path(lock),
             # true: the shim adds a full fence after each acquisition and before
             # each release, which hides the lock's own missing fences
             "shim_fence": shim.shim_fence(lock, policy),

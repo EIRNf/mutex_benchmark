@@ -21,7 +21,7 @@ It is updated as the work proceeds; see "Keeping this file current".
 | 3 | Consolidate the software locks, and the Phase 1 fixes | done on arm64 apart from the fence-point review; the fence trims are measured on the host; the sleepers wait for Phase 4 |
 | 4 | Wait policies | pending (user, 2026-11-29): sleeping needs more study first; kernel waiting is unlikely to be available in the target environment |
 | 5 | Correctness check on the target host | not started |
-| 6 | Measurements (stages A, B, C, D) | not started; stage D (Tigon lock sites) ready to run on the host |
+| 6 | Measurements (stages A, B, C, D) | stages A–C not started; stage D (Tigon lock sites): first full `tigon_cxl` suite run on the host 2026-11-30, analysed 2026-12-01 (Findings); injection-cost work (steps A and B of "Injection cost" in Findings) implemented 2026-12-01, its validation suite `shim_paths.toml` ready for the host |
 | 7 | Analysis | not started |
 | 8 | Act on the results | not started |
 
@@ -47,6 +47,13 @@ DRAM check of the caps was stopped after a node-0 OOM caused by other
 processes (see Findings). The short screen and the full matrix have not been
 run; ask the user before running either, and before changing workload size or
 placement. Phase 4 is pending.
+
+**Next (2026-12-01, injection cost):** the user runs
+`experiments/suites/shim_paths.toml` on the host (screen first, see its
+header) and relays the suite folder; then analyse it (spin inline against
+`tigon_baseline` is the calibration), then step C (co-located lock storage),
+then the TwoPL waiting variants. Ask before changing the lock code, the shim
+or the Tigon patches beyond those steps.
 
 ## Host session (the CXL machine)
 
@@ -564,6 +571,7 @@ reference; medians with bootstrap 95% confidence intervals.
 | B: focus | ~25: one per group from A, outliers, disputed | 6 contention points × 10 thread counts × 2 pinnings × 5 reps | ~15 h | not started |
 | C: CXL | ~10 | 2 contention levels × 8 thread counts × DRAM / CXL process at 3 latencies / CXL locks only × 5 reps | ~4 h | not started |
 | D: Tigon sites | the `tigon` set + `uninjected` | `experiments/suites/tigon_sites.toml`: YCSB (uniform, Zipf 0.99) and TPC-C (1 and 1/4 partition per worker) × lock at the latch site, the B+-tree site, both, none × 4–32 threads × 3 reps | ~4.7 h | ready (2026-11-28); needs the Tigon build on the host |
+| D2: shim paths | `spin`, `exp_spin` (inline, direct, wrapper); `ticket`, `mcs`, `bakery`, `system` (direct, wrapper); both references | `experiments/suites/shim_paths.toml`: ycsb-uniform, ycsb-hot, Payment at the latch, ycsb-index at the B+-tree, NewOrder at both (CXL only) × DRAM/CXL × 4, 18, 32, 46 threads × 3 reps | ~3 h | ready (2026-12-01) |
 
 Stage D measures the locks inside an application, at each place Tigon's
 synchronization can be replaced (README, "Tigon lock sites"): the record
@@ -663,6 +671,13 @@ uninjected. Each point's run.json entry has the shim's counters per site
   change the shim or Tigon patches.
 - **2026-11-30 (user):** keep the x86 fence sweep informational and
   inconclusive, without a `linux-x86_64` check entry, and continue to step 5.
+- **2026-12-01 (user):** the primary goal is to minimize the cost of
+  injection. Implement steps A (a direct path for registered mutexes) and B
+  (locks built inside the mutex) in the shim, with an experiment to validate
+  them that the user runs on the host and relays back; then step C
+  (co-located lock storage) and its test; after that, explore TwoPL changes
+  (waiting instead of NO_WAIT). A and B may change the shim and, where B
+  needs it, the lock library (done: `exp_spin` got a `trylock()`).
 - **2026-11-30 (user):** run the DRAM environment of `tigon_cxl.toml` only up
   to the thread count that fits node 0, per workload family, and leave CXL's
   sweep as it is. Not chosen: one common cap, spilling DRAM onto the CXL
@@ -1019,6 +1034,117 @@ uninjected. Each point's run.json entry has the shim's counters per site
   exponent, as did `tigon_stats.csv`). Checked on Tigon in a Linux container
   (docker amd64, Tigon under qemu-user since its `libcxlalloc` needs AVX).
 
+- **First full `tigon_cxl` suite (2026-12-01, analysis of the host run
+  `data/20261130T084033586247-tigon_cxl`, 36/36 runs, 6,072 points, none
+  failed; read from `tigon_stats.csv`).** Repetition noise is small (median
+  spread 0.6% CXL, 1% DRAM; DRAM TPC-C 3.4%).
+  - *No lock beats `tigon_baseline` at the latch site* (latch or
+    latch+btree runs), in any workload or environment: over the CXL sweep
+    (geometric mean) the best injected lock (`exp_spin`) reaches 0.54–0.91
+    of it, `bakery` 0.20–0.78.
+    `uninjected` is 0.95–1.09 everywhere, so the site code is free; the loss is
+    injection (the shim path plus the lock's out-of-line memory, an extra miss
+    per acquire). The latch is almost never contended: at most 0.3% of
+    acquisitions find it held, even in Payment and ycsb-hot (TwoPL NO_WAIT
+    turns conflicts into aborts, not latch queues), so the algorithms differ
+    only on the uncontended path. Extra thread time per latch acquisition vs
+    the baseline (ycsb-uniform): `exp_spin` 11–40 ns in DRAM and 23–72 ns on
+    CXL at 2–18 threads (157 at 46), `system` 27–98 / 52–144 (206), `bakery`
+    43–134 / 75–264, growing to 1,240 ns at 46 threads (it scans every
+    thread's slot). A slower latch holds 2PL locks longer, so the abort rate
+    rises with it (CXL Payment at 46 threads: baseline 0.35, `exp_spin` 0.41,
+    `system` 0.53, `bakery` 0.69).
+  - *At the B+-tree site, locks reach parity* (geometric means 0.84–1.10;
+    the wins are at 2 threads only, ≤10% on the mean and ≤4% worst rep
+    against the baseline's best), and the one place they win is the
+    optimistic tree's restart storms: CXL ycsb-index at 42–46 threads, baseline
+    restarts jump from about 2M/s to 4–143M/s, and one of the two 46-thread
+    baseline reps of the btree run fell to 733k commits/s (the other 2.51M),
+    while `uninjected` (pthread mutex at the tree) held 2.52M in all four of
+    its reps across the btree and latch+btree runs with restarts flat at 1.6M/s. Two
+    reps are too few: needs more repetitions at 38–46 threads.
+  - *Among injected locks* (same shim cost) the order is the same in DRAM
+    and on CXL: `exp_spin` > `cxl_fast_exp` ≈ `ticket` > `szymanski` > `mcs` >
+    `linear_bl_elevator` > `bakery`; against `system` on the full CXL sweep,
+    `exp_spin` is 1.07–1.44×. Part of that is a shim artifact: `system`'s
+    impl calls `pthread_mutex_lock`, which re-enters the shim as a
+    passthrough and increments the global `g_passthrough` atomic on every
+    acquisition (`passthrough_locks` ≈ `shim_acquisitions` for `system`), so
+    `system` / `uninjected` overstates the cost of injection.
+  - *`burns_lamport` collapses* on contended latches from 6–10 threads (ycsb-hot,
+    Payment, NewOrder, Mixed, ycsb-index at the btree site; DRAM and CXL): 0
+    commits in 81 points, abort rate → 1, latch acquisitions down to tens per
+    second. Not a hang (every point finished). Not yet explained.
+  - *CXL vs DRAM* (process bound to the node; shared threads only): the
+    baseline on CXL runs at 0.62–0.66 of DRAM on ycsb-index (scans,
+    pointer-chasing), 0.72–0.83 on ycsb-uniform (falling with threads),
+    0.84–0.98 on TPC-C, 0.92–0.97 on ycsb-hot (hot set cached). Injected
+    locks lose a little more on CXL than the baseline at the latch site
+    (ycsb-uniform 0.67–0.73 vs 0.78) because their memory adds misses.
+    The DRAM node also hosts every CPU and other tenants: free memory at run
+    start ranged 228 MB to 3.5 GB.
+  - *Harness bug:* the shim copies `MUTEX_SHIM_STATS_FILE` into a 256-byte
+    buffer (`stats_file[256]`); the host's paths are 255+ characters, so every
+    point of a lock wrote one truncated file and no run kept `shim_stats`
+    (blank `shim_*` columns). Only each lock's last point survives. Fixed
+    2026-12-01 (`PATH_MAX`; a longer path warns and goes to stderr).
+
+- **Injection cost: why, and the fix (2026-12-01).** Per latch acquisition,
+  Tigon's own spinlock is one cache line: the record's metadata holds the
+  latch next to the 2PL word. An injected lock went mutex header ->
+  ShimMutex (a separate allocation: owner, depth, shadow mutex, counter) ->
+  the lock object (another allocation, called through its vtable) -> for
+  `ticket`, `mcs`, `bakery`, `szymanski`, `burns_lamport`, `cxl_fast_exp`,
+  the lock's region (a third, from `init()`): two or three dependent loads,
+  each a miss when the record is cold, about twice as slow on CXL (which
+  matches the measured overhead doubling from DRAM to CXL). On top of that:
+  writes to the ShimMutex line on every acquire and release (owner, depth,
+  acquisitions), a blocking lock behind every try (no native trylock), for
+  `system` a shared atomic increment per acquisition (its inner glibc mutex
+  re-entered the shim and counted as a passthrough), and per claimed mutex a
+  factory lookup by name, two or three mallocs, a shadow
+  `pthread_mutex_init`, three shared atomic counters and, in every
+  `pthread_mutex_init` of the process, a global spinlock (the ignore set's
+  erase). NewOrder claims about 2.6M latches a second at 46 threads, inside
+  the measured window. The shim now has site paths for registered mutexes
+  (`MUTEX_SHIM_SITE_PATH`; README "How it works"): **A, direct** —
+  `{magic, lock*, owner}` in the mutex, no ShimMutex; **B, inline** — the lock
+  object built in the mutex's 32 spare bytes (glibc x86-64) and called
+  without its vtable, for `spin`, `hard_spin`, `exp_spin`; `auto` picks
+  inline where it fits. The claim path looks the factory up once, counts per
+  thread, and skips the spinlock when the address was never ignored;
+  passthroughs from the shim's own calls are no longer counted. Memory per
+  claimed lock drops by the ShimMutex (~80 B + malloc overhead) on direct
+  and by everything on inline: in a 4-thread container run of YCSB mixed at
+  both sites (202k claimed mutexes) peak RSS was 395 MB wrapper, 378 direct,
+  374 inline for `exp_spin`. Expected on the host: inline `spin` close to
+  `tigon_baseline` on ycsb-uniform (same exchange, same line), direct
+  between; what stays between direct and the baseline for the other locks
+  is their own out-of-line memory, the target of step C. To be measured:
+  `experiments/suites/shim_paths.toml`.
+  - *Step C, co-located storage (next):* Tigon asks the shim at startup how
+    many bytes a lock needs, allocates each record's metadata (and each
+    B+-tree node's mutex) with that much room after the latch, and the shim
+    builds the lock there, with the lock's region (what `init()` now
+    ALLOCATEs) placed right after the object. Needs a Tigon patch, a shim
+    API, and a way to give `init()` the memory (an ALLOCATE redirection, or
+    region-size support in each lock). O(N)-space locks (`bakery`, the
+    elevators) keep their per-thread scans: that cost is the algorithm's.
+- **The wrapper's try can deadlock two nested holders (2026-12-01).** The
+  wrapper's `pthread_mutex_trylock` reads the owner word with a plain load
+  and, if it reads free, waits in the lock (no native trylock). A thread
+  holding mutex A that tries B, while another holds B and tries A, can miss
+  the other's owner store (still in its store buffer: the SB pattern) and
+  both wait. `tests/preload/registered_sites_victim.c` (nested phase without
+  a barrier) hangs every wrapper run within seconds on arm64 (`spin`,
+  `ticket`, `system`). Tigon's B+-tree is not affected in practice: between
+  holding a node and trying the next it compare-and-swaps the node's version,
+  which orders the store. The direct path claims the owner with a
+  compare-and-swap (passes 150/150 stress runs without the barrier); inline
+  locks have a native try. Left unfixed in the wrapper (it stays the
+  reference for the 2026-11-30 data); the fix is the same compare-and-swap,
+  one locked instruction per try — ask the user.
+
 - **2026-11-20, roof old vs new (macOS 4P+4E, unpinned).** New/old median
   throughput, geometric mean over 16 cells: 1.05 (warmup 0) and 1.07
   (warmup 0.5); bootstrap 95% CIs contain 1 in 10/16 and 12/16 cells. The
@@ -1281,3 +1407,28 @@ uninjected. Each point's run.json entry has the shim's counters per site
   127 tests pass; repair checked on container data). On 2026-11-29 the
   user found the suite's crash was the DRAM node running out of memory (one
   lock per latch; TPC-C inserts add latches without bound).
+- **2026-12-01:** analysed the user's complete `tigon_cxl` suite (host,
+  2026-11-30, `e09f79a`, DRAM capped by `sweep_max`): no lock beats Tigon's
+  own synchronization at the latch; parity at the B+-tree with a possible
+  robustness win at 42–46 threads on CXL ycsb-index; `burns_lamport`
+  collapses on contended latches; the shim's stats-file path is truncated
+  (Findings). No code changed.
+- **2026-12-01:** injection-cost steps A and B (user's go-ahead), uncommitted:
+  shim site paths `direct`, `inline`, `wrapper`, `auto`
+  (`MUTEX_SHIM_SITE_PATH`, `with_lock.sh -P`), cheaper claims, per-thread
+  claim and passthrough counters, `system`'s inner mutex no longer counted,
+  `stats_file` `PATH_MAX`, `max_rss_kb` and `site_path` in the stats;
+  `exp_spin` `trylock()`; `mutex_factory()` in bench_utils; recursive or
+  errorcheck registered mutexes go through the wrapper, pshared/robust/PI
+  ones are not claimed, a condition-variable wait on a direct or inline
+  mutex stops the program. Harness: lock entries `<lock>@<path>`
+  (`scripts/shim.py`), validated in config, passed by the runner, recorded
+  in run.json (`site_path`, `site_path_taken`) and `tigon_stats.csv`
+  (`shim_site_path`, `shim_max_rss_kb`); suite
+  `experiments/suites/shim_paths.toml`. Tests: `registered_sites_victim`
+  with 12 lock/path meson tests (23/23 pass on macOS arm64 and in the Linux
+  x86-64 container), 150/150 stress runs of the direct and inline paths
+  (10 locks, 8 threads, nested without a barrier), 135 Python tests; an
+  end-to-end Tigon run in the container (8 lock entries, both sites) took
+  the expected path on every point. Found: the wrapper's try deadlock
+  (Findings).

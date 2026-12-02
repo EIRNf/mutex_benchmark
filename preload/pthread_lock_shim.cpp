@@ -60,10 +60,34 @@
 //    registers its record latches as "latch" and its B+-tree node latches as
 //    "btree" (apps/tigon_db_bench, common/tigon_lock_sites.h).
 //
+//  * Site paths (MUTEX_SHIM_SITE_PATH): how a registered mutex reaches its
+//    lock, i.e. how many dependent loads an acquisition makes before it
+//    touches the lock's first word (each a cache miss when the mutex is cold,
+//    and on CXL memory twice as slow as on DRAM):
+//      wrapper - as every mutex claimed on first use: header -> ShimMutex
+//                (owner, recursion depth, shadow mutex, counters) -> the lock,
+//                allocated on its own -> the lock's region, if it has one.
+//                Full pthread semantics. Before 2026-12-01 the only path.
+//      direct  - header = {magic, lock*, owner}: no ShimMutex to allocate,
+//                initialize, or load and write on every acquisition.
+//      inline  - the lock is built in the mutex's own bytes after the magic:
+//                no dependent load at all. Only for a lock whose whole state
+//                fits (kInlineBytes: 32 on glibc x86-64) and whose init()
+//                allocates nothing: spin, hard_spin, exp_spin.
+//      auto    - inline when the lock can be, direct otherwise (default).
+//    direct and inline serve plain mutexes, which is what a site registers
+//    (Tigon's latches were pthread spinlocks): no recursion, no condition
+//    variables (the shim stops the program if one waits on them), unlocked
+//    by the thread that locked (inline does not check). A mutex initialized
+//    recursive or errorcheck goes through the wrapper whatever the path.
+//    These paths count no acquisitions: the target counts its own (Tigon's
+//    site_stats line).
+//
 // Environment:
 //   MUTEX_SHIM_LOCK=<name>        lock to inject (required; unset = inert)
 //   MUTEX_SHIM_MAX_THREADS=N      dense-tid pool / SoftwareMutex::init(N)
 //   MUTEX_SHIM_SCOPE=all|app|region|registered
+//   MUTEX_SHIM_SITE_PATH=auto|inline|direct|wrapper   registered mutexes (above)
 //   MUTEX_SHIM_TARGET_LIBS=a,b    extra text ranges counted as "app"
 //   MUTEX_SHIM_REGION_FLAGS=shared|anon|all
 //   MUTEX_SHIM_STATS=1            dump counters at exit
@@ -87,8 +111,10 @@
 #include <pthread.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 
 #include <atomic>
 #include <cerrno>
@@ -97,6 +123,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -109,7 +136,13 @@
 #define SHIM_HAVE_NUMAIF 1
 #endif
 
-#include "bench_utils.hpp" // get_mutex() + SoftwareMutex
+#include "bench_utils.hpp" // mutex_factory() + SoftwareMutex
+// The locks a registered mutex can hold in its own bytes (site path inline).
+// Their definitions are needed here so the shim calls them directly, without
+// the virtual call. (bench_utils.cpp includes the same files.)
+#include "spin_lock.hpp"
+#include "hardspin_lock.hpp"
+#include "exp_spin_lock.cpp"
 
 // ───────────────────────── real-function dispatch ───────────────────────────
 // macOS: dyld does not apply __interpose tuples to the interposing image, so
@@ -213,6 +246,21 @@ const char* scope_name(Scope scope) {
     return "?";
 }
 
+// How a registered mutex reaches its lock (header comment, "Site paths").
+// Auto is resolved to Inline or Direct when the shim starts.
+enum class SitePath : uint8_t { Auto, Inline, Direct, Wrapper };
+constexpr int kSitePaths = 4;
+
+const char* site_path_name(SitePath path) {
+    switch (path) {
+        case SitePath::Auto:    return "auto";
+        case SitePath::Inline:  return "inline";
+        case SitePath::Direct:  return "direct";
+        case SitePath::Wrapper: return "wrapper";
+    }
+    return "?";
+}
+
 struct Config {
     std::atomic<bool> ready{false};
     std::atomic<bool> claims_allowed{false};
@@ -223,10 +271,13 @@ struct Config {
     bool strict        = false;
     bool fence         = true;
     Scope scope        = Scope::All;
+    SitePath site_path = SitePath::Auto;
     int  region_flags  = 0;        // 0=MAP_SHARED, 1=+anon, 2=all mmaps
     uint32_t max_threads = 128;
     char lock_name[64]   = {0};
-    char stats_file[256] = {0};
+    // PATH_MAX: the harness's stats paths outgrew 256 bytes on the CXL host
+    // (2026-11-30), and a truncated name loses the point's counters.
+    char stats_file[PATH_MAX] = {0};
     char target_libs[512] = {0};   // comma-separated substrings
 };
 Config g_cfg;
@@ -240,6 +291,9 @@ constexpr int kTLIgnoreCache = 64;
 struct TLState {
     uint32_t tid_plus1;                       // 0 = no dense id assigned yet
     uint32_t guard;                           // >0: inside shim internals
+    // The last mutex this thread initialized recursive or errorcheck: a
+    // registration that follows its init must go through the wrapper.
+    const void* nonplain_init;
     const void* ignore_cache[kTLIgnoreCache]; // direct-mapped negative cache
 };
 
@@ -255,24 +309,34 @@ thread_local TLState t_state
 constexpr int kMaxSites = 8;
 constexpr size_t kSiteNameLen = 24;
 
+// A thread with a dense id counts in its own slot, with plain increments;
+// one without (a loader thread that never locked a claimed mutex) counts in
+// the shared atomics, as every thread did before 2026-12-01: when a workload
+// inserts rows (TPC-C NewOrder claims millions of latches a second), shared
+// counters bounce one cache line between all the inserting threads.
 struct alignas(64) ThreadSlot {
-    uint64_t acquisitions;
+    uint64_t acquisitions;      // through the wrapper only
     uint64_t cond_waits;
     uint64_t trylock_busy;
-    // Per site: acquisitions, acquisitions that found the lock held (stats
-    // only; an approximate count of contended acquisitions), busy trylocks.
+    uint64_t passthrough;
+    // Registered mutexes claimed, per site path (index SitePath).
+    uint64_t path_claimed[kSitePaths];
+    // Per site: mutexes claimed; through the wrapper: acquisitions,
+    // acquisitions that found the lock held (stats only; an approximate
+    // count of contended acquisitions), busy trylocks.
+    uint64_t site_claimed[kMaxSites];
     uint64_t site_acquisitions[kMaxSites];
     uint64_t site_found_held[kMaxSites];
     uint64_t site_trylock_busy[kMaxSites];
 };
 
 ThreadSlot* g_slots = nullptr;
-std::atomic<uint64_t> g_claimed{0};
-std::atomic<uint64_t> g_claimed_registered{0};
+// Counts from threads without a dense id (see ThreadSlot).
+std::atomic<uint64_t> g_path_claimed[kSitePaths];
 std::atomic<uint64_t> g_site_claimed[kMaxSites];
+std::atomic<uint64_t> g_passthrough{0};
 std::atomic<uint64_t> g_unknown_sites{0};
 std::atomic<uint64_t> g_ignored{0};
-std::atomic<uint64_t> g_passthrough{0};
 std::atomic<uint64_t> g_eperm_unlocks{0};
 
 // ───────────────────────────── dense thread ids ─────────────────────────────
@@ -402,7 +466,10 @@ struct PtrTable {
         return false;
     }
     void erase(const void* k) {
-        if (e == nullptr) return;
+        // Every pthread_mutex_init erases its address (address reuse), so
+        // look first, without the lock: an absent key costs no shared write.
+        // Until 2026-12-01 every init in the process took this spinlock.
+        if (find(k) == nullptr) return;
         mu.lock();
         size_t i = hash(k) & mask;
         for (size_t n = 0; n <= mask; n++, i = (i + 1) & mask) {
@@ -587,6 +654,98 @@ struct ShimMutex {
     pthread_mutex_t shadow;               // real mutex for the condvar protocol
 };
 
+// Site path direct: the header is the whole wrapper. The owner shares the
+// mutex's cache line, which the target's critical section usually writes
+// anyway (Tigon's record latch sits next to the record's 2PL word).
+constexpr uint64_t kDirectMagic = 0x51C0FFEED12EC700ull;
+
+struct DirectHeader {
+    uint64_t magic;
+    SoftwareMutex* impl;
+    std::atomic<uint32_t> owner_plus1; // dense tid + 1; 0 = free (direct_try)
+};
+static_assert(sizeof(DirectHeader) <= sizeof(pthread_mutex_t),
+              "pthread_mutex_t too small for a direct claim");
+
+// Site path inline: the lock object itself follows the magic.
+constexpr uint64_t kInlineMagic = 0x51C0FFEE1A11E000ull;
+constexpr size_t kInlineOffset = sizeof(uint64_t);
+constexpr size_t kInlineBytes = sizeof(pthread_mutex_t) - kInlineOffset;
+
+template <class T>
+constexpr bool kFitsInline = sizeof(T) <= kInlineBytes && alignof(T) <= kInlineOffset;
+
+enum class InlineKind : uint8_t { None, Spin, HardSpin, ExpSpin };
+
+// The inline lock for `name`, or None if that lock cannot live in a
+// pthread_mutex_t on this platform: its object must fit and its init() must
+// allocate nothing. Keep in step with INLINE_LOCKS in scripts/shim.py.
+InlineKind inline_kind_for(const char* name) {
+    if (strcmp(name, "spin") == 0) {
+        return kFitsInline<SpinLock> ? InlineKind::Spin : InlineKind::None;
+    }
+    if (strcmp(name, "hard_spin") == 0) {
+        return kFitsInline<HardSpinLock> ? InlineKind::HardSpin : InlineKind::None;
+    }
+    if (strcmp(name, "exp_spin") == 0) {
+        return kFitsInline<ExponentialSpinLock> ? InlineKind::ExpSpin : InlineKind::None;
+    }
+    return InlineKind::None;
+}
+
+// Set when the shim starts, if registered mutexes go inline.
+InlineKind g_inline_kind = InlineKind::None;
+
+enum class InlineOp : uint8_t { Lock, TryLock, Unlock, Destroy };
+
+template <class T>
+inline T* inline_object(pthread_mutex_t* m) {
+    return std::launder(reinterpret_cast<T*>(reinterpret_cast<char*>(m) + kInlineOffset));
+}
+
+template <class T>
+void inline_build(pthread_mutex_t* m) {
+    if constexpr (kFitsInline<T>) {
+        T* lock = ::new (static_cast<void*>(reinterpret_cast<char*>(m) + kInlineOffset)) T();
+        lock->init(g_cfg.max_threads);
+    }
+}
+
+// Qualified calls: the lock's own code, called directly, not through its
+// vtable. These locks ignore the thread id, so their users need none.
+template <class T>
+inline bool inline_apply(pthread_mutex_t* m, InlineOp op) {
+    T* lock = inline_object<T>(m);
+    switch (op) {
+        case InlineOp::Lock:    lock->T::lock(0); return true;
+        case InlineOp::TryLock: return lock->T::trylock(0);
+        case InlineOp::Unlock:  lock->T::unlock(0); return true;
+        case InlineOp::Destroy: lock->T::destroy(); lock->~T(); return true;
+    }
+    return false;
+}
+
+// `op` on the inline lock in `m`. The kind is the same for every mutex of
+// the run, so this switch is a branch the CPU always predicts.
+__attribute__((always_inline))
+inline bool inline_op(pthread_mutex_t* m, InlineOp op) {
+    switch (g_inline_kind) {
+        case InlineKind::Spin:     return inline_apply<SpinLock>(m, op);
+        case InlineKind::HardSpin: return inline_apply<HardSpinLock>(m, op);
+        case InlineKind::ExpSpin:  return inline_apply<ExponentialSpinLock>(m, op);
+        case InlineKind::None:     break;
+    }
+    return false;
+}
+
+inline uint64_t header_magic(const pthread_mutex_t* m) {
+    return __atomic_load_n(reinterpret_cast<const uint64_t*>(m), __ATOMIC_ACQUIRE);
+}
+
+inline bool is_site_claim(uint64_t magic) {
+    return magic == kDirectMagic || magic == kInlineMagic;
+}
+
 // ───────────────────────────── registered sites ─────────────────────────────
 
 ShimSpinLock g_site_lock;
@@ -638,15 +797,59 @@ void disable_claims(const char* why) {
     if (g_cfg.strict) shim_fatal(why);
 }
 
+// The factory for MUTEX_SHIM_LOCK, looked up on the first claim (by then
+// bench_utils' table is built: its translation unit initializes first).
+std::atomic<const MutexFactory*> g_factory{nullptr};
+
+// A new, initialized lock of the MUTEX_SHIM_LOCK kind. nullptr (and no
+// further claims) if there is no such lock.
+SoftwareMutex* new_lock() {
+    const MutexFactory* factory = g_factory.load(std::memory_order_acquire);
+    if (factory == nullptr) {
+        factory = mutex_factory(g_cfg.lock_name);
+        if (factory == nullptr) {
+            disable_claims("MUTEX_SHIM_LOCK did not name a known lock");
+            return nullptr;
+        }
+        g_factory.store(factory, std::memory_order_release);
+    }
+    SoftwareMutex* impl = (*factory)();
+    impl->init(g_cfg.max_threads);
+    return impl;
+}
+
+void delete_lock(SoftwareMutex* impl) {
+    impl->destroy();
+#if defined(__linux__) && defined(hardware_cxl)
+    numa_delete(impl);
+#else
+    delete impl;
+#endif
+}
+
+// One more mutex claimed at `site`; `path` for a registered one.
+void count_claim(uint32_t site, SitePath path, bool registered) {
+    uint32_t t = t_state.tid_plus1;
+    if (t != 0) {
+        ThreadSlot& slot = g_slots[t - 1];
+        slot.site_claimed[site]++;
+        if (registered) slot.path_claimed[(int)path]++;
+    } else {
+        g_site_claimed[site].fetch_add(1, std::memory_order_relaxed);
+        if (registered) g_path_claimed[(int)path].fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void log_claim(pthread_mutex_t* m, uint32_t site, SitePath path) {
+    if (g_cfg.log) shim_msg("mutex_shim: claimed mutex %p (site %s, %s)\n",
+                            (void*)m, g_site_names[site], site_path_name(path));
+}
+
 // Build the wrapper and its lock and write the claim header over `m`.
 // Returns nullptr (and stops further claims) if the lock cannot be built.
 ShimMutex* install_claim(pthread_mutex_t* m, uint32_t site) {
-    SoftwareMutex* impl = get_mutex(g_cfg.lock_name, g_cfg.max_threads);
-    if (impl == nullptr) {
-        disable_claims("MUTEX_SHIM_LOCK did not name a known lock");
-        return nullptr;
-    }
-    impl->init(g_cfg.max_threads);
+    SoftwareMutex* impl = new_lock();
+    if (impl == nullptr) return nullptr;
     ShimMutex* sm = new ShimMutex();
     sm->impl = impl;
     sm->site = site;
@@ -654,13 +857,48 @@ ShimMutex* install_claim(pthread_mutex_t* m, uint32_t site) {
     ClaimedHeader* h = reinterpret_cast<ClaimedHeader*>(m);
     h->shim = sm;
     __atomic_store_n(&h->magic, kClaimMagic, __ATOMIC_RELEASE);
-    g_claimed.fetch_add(1, std::memory_order_relaxed);
-    g_site_claimed[site].fetch_add(1, std::memory_order_relaxed);
-    if (g_cfg.log) shim_msg("mutex_shim: claimed mutex %p (#%llu, site %s)\n",
-                            (void*)m,
-                            (unsigned long long)g_claimed.load(std::memory_order_relaxed),
-                            g_site_names[site]);
+    log_claim(m, site, SitePath::Wrapper);
     return sm;
+}
+
+// Site path direct: the lock, and {magic, lock*, owner} over `m`.
+bool install_direct(pthread_mutex_t* m, uint32_t site) {
+    SoftwareMutex* impl = new_lock();
+    if (impl == nullptr) return false;
+    DirectHeader* h = reinterpret_cast<DirectHeader*>(m);
+    h->impl = impl;
+    ::new (static_cast<void*>(&h->owner_plus1)) std::atomic<uint32_t>(0);
+    __atomic_store_n(&h->magic, kDirectMagic, __ATOMIC_RELEASE);
+    log_claim(m, site, SitePath::Direct);
+    return true;
+}
+
+// Site path inline: the lock built in `m` itself, after the magic.
+bool install_inline(pthread_mutex_t* m, uint32_t site) {
+    switch (g_inline_kind) {
+        case InlineKind::Spin:     inline_build<SpinLock>(m); break;
+        case InlineKind::HardSpin: inline_build<HardSpinLock>(m); break;
+        case InlineKind::ExpSpin:  inline_build<ExponentialSpinLock>(m); break;
+        case InlineKind::None:     return false;
+    }
+    __atomic_store_n(reinterpret_cast<uint64_t*>(m), kInlineMagic, __ATOMIC_RELEASE);
+    log_claim(m, site, SitePath::Inline);
+    return true;
+}
+
+// Undo a direct or inline claim (pthread_mutex_destroy, or re-init over a
+// live claim). No claim lock: registered mutexes are never claimed on first
+// use, and destroying a mutex while another thread uses it is the target's
+// bug, as with any pthread mutex.
+void release_site_claim(pthread_mutex_t* m, uint64_t magic) {
+    __atomic_store_n(reinterpret_cast<uint64_t*>(m), 0, __ATOMIC_RELEASE);
+    t_state.guard++;
+    if (magic == kDirectMagic) {
+        delete_lock(reinterpret_cast<DirectHeader*>(m)->impl);
+    } else {
+        inline_op(m, InlineOp::Destroy);
+    }
+    t_state.guard--;
 }
 
 // Claim `m`, i.e. install a ShimMutex over it. Returns nullptr if the mutex
@@ -690,6 +928,7 @@ ShimMutex* try_claim(pthread_mutex_t* m) {
             g_ignored.fetch_add(1, std::memory_order_relaxed);
         } else {
             result = install_claim(m, 0);
+            if (result != nullptr) count_claim(0, SitePath::Wrapper, false);
         }
     }
 
@@ -709,12 +948,7 @@ void release_claim(pthread_mutex_t* m, ShimMutex* sm) {
     if (__atomic_load_n(&h->magic, __ATOMIC_ACQUIRE) == kClaimMagic && h->shim == sm) {
         __atomic_store_n(&h->magic, 0, __ATOMIC_RELEASE);
         if (sm->impl != nullptr) {
-            sm->impl->destroy();
-#if defined(__linux__) && defined(hardware_cxl)
-            numa_delete(sm->impl);
-#else
-            delete sm->impl;
-#endif
+            delete_lock(sm->impl);
             sm->impl = nullptr;
         }
     }
@@ -791,23 +1025,100 @@ int shim_trylock(ShimMutex* sm) {
     return 0;
 }
 
+int non_owner_unlock() {
+    static std::atomic<bool> warned{false};
+    if (!warned.exchange(true)) {
+        shim_msg("mutex_shim: WARNING: unlock of a claimed mutex by a "
+                 "non-owner thread (app uses cross-thread unlock?) — "
+                 "returning EPERM.\n");
+    }
+    g_eperm_unlocks.fetch_add(1, std::memory_order_relaxed);
+    return EPERM;
+}
+
 int shim_unlock(ShimMutex* sm) {
     uint32_t me = t_state.tid_plus1; // never locked anything => can't own
     if (me == 0 || sm->owner_plus1.load(std::memory_order_relaxed) != me) {
-        static std::atomic<bool> warned{false};
-        if (!warned.exchange(true)) {
-            shim_msg("mutex_shim: WARNING: unlock of a claimed mutex by a "
-                     "non-owner thread (app uses cross-thread unlock?) — "
-                     "returning EPERM.\n");
-        }
-        g_eperm_unlocks.fetch_add(1, std::memory_order_relaxed);
-        return EPERM;
+        return non_owner_unlock();
     }
     if (--sm->depth > 0) return 0;
     sm->owner_plus1.store(0, std::memory_order_relaxed);
     release_side_fence();
     t_state.guard++;
     sm->impl->unlock(me - 1);
+    t_state.guard--;
+    return 0;
+}
+
+// ──────────────── lock/unlock on a direct or inline claim ────────────────────
+// No recursion, no counters, no owner check on inline (as a spinlock).
+
+inline int inline_acquire(pthread_mutex_t* m) {
+    inline_op(m, InlineOp::Lock);
+    acquire_side_fence();
+    return 0;
+}
+
+inline int inline_try(pthread_mutex_t* m) {
+    if (!inline_op(m, InlineOp::TryLock)) return EBUSY;
+    acquire_side_fence();
+    return 0;
+}
+
+inline int inline_release(pthread_mutex_t* m) {
+    release_side_fence();
+    inline_op(m, InlineOp::Unlock);
+    return 0;
+}
+
+// The guard around the lock's own calls: a lock built on a pthread mutex
+// (system) or one that allocates must reach the real functions.
+inline int direct_acquire(DirectHeader* h) {
+    uint32_t me = my_tid() + 1;
+    t_state.guard++;
+    h->impl->lock(me - 1);
+    t_state.guard--;
+    acquire_side_fence();
+    // Release: ordered before this thread's next direct_try (see there).
+    h->owner_plus1.store(me, std::memory_order_release);
+    return 0;
+}
+
+// The locks have no native trylock, so the owner word stands in for "held".
+// Claiming it with a compare-and-swap (not just reading it) matters when the
+// caller already holds another mutex, as the B+-tree does when it tries the
+// next node: a plain load could miss the other thread's owner store, still
+// in its store buffer, and two threads that each hold one mutex and try the
+// other's would both see it free and both wait in lock() — a deadlock. The
+// swap orders this thread's earlier owner store before its read, so at least
+// one of them sees the other and backs off. A swap that wins can still wait
+// briefly in lock(): a lock() caller may hold the lock and not yet have
+// written its id, and then overwrites ours, so we write it again.
+inline int direct_try(DirectHeader* h) {
+    uint32_t me = my_tid() + 1;
+    if (h->owner_plus1.load(std::memory_order_relaxed) != 0) return EBUSY;
+    uint32_t free_owner = 0;
+    if (!h->owner_plus1.compare_exchange_strong(free_owner, me, std::memory_order_seq_cst,
+                                                std::memory_order_relaxed)) {
+        return EBUSY;
+    }
+    t_state.guard++;
+    h->impl->lock(me - 1);
+    t_state.guard--;
+    acquire_side_fence();
+    h->owner_plus1.store(me, std::memory_order_release);
+    return 0;
+}
+
+inline int direct_release(DirectHeader* h) {
+    uint32_t me = t_state.tid_plus1;
+    if (me == 0 || h->owner_plus1.load(std::memory_order_relaxed) != me) {
+        return non_owner_unlock();
+    }
+    h->owner_plus1.store(0, std::memory_order_relaxed);
+    release_side_fence();
+    t_state.guard++;
+    h->impl->unlock(me - 1);
     t_state.guard--;
     return 0;
 }
@@ -820,8 +1131,18 @@ inline bool shim_active() {
            g_cfg.claims_allowed.load(std::memory_order_relaxed);
 }
 
+// A lock or unlock the target makes on a mutex the shim leaves alone. Not
+// counted: the shim's own calls (guarded), such as `system` taking its
+// internal glibc mutex, which until 2026-12-01 added a shared atomic
+// increment to every one of its acquisitions.
 inline void count_passthrough() {
-    if (g_cfg.stats) g_passthrough.fetch_add(1, std::memory_order_relaxed);
+    if (!g_cfg.stats || t_state.guard != 0) return;
+    uint32_t t = t_state.tid_plus1;
+    if (t != 0) {
+        g_slots[t - 1].passthrough++;
+    } else {
+        g_passthrough.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 bool filter_claimable(pthread_mutex_t* m, const void* caller) {
@@ -835,25 +1156,50 @@ bool filter_claimable(pthread_mutex_t* m, const void* caller) {
 }
 
 // mutex_shim_register(): claim a mutex the target just initialized and
-// count it under `site`. Not under the global claim lock: a mutex being
-// initialized cannot also be in use, and loading a database registers
-// millions of them from several threads.
+// count it under `site`, through the site path (MUTEX_SHIM_SITE_PATH). Not
+// under the global claim lock: a mutex being initialized cannot also be in
+// use, and loading a database registers millions of them from several
+// threads. A mutex initialized process-shared, robust or priority-protocol
+// is not claimed (as on first use); one initialized recursive or errorcheck
+// goes through the wrapper, the only path that emulates those types.
 int register_mutex(pthread_mutex_t* m, const char* site) {
     if (((uintptr_t)m & 7) != 0 || t_state.guard != 0 || !shim_active()) return 0;
-    if (lookup(m) != nullptr) return 0; // already claimed
+    uint64_t magic = header_magic(m);
+    if (magic == kClaimMagic || is_site_claim(magic)) return 0; // already claimed
+    if (g_ignore_set.find(m) != nullptr) return 0;
+    SitePath path = g_cfg.site_path;
+    if (t_state.nonplain_init == m) path = SitePath::Wrapper;
     t_state.guard++;
     uint32_t index = site_index(site);
-    ShimMutex* sm = install_claim(m, index);
-    if (sm != nullptr) g_claimed_registered.fetch_add(1, std::memory_order_relaxed);
+    bool claimed = false;
+    switch (path) {
+        case SitePath::Inline: claimed = install_inline(m, index); break;
+        case SitePath::Direct: claimed = install_direct(m, index); break;
+        default:               claimed = install_claim(m, index) != nullptr; break;
+    }
+    if (claimed) count_claim(index, path, true);
     t_state.guard--;
-    return sm != nullptr ? 1 : 0;
+    return claimed ? 1 : 0;
 }
 
 enum class AcqOp { Lock, Try, Timed };
 
 int hook_mutex_acquire(pthread_mutex_t* m, const void* caller, AcqOp op,
                        const struct timespec* ts) {
-    ShimMutex* sm = lookup(m);
+    ShimMutex* sm = nullptr;
+    if (((uintptr_t)m & 7) == 0) {
+        // The registered paths first: they are what an experiment measures.
+        // Timed degrades to a blocking lock on every path (documented).
+        uint64_t magic = header_magic(m);
+        if (magic == kInlineMagic) {
+            return op == AcqOp::Try ? inline_try(m) : inline_acquire(m);
+        }
+        if (magic == kDirectMagic) {
+            DirectHeader* h = reinterpret_cast<DirectHeader*>(m);
+            return op == AcqOp::Try ? direct_try(h) : direct_acquire(h);
+        }
+        if (magic == kClaimMagic) sm = reinterpret_cast<ClaimedHeader*>(m)->shim;
+    }
     if (sm == nullptr && t_state.guard == 0 && shim_active() &&
         !tl_ignored(m)) {
         if (g_ignore_set.find(m) != nullptr || !filter_claimable(m, caller)) {
@@ -879,19 +1225,31 @@ int hook_mutex_acquire(pthread_mutex_t* m, const void* caller, AcqOp op,
 }
 
 int hook_mutex_unlock(pthread_mutex_t* m) {
-    ShimMutex* sm = lookup(m);
-    if (sm != nullptr) return shim_unlock(sm);
+    if (((uintptr_t)m & 7) == 0) {
+        uint64_t magic = header_magic(m);
+        if (magic == kInlineMagic) return inline_release(m);
+        if (magic == kDirectMagic) return direct_release(reinterpret_cast<DirectHeader*>(m));
+        if (magic == kClaimMagic) return shim_unlock(reinterpret_cast<ClaimedHeader*>(m)->shim);
+    }
     return CALL_REAL(pthread_mutex_unlock, m);
 }
 
 int hook_mutex_init(pthread_mutex_t* m, const pthread_mutexattr_t* a) {
     if (g_cfg.ready.load(std::memory_order_acquire) && t_state.guard == 0) {
-        ShimMutex* old = lookup(m);
-        if (old != nullptr) release_claim(m, old); // re-init over a live claim
+        // Re-init over a live claim.
+        uint64_t magic = ((uintptr_t)m & 7) == 0 ? header_magic(m) : 0;
+        if (is_site_claim(magic)) {
+            release_site_claim(m, magic);
+        } else if (ShimMutex* old = lookup(m)) {
+            release_claim(m, old);
+        }
         if (g_cfg.enabled) {
             bool ignore = false;
+            bool nonplain = false;
             if (a != nullptr) {
                 int v = 0;
+                nonplain = pthread_mutexattr_gettype(a, &v) == 0 &&
+                           (v == PTHREAD_MUTEX_RECURSIVE || v == PTHREAD_MUTEX_ERRORCHECK);
                 if (pthread_mutexattr_getpshared(a, &v) == 0 &&
                     v == PTHREAD_PROCESS_SHARED) {
                     ignore = true;
@@ -906,6 +1264,12 @@ int hook_mutex_init(pthread_mutex_t* m, const pthread_mutexattr_t* a) {
                     ignore = true;
                 }
 #endif
+            }
+            // A registration that follows this init must use the wrapper.
+            if (nonplain) {
+                t_state.nonplain_init = m;
+            } else if (t_state.nonplain_init == m) {
+                t_state.nonplain_init = nullptr;
             }
             if (ignore) {
                 if (!g_ignore_set.insert(m, (void*)1)) {
@@ -923,6 +1287,11 @@ int hook_mutex_init(pthread_mutex_t* m, const pthread_mutexattr_t* a) {
 }
 
 int hook_mutex_destroy(pthread_mutex_t* m) {
+    uint64_t magic = ((uintptr_t)m & 7) == 0 ? header_magic(m) : 0;
+    if (is_site_claim(magic)) {
+        release_site_claim(m, magic);
+        return 0; // as below
+    }
     ShimMutex* sm = lookup(m);
     if (sm != nullptr) {
         release_claim(m, sm);
@@ -937,6 +1306,13 @@ int hook_mutex_destroy(pthread_mutex_t* m) {
 
 int hook_cond_wait_common(pthread_cond_t* c, pthread_mutex_t* m,
                           const struct timespec* abstime) {
+    if (((uintptr_t)m & 7) == 0 && is_site_claim(header_magic(m))) {
+        // Its glibc bytes are gone and the paths keep no shadow mutex; a
+        // silent fallback would wait on garbage.
+        shim_fatal("pthread_cond_wait on a mutex registered through site path "
+                   "direct or inline; a registered site must be a plain mutex "
+                   "(run it with MUTEX_SHIM_SITE_PATH=wrapper)");
+    }
     ShimMutex* sm = lookup(m);
     if (sm == nullptr) {
         return abstime != nullptr ? CALL_REAL(pthread_cond_timedwait, c, m, abstime)
@@ -1064,7 +1440,14 @@ void shim_init() {
     g_cfg.strict = env_flag("MUTEX_SHIM_STRICT", false);
     g_cfg.fence = env_flag("MUTEX_SHIM_FENCE", true);
     const char* sf = getenv("MUTEX_SHIM_STATS_FILE");
-    if (sf != nullptr) strncpy(g_cfg.stats_file, sf, sizeof g_cfg.stats_file - 1);
+    if (sf != nullptr) {
+        if (strlen(sf) >= sizeof g_cfg.stats_file) {
+            shim_msg("mutex_shim: WARNING: MUTEX_SHIM_STATS_FILE is longer than %zu "
+                     "bytes; stats go to stderr.\n", sizeof g_cfg.stats_file - 1);
+        } else {
+            strncpy(g_cfg.stats_file, sf, sizeof g_cfg.stats_file - 1);
+        }
+    }
     const char* tl = getenv("MUTEX_SHIM_TARGET_LIBS");
     if (tl != nullptr) strncpy(g_cfg.target_libs, tl, sizeof g_cfg.target_libs - 1);
 
@@ -1080,6 +1463,33 @@ void shim_init() {
         if (strcmp(rf, "anon") == 0) g_cfg.region_flags = 1;
         else if (strcmp(rf, "all") == 0) g_cfg.region_flags = 2;
     }
+
+    // The site path, resolved for this lock. A wrong value stops the
+    // program: a typo must not silently run another experiment.
+    const char* sp = getenv("MUTEX_SHIM_SITE_PATH");
+    SitePath path = SitePath::Auto;
+    if (sp != nullptr && *sp != 0) {
+        if (strcmp(sp, "inline") == 0) path = SitePath::Inline;
+        else if (strcmp(sp, "direct") == 0) path = SitePath::Direct;
+        else if (strcmp(sp, "wrapper") == 0) path = SitePath::Wrapper;
+        else if (strcmp(sp, "auto") != 0) {
+            shim_fatal("MUTEX_SHIM_SITE_PATH must be auto, inline, direct or wrapper");
+        }
+    }
+    if (g_cfg.enabled) {
+        InlineKind kind = inline_kind_for(g_cfg.lock_name);
+        if (path == SitePath::Inline && kind == InlineKind::None) {
+            shim_msg("mutex_shim: %s cannot live inside a pthread_mutex_t (%zu bytes "
+                     "after the header; inline locks: spin, hard_spin, exp_spin)\n",
+                     g_cfg.lock_name, kInlineBytes);
+            shim_fatal("MUTEX_SHIM_SITE_PATH=inline for a lock that does not fit");
+        }
+        if (path == SitePath::Auto) {
+            path = kind != InlineKind::None ? SitePath::Inline : SitePath::Direct;
+        }
+        if (path == SitePath::Inline) g_inline_kind = kind;
+    }
+    g_cfg.site_path = path;
 
     g_free_tids = (uint32_t*)calloc(g_cfg.max_threads, sizeof(uint32_t));
     void* slots = nullptr;
@@ -1105,9 +1515,10 @@ void shim_init() {
     g_cfg.ready.store(true, std::memory_order_release);
 
     if (g_cfg.log) {
-        shim_msg("mutex_shim: ready (lock=%s scope=%s max_threads=%u fence=%d)\n",
+        shim_msg("mutex_shim: ready (lock=%s scope=%s site_path=%s max_threads=%u fence=%d)\n",
                  g_cfg.enabled ? g_cfg.lock_name : "<none: passthrough>",
-                 scope_name(g_cfg.scope), g_cfg.max_threads, g_cfg.fence ? 1 : 0);
+                 scope_name(g_cfg.scope), site_path_name(g_cfg.site_path),
+                 g_cfg.max_threads, g_cfg.fence ? 1 : 0);
     }
 }
 
@@ -1123,7 +1534,16 @@ void shim_fini() {
     if (!g_cfg.ready.load(std::memory_order_acquire) || !g_cfg.stats) return;
 
     uint64_t acq = 0, cwaits = 0, tbusy = 0;
+    uint64_t passthrough = g_passthrough.load(std::memory_order_relaxed);
+    uint64_t path_claimed[kSitePaths] = {0};
+    uint64_t site_claims[kMaxSites] = {0};
     uint64_t site_acq[kMaxSites] = {0}, site_held[kMaxSites] = {0}, site_busy[kMaxSites] = {0};
+    for (int p = 0; p < kSitePaths; p++) {
+        path_claimed[p] = g_path_claimed[p].load(std::memory_order_relaxed);
+    }
+    for (int k = 0; k < kMaxSites; k++) {
+        site_claims[k] = g_site_claimed[k].load(std::memory_order_relaxed);
+    }
     uint32_t created = g_tids_created.load(std::memory_order_relaxed);
     if (created > g_cfg.max_threads) created = g_cfg.max_threads;
     if (g_slots != nullptr) {
@@ -1131,12 +1551,31 @@ void shim_fini() {
             acq += g_slots[i].acquisitions;
             cwaits += g_slots[i].cond_waits;
             tbusy += g_slots[i].trylock_busy;
+            passthrough += g_slots[i].passthrough;
+            for (int p = 0; p < kSitePaths; p++) {
+                path_claimed[p] += g_slots[i].path_claimed[p];
+            }
             for (int k = 0; k < kMaxSites; k++) {
+                site_claims[k] += g_slots[i].site_claimed[k];
                 site_acq[k] += g_slots[i].site_acquisitions[k];
                 site_held[k] += g_slots[i].site_found_held[k];
                 site_busy[k] += g_slots[i].site_trylock_busy[k];
             }
         }
+    }
+    uint64_t claimed = 0, registered = 0;
+    for (int k = 0; k < kMaxSites; k++) claimed += site_claims[k];
+    for (int p = 0; p < kSitePaths; p++) registered += path_claimed[p];
+    // Peak resident memory of the whole process: what the claimed locks
+    // cost the target (ru_maxrss is in KiB on Linux, bytes on macOS).
+    long max_rss_kb = 0;
+    struct rusage usage;
+    if (getrusage(RUSAGE_SELF, &usage) == 0) {
+#ifdef __APPLE__
+        max_rss_kb = usage.ru_maxrss / 1024;
+#else
+        max_rss_kb = usage.ru_maxrss;
+#endif
     }
     int fd = 2;
     bool close_fd = false;
@@ -1144,17 +1583,21 @@ void shim_fini() {
         int f = open(g_cfg.stats_file, O_CREAT | O_WRONLY | O_TRUNC, 0644);
         if (f >= 0) { fd = f; close_fd = true; }
     }
-    uint64_t claimed = g_claimed.load(std::memory_order_relaxed);
-    uint64_t registered = g_claimed_registered.load(std::memory_order_relaxed);
     char buf[4096];
+    // shim_acquisitions and the sites' acquisitions, found_held and
+    // trylock_busy count the wrapper only: direct and inline count nothing.
     int n = snprintf(buf, sizeof buf,
                      "lock_name=%s\n"
                      "scope=%s\n"
+                     "site_path=%s\n"
                      "fence=%d\n"
                      "max_threads=%u\n"
                      "claimed_mutexes=%llu\n"
                      "claimed_at_register=%llu\n"
                      "claimed_on_first_use=%llu\n"
+                     "registered_inline=%llu\n"
+                     "registered_direct=%llu\n"
+                     "registered_wrapper=%llu\n"
                      "ignored_mutexes=%llu\n"
                      "shim_acquisitions=%llu\n"
                      "cond_waits=%llu\n"
@@ -1163,35 +1606,40 @@ void shim_fini() {
                      "eperm_unlocks=%llu\n"
                      "thread_ids_created=%llu\n"
                      "peak_live_threads=%u\n"
-                     "unknown_sites=%llu\n",
+                     "unknown_sites=%llu\n"
+                     "max_rss_kb=%ld\n",
                      g_cfg.enabled ? g_cfg.lock_name : "<none>",
                      scope_name(g_cfg.scope),
+                     site_path_name(g_cfg.site_path),
                      g_cfg.fence ? 1 : 0,
                      g_cfg.max_threads,
                      (unsigned long long)claimed,
                      (unsigned long long)registered,
                      (unsigned long long)(claimed - registered),
+                     (unsigned long long)path_claimed[(int)SitePath::Inline],
+                     (unsigned long long)path_claimed[(int)SitePath::Direct],
+                     (unsigned long long)path_claimed[(int)SitePath::Wrapper],
                      (unsigned long long)g_ignored.load(std::memory_order_relaxed),
                      (unsigned long long)acq,
                      (unsigned long long)cwaits,
                      (unsigned long long)tbusy,
-                     (unsigned long long)g_passthrough.load(std::memory_order_relaxed),
+                     (unsigned long long)passthrough,
                      (unsigned long long)g_eperm_unlocks.load(std::memory_order_relaxed),
                      (unsigned long long)g_tids_created.load(std::memory_order_relaxed),
                      g_peak_live_tids,
-                     (unsigned long long)g_unknown_sites.load(std::memory_order_relaxed));
+                     (unsigned long long)g_unknown_sites.load(std::memory_order_relaxed),
+                     max_rss_kb);
     // One block per site that claimed anything: site.<name>.<counter>=N.
     int nsites = g_nsites.load(std::memory_order_acquire);
     for (int k = 0; k < nsites && n > 0 && (size_t)n < sizeof buf; k++) {
-        uint64_t site_claims = g_site_claimed[k].load(std::memory_order_relaxed);
-        if (site_claims == 0 && site_acq[k] == 0) continue;
+        if (site_claims[k] == 0 && site_acq[k] == 0) continue;
         const char* name = g_site_names[k];
         n += snprintf(buf + n, sizeof buf - (size_t)n,
                       "site.%s.claimed=%llu\n"
                       "site.%s.acquisitions=%llu\n"
                       "site.%s.found_held=%llu\n"
                       "site.%s.trylock_busy=%llu\n",
-                      name, (unsigned long long)site_claims,
+                      name, (unsigned long long)site_claims[k],
                       name, (unsigned long long)site_acq[k],
                       name, (unsigned long long)site_held[k],
                       name, (unsigned long long)site_busy[k]);

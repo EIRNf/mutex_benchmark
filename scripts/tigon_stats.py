@@ -178,7 +178,7 @@ CSV_COLUMNS = [
     "lock", "threads", "rep", "commits_per_s", "aborts_per_s", "abort_lock_per_s", "abort_no_retry_per_s",
     "abort_read_validation_per_s", "abort_rate", "latch_acquisitions", "latch_contended", "latch_contended_share",
     "btree_write_locks", "btree_lock_waits", "btree_upgrade_failures", "btree_restarts",
-    "shim_latch_found_held", "shim_btree_found_held", "file",
+    "shim_latch_found_held", "shim_btree_found_held", "shim_site_path", "shim_max_rss_kb", "file",
 ]
 
 
@@ -190,7 +190,8 @@ def write_csv(file_name: str, tigon: dict, shim: dict) -> None:
         aborts = summary.get("aborts_per_s", {})
         sites = summary.get("site_stats", {})
         latch, btree = sites.get("latch", {}), sites.get("btree", {})
-        shim_sites = shim.get(point, {}).get("sites", {})
+        shim_point = shim.get(point, {})
+        shim_sites = shim_point.get("sites", {})
         rows.append({
             "lock": m.group("lock") if m else "",
             "threads": (m.group("threads") or "") if m else "",
@@ -210,6 +211,10 @@ def write_csv(file_name: str, tigon: dict, shim: dict) -> None:
             "btree_restarts": btree.get("restarts", ""),
             "shim_latch_found_held": shim_sites.get("latch", {}).get("found_held", ""),
             "shim_btree_found_held": shim_sites.get("btree", {}).get("found_held", ""),
+            # Since 2026-12-01: the path registered mutexes took (wrapper before),
+            # and the process's peak resident memory, locks included.
+            "shim_site_path": shim_point.get("site_path", ""),
+            "shim_max_rss_kb": shim_point.get("max_rss_kb", ""),
             "file": point,
         })
     with open(file_name, "w", encoding="utf-8", newline="") as handle:

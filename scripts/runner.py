@@ -166,20 +166,25 @@ def _tigon_launcher(run, mutex_name, threads, shim_stats_file):
     prefix = ["env", f"TIGON_LOCK_SITES={sites}"]
     if mutex_name == UNINJECTED_LOCK:
         return prefix, [f"sites={sites}", "shim=none"]
-    fence = shim.shim_fence(mutex_name, run.tigon_shim_fence or "auto")
+    # exp_spin@wrapper: the library lock, and the shim's path to it.
+    lock = shim.base_lock(mutex_name)
+    site_path = shim.site_path(mutex_name)
+    fence = shim.shim_fence(lock, run.tigon_shim_fence or "auto")
     max_threads = shim.max_threads(threads)
     launcher = prefix + [
         "./scripts/with_lock.sh",
         "-b", run.build_dir,
         "-n", str(max_threads),
         "-s", "registered",
+        "-P", site_path,
         "-F", "1" if fence else "0",
     ]
     if shim_stats_file:
         launcher += ["-f", shim_stats_file]
-    return launcher + [mutex_name], [
+    return launcher + [lock], [
         f"sites={sites}",
         "shim_scope=registered",
+        f"shim_site_path={site_path} ({shim.resolved_site_path(mutex_name)})",
         f"shim_max_threads={max_threads}",
         f"shim_fence={'on' if fence else 'off'}",
     ]

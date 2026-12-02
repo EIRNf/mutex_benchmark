@@ -24,9 +24,11 @@ def required_cpp_args(hardware_cxl: bool, mutex_names) -> list[str]:
     if hardware_cxl:
         args += ["-Dhardware_cxl", "-lnuma"]
     args.append("-std=c++20")
+    # A Tigon selection entry may carry the shim's site path (exp_spin@wrapper).
+    library_locks = {name.partition("@")[0] for name in mutex_names}
     args += [
         f"-Dinc_{name}" for name in Constants.Defaults.CONDITIONAL_COMPILATION_MUTEXES
-        if name in mutex_names
+        if name in library_locks
     ]
     return args
 

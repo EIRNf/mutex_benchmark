@@ -465,6 +465,11 @@ A site that is on uses a pthread mutex, registered with the shim (`mutex_shim_re
 Tigon's original code. The shim claims only registered mutexes (`MUTEX_SHIM_SCOPE=registered`), each when Tigon
 creates it (while loading, for every record and initial node: outside the measured window), sizes each lock for the
 workers plus 2 threads, and adds no fences of its own for locks listed as passed in `inventory/fence_check.toml`.
+Since 2026-12-01 each registered mutex reaches its lock through a *site path* (`MUTEX_SHIM_SITE_PATH`, below):
+`spin`, `hard_spin` and `exp_spin` are built inside the mutex itself (`inline`), every other lock is pointed to
+by the mutex directly (`direct`), and `<lock>@wrapper` in a lock selection runs the path of every earlier run
+(mutex → shim wrapper → lock) beside them; `<lock>@direct` and `<lock>@inline` name the others.
+`experiments/suites/shim_paths.toml` measures what each path costs.
 Two pseudo-locks run Tigon without the shim: `tigon_baseline` with every site off whatever the run's sites (Tigon's
 own synchronization as written: glibc's spinlock for the latch, the optimistic B+-tree with its restart back-off),
 and `uninjected` with the run's sites on (a glibc mutex there). Listed with the other locks, they are measured
@@ -748,6 +753,20 @@ Recursive/errorcheck mutexes are handled by owner/depth emulation in the
 wrapper. Process-shared, robust, and priority-protocol mutexes are detected
 at `pthread_mutex_init` and left on the real implementation.
 
+A mutex a target *registers* (`mutex_shim_register`) can skip the wrapper,
+which costs a dependent load (a cache miss when the mutex is cold) on every
+acquisition. `MUTEX_SHIM_SITE_PATH` chooses: `direct` writes
+`{magic, lock*, owner}` over the mutex, so the lock is one load away;
+`inline` builds the lock in the mutex's own bytes after the magic (32 bytes
+on glibc x86-64), so no load is dependent at all, for locks that fit and
+allocate nothing in `init()` (`spin`, `hard_spin`, `exp_spin`); `wrapper` is
+the general path above; `auto` (the default) is inline where the lock fits,
+direct otherwise. `direct` and `inline` serve plain mutexes, as a site's
+are: no recursion, no condition variables (the shim stops the program if a
+thread waits on one), and `inline` does not check who unlocks. A registered
+mutex initialized recursive or errorcheck goes through the wrapper. Neither
+path counts acquisitions; the target counts its own (Tigon's `site_stats`).
+
 ### Environment variables
 
 | Variable | Default | Meaning |
@@ -755,7 +774,8 @@ at `pthread_mutex_init` and left on the real implementation.
 | `MUTEX_SHIM_LOCK` | *(unset = inert)* | lock to inject (`mcs`, `ticket`, `wf_bitonic_cas`, ...) |
 | `MUTEX_SHIM_MAX_THREADS` | `128` | dense thread-id pool; also `init(N)` for every claimed lock. Aborts loudly if exceeded *concurrently* |
 | `MUTEX_SHIM_SCOPE` | `all` | `all` = every claimable mutex; `app` = only mutexes first locked from the main executable's text (`MUTEX_SHIM_TARGET_LIBS=substr,substr` widens this); `region` = only mutexes living in tracked `mmap` regions (`MUTEX_SHIM_REGION_FLAGS=shared\|anon\|all`) or `mbind()`-ed NUMA/CXL ranges (Linux); `registered` = only mutexes the target registers with `mutex_shim_register(m, "site")` (found with `dlsym`), each claimed when it is registered (Tigon's lock sites) |
-| `MUTEX_SHIM_STATS` / `MUTEX_SHIM_STATS_FILE` | off / stderr | dump claim/acquisition/cond-wait counters at exit — check `claimed_mutexes`/`shim_acquisitions` to confirm interception actually happened. Also the settings (`scope`, `fence`, `max_threads`), `claimed_at_register` vs `claimed_on_first_use`, `peak_live_threads` (what `MUTEX_SHIM_MAX_THREADS` must cover), and per registered site `site.<name>.claimed`, `.acquisitions`, `.found_held` (acquisitions that found the lock held: an approximate contention count) and `.trylock_busy` |
+| `MUTEX_SHIM_SITE_PATH` | `auto` | how a registered mutex reaches its lock: `inline` (built in the mutex; `spin`, `hard_spin`, `exp_spin` only, anything else stops the program), `direct` (the mutex points to it), `wrapper` (as a mutex claimed on first use), `auto` (inline where the lock fits, else direct). `with_lock.sh -P` |
+| `MUTEX_SHIM_STATS` / `MUTEX_SHIM_STATS_FILE` | off / stderr | dump claim/acquisition/cond-wait counters at exit — check `claimed_mutexes`/`shim_acquisitions` to confirm interception actually happened. Also the settings (`scope`, `site_path`, `fence`, `max_threads`), `claimed_at_register` vs `claimed_on_first_use`, `registered_inline`/`_direct`/`_wrapper`, `peak_live_threads` (what `MUTEX_SHIM_MAX_THREADS` must cover), `max_rss_kb` (the process's peak resident memory), and per registered site `site.<name>.claimed`, `.acquisitions`, `.found_held` (acquisitions that found the lock held: an approximate contention count) and `.trylock_busy`. Acquisitions are counted on the wrapper only; `passthrough_locks` leaves out the shim's own calls (`system`'s inner glibc mutex) |
 | `MUTEX_SHIM_FENCE` | `1` | full fence after acquire / before release. Locks were first validated under fenced critical sections, and some (those listed under `missing_fences` in `inventory/fence_check.toml`) lose critical-section writes on arm64 without it. Disable for locks that pass the fence-free check (`inventory/fence_check.toml`; the Tigon harness does so for them) |
 | `MUTEX_SHIM_COND_STRICT` | `1` | `0` reverts to LiTL-level condvar handling (tiny lost-wakeup window, less signal overhead) |
 | `MUTEX_SHIM_LOG` / `MUTEX_SHIM_STRICT` | off | per-claim logging / abort instead of degrading on shim errors |
@@ -765,7 +785,14 @@ at `pthread_mutex_init` and left on the real implementation.
 - **Semantics**: `pthread_mutex_timedlock` degrades to a blocking lock;
   `trylock` returns `EBUSY` when the wrapper is owned but may block briefly
   when racing (the `SoftwareMutex` interface has no native trylock);
-  cross-thread unlock returns `EPERM`. rwlocks, barriers and `pthread_spin_*`
+  cross-thread unlock returns `EPERM`. The wrapper's `trylock` reads its
+  owner with a plain load, so a thread that holds one claimed mutex and
+  tries another can miss the other thread's owner store and wait, and two
+  such threads can deadlock unless the target orders its accesses in
+  between (Tigon's B+-tree does, with its version compare-and-swap):
+  `tests/preload/registered_sites_victim.c` hangs it within seconds on arm64
+  without that. The `direct` path claims the owner with a compare-and-swap
+  and is safe; `inline` locks have a native try. rwlocks, barriers and `pthread_spin_*`
   pass through untouched. Statically linked targets cannot be intercepted.
 - **Unsupported locks**: anything with *type-level* `static`/`thread_local`
   state (the `static_data` and `thread_local` columns of the inventory facts)

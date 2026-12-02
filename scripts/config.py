@@ -35,6 +35,7 @@ from datetime import datetime
 from difflib import get_close_matches
 from typing import Any
 
+from . import shim
 from .constants import Constants
 
 
@@ -582,6 +583,17 @@ def validate(cfg: ExperimentConfig):
     for pseudo in TIGON_PSEUDO_LOCKS:
         _require(pseudo not in lock_names or cfg.bench.startswith("tigon"),
                  f'"{pseudo}" (no lock injected) only applies to the Tigon benches')
+    for name in lock_names:
+        base, path = shim.split_lock(name)
+        if path is None:
+            continue
+        # A site path (exp_spin@wrapper) is how the shim reaches a lock that
+        # Tigon registered; nothing else has one.
+        _require(cfg.bench.startswith("tigon"),
+                 f"{name!r}: a site path (@{path}) only applies to the Tigon benches")
+        _require(base not in TIGON_PSEUDO_LOCKS, f"{name!r}: {base} injects no lock, so it has no site path")
+        error = shim.site_path_error(name)
+        _require(error is None, error or "")
 
     sweep = cfg.sweep
     if sweep is not None:

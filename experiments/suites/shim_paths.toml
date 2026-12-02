@@ -1,0 +1,139 @@
+# What injecting a lock into Tigon costs, by the shim's site path: the
+# validation of the 2026-12-01 shim changes (LOCK_PERFORMANCE_PLAN.md,
+# "Injection cost").
+#
+#   python -m scripts suite experiments/suites/shim_paths.toml --list
+#   python -m scripts suite experiments/suites/shim_paths.toml -o seconds=2 -o repetitions=1 -o sweep.stop=18   # screen, ~30 min
+#   python -m scripts suite experiments/suites/shim_paths.toml
+#   python -m scripts suite --resume data/suites/<timestamp>-shim_paths
+#
+# 9 runs (5 workloads on CXL, 4 on DRAM), 16 lock entries, threads 4, 18, 32,
+# 46 (DRAM: 4 and 18, Payment 4), 3 repetitions of 3 s: about 3 h, most of it
+# Tigon loading its database before each point (7-11 s a point on this host
+# in the 2026-11-30 suite).
+#
+# BEFORE RUNNING, on the host: the same checks as tigon_cxl.toml (node
+# numbers, Tigon's cores, free memory on the DRAM node). The suite rebuilds
+# build/ first, which rebuilds the shim; Tigon itself is unchanged since
+# 2026-11-30 and needs no rebuild.
+#
+# ── The comparison ───────────────────────────────────────────────────────────
+# The 2026-11-30 tigon_cxl suite found no injected lock that matched Tigon's
+# own latch, and showed why: every acquisition of an injected lock made two or
+# three dependent loads before reaching the lock's first word (mutex ->
+# ShimMutex -> lock -> the lock's region), each a cache miss when the record
+# is cold, twice as slow on CXL as on DRAM. The shim now has three paths to a
+# lock (MUTEX_SHIM_SITE_PATH; a lock entry names one after "@"):
+#
+#   <lock>@wrapper  the path of every run before 2026-12-01: the reference.
+#                   (Its claims got cheaper too: the lock's factory looked up
+#                   once, per-thread claim counters, no global spinlock per
+#                   pthread_mutex_init; its acquisitions did not change.)
+#   <lock>@direct   the mutex points straight at the lock (A): one load fewer,
+#                   no ShimMutex to allocate or write.
+#   <lock>          the default, auto: inline where the lock fits, direct
+#                   otherwise.
+#   inline          the lock lives in the mutex's own bytes (B): no dependent
+#                   load at all. spin, hard_spin and exp_spin fit.
+#
+# Each lock appears once per path, interleaved within each repetition with
+# the references, so every comparison is made within one session:
+#   tigon_baseline  Tigon as written (glibc's spinlock in the record).
+#   uninjected      the sites on, no shim: a glibc pthread mutex there.
+#   spin            the calibration. Uncontended, its acquisition is the same
+#                   single exchange as glibc's spinlock, so spin (inline)
+#                   against tigon_baseline is the injection cost that is left.
+#                   Expected: within a few percent on ycsb-uniform, where the
+#                   2026-11-30 suite had exp_spin@wrapper at 0.54-0.91x.
+#   exp_spin        the best injected lock of 2026-11-30, on all three paths.
+#   ticket, mcs, bakery, system
+#                   locks that cannot be inline: direct against wrapper is A
+#                   alone. What remains between direct and the baseline is the
+#                   lock's own memory (ticket's and mcs's state, bakery's
+#                   per-thread array, all allocated apart from the record):
+#                   the target of step C, co-located lock storage.
+#
+# ── What each point records ─────────────────────────────────────────────────
+# tigon_stats.csv, per point: commits and aborts (the abort rate moves with
+# latch speed), latch and B+-tree contention from Tigon's own counters, and
+# from the shim's stats: shim_site_path (the path the shim took) and
+# shim_max_rss_kb (the process's peak resident memory, locks included; blank
+# for the two references, which run without the shim). The shim no longer
+# counts acquisitions on the direct and inline paths, so shim_*_found_held
+# is filled for @wrapper entries only; Tigon's latch_contended is the measure
+# for all.
+#
+# ── What to send back ───────────────────────────────────────────────────────
+# The suite folder (data/suites/<timestamp>-shim_paths), or at least
+# suite.json, suite.log and each run's run.json and tigon_stats.csv.
+
+name = "shim_paths"
+
+[defaults]
+capture     = "throughput"
+seconds     = 3
+repetitions = 3
+sweep       = { var = "threads", start = 4, stop = 46, step = 14 }   # 4, 18, 32, 46
+locks       = { include = [
+    "tigon_baseline", "uninjected",
+    "spin", "spin@direct", "spin@wrapper",
+    "exp_spin", "exp_spin@direct", "exp_spin@wrapper",
+    "ticket", "ticket@wrapper",
+    "mcs", "mcs@wrapper",
+    "bakery", "bakery@wrapper",
+    "system", "system@wrapper",
+] }
+plot        = { layout = "faceted", speedup = "tigon_baseline" }
+
+[[environments]]
+name   = "dram"
+memory = { placement = "process", node = 0 }
+
+[[environments]]
+name   = "cxl"
+memory = { placement = "process", node = 1 }   # this host's CXL node
+
+# ── Workloads ────────────────────────────────────────────────────────────────
+# The same definitions as tigon_cxl.toml, each at the site it exercises.
+
+# 1. YCSB uniform at the record latch: the pure cost of an acquisition. Two
+#    workers almost never want the same latch at once, and most records are
+#    cold, so the dependent loads are the cost. The main result.
+[[experiments]]
+name  = "ycsb-uniform"
+bench = "tigon_ycsb"
+tigon = { query = "rmw", zipf = 0.0, partition_ratio = "threads", keys = 50000, sites = ["latch"] }
+sweep_max = { dram = 18 }
+
+# 2. YCSB hot records at the latch: handoff under contention, and the abort
+#    rate a slower latch drives up (TwoPL is NO_WAIT).
+[[experiments]]
+name  = "ycsb-hot"
+bench = "tigon_ycsb"
+tigon = { query = "rmw", zipf = 0.99, read_write_ratio = 50, partition_ratio = "quarter", sites = ["latch"] }
+sweep_max = { dram = 18 }
+
+# 3. TPC-C Payment at the latch: the hottest single latch (the warehouse's).
+[[experiments]]
+name  = "tpcc-payment"
+bench = "tigon_tpcc"
+tigon = { query = "payment", partition_ratio = "quarter", sites = ["latch"] }
+sweep_max = { dram = 11 }
+
+# 4. YCSB index churn at the B+-tree: node latches, held two at a time, where
+#    the shim's try matters (a thread holding one node tries the next).
+[[experiments]]
+name  = "ycsb-index"
+bench = "tigon_ycsb"
+tigon = { query = "mixed", partition_ratio = "quarter", sites = ["btree"] }
+sweep_max = { dram = 18 }
+
+# 5. TPC-C NewOrder at both sites: every commit inserts about 11 latched rows,
+#    so the claim path runs inside the measured window, and memory grows with
+#    every lock the shim builds (shim_max_rss_kb). CXL only: on DRAM it ran
+#    out of memory on 2026-11-29 and fits only at 4 threads.
+[[experiments]]
+name  = "tpcc-neworder"
+bench = "tigon_tpcc"
+tigon = { query = "neworder", partition_ratio = "quarter", sites = ["latch", "btree"] }
+environments = ["cxl"]

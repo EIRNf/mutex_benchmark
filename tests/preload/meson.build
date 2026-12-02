@@ -28,6 +28,48 @@ foreach lockname : ['mcs', 'ticket', 'exp_spin', 'system']
   )
 endforeach
 
+# Registered sites (Tigon's latch and B+-tree patterns) through each site
+# path: [lock, MUTEX_SHIM_SITE_PATH, the path the shim must take].
+registered_victim = executable(
+  'registered_sites_victim',
+  'registered_sites_victim.c',
+  dependencies : [shim_thread_dep, shim_dl_dep],
+)
+
+test('registered_victim_baseline', registered_victim, args : ['4', '20000'], timeout : 120)
+
+registered_runner = find_program('run_registered_test.sh')
+
+foreach combo : [
+  ['spin', 'auto', 'inline'],
+  ['spin', 'direct', 'direct'],
+  ['spin', 'wrapper', 'wrapper'],
+  ['exp_spin', 'inline', 'inline'],
+  ['exp_spin', 'direct', 'direct'],
+  ['hard_spin', 'inline', 'inline'],
+  ['ticket', 'auto', 'direct'],
+  ['ticket', 'wrapper', 'wrapper'],
+  ['mcs', 'direct', 'direct'],
+  ['bakery', 'direct', 'direct'],
+  ['system', 'direct', 'direct'],
+  ['system', 'wrapper', 'wrapper'],
+]
+  test(
+    'registered_' + combo[0] + '_' + combo[1],
+    registered_runner,
+    args : [
+      mutex_preload_shim.full_path(),
+      registered_victim.full_path(),
+      combo[0], combo[1], combo[2],
+    ],
+    depends : [mutex_preload_shim, registered_victim],
+    timeout : 300,
+    # One at a time: several spinning victims at once oversubscribe the
+    # cores and starve the sleeping locks into timeouts.
+    is_parallel : false,
+  )
+endforeach
+
 # Caller-origin filtering: only mutexes first locked from the victim binary's
 # own text segment get claimed (they all are, here — the point is the
 # /proc/self/maps / dyld text-range plumbing).

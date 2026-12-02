@@ -118,6 +118,47 @@ class CommandTests(unittest.TestCase):
         self.assertIn("-sites-latch+btree-", get_data_file_name(run, "ticket", 0, threads=8))
 
 
+class SitePathTests(unittest.TestCase):
+    """The shim's path to a registered mutex's lock, named after "@" in a lock entry."""
+
+    def test_names_split_and_auto_resolves_by_whether_the_lock_fits(self):
+        self.assertEqual(shim.split_lock("exp_spin@wrapper"), ("exp_spin", "wrapper"))
+        self.assertEqual(shim.split_lock("ticket"), ("ticket", None))
+        self.assertEqual(shim.site_path("ticket"), "auto")
+        self.assertEqual(shim.resolved_site_path("exp_spin"), "inline")
+        self.assertEqual(shim.resolved_site_path("spin@auto"), "inline")
+        self.assertEqual(shim.resolved_site_path("ticket"), "direct")
+        self.assertEqual(shim.resolved_site_path("exp_spin@direct"), "direct")
+        self.assertEqual(shim.resolved_site_path("bakery@wrapper"), "wrapper")
+
+    def test_site_paths_are_validated(self):
+        load_config(None, [*BASE, "locks.include=exp_spin@wrapper,ticket@direct,spin@inline,tigon_baseline"])
+        for locks, message in [
+            ("ticket@inline", "cannot live inside a pthread_mutex_t"),
+            ("exp_spin@sometimes", "names site path 'sometimes'"),
+            ("uninjected@direct", "injects no lock"),
+        ]:
+            with self.subTest(locks=locks), self.assertRaisesRegex(ConfigError, message):
+                load_config(None, [*BASE, f"locks.include={locks}"])
+        with self.assertRaisesRegex(ConfigError, "only applies to the Tigon benches"):
+            load_config(None, ["bench=max", "locks.include=ticket@direct"])
+
+    def test_the_shim_gets_the_library_lock_and_the_path(self):
+        run = tigon_run("locks.include=exp_spin@wrapper,ticket", "tigon.sites=latch")
+        command = get_command(run, "exp_spin@wrapper", threads=4)
+        self.assertEqual(flag(command, "-P"), "wrapper")
+        self.assertEqual(command[command.index("-F") + 2], "exp_spin")
+        self.assertEqual(flag(command, "-F"), "0")   # exp_spin passed the fence-free check
+        self.assertEqual(flag(get_command(run, "ticket", threads=4), "-P"), "auto")
+        # Each entry is its own lock in the results.
+        self.assertIn("exp_spin@wrapper-tigon_ycsb", get_data_file_name(run, "exp_spin@wrapper", 0, threads=4))
+
+    def test_a_lock_that_cannot_be_injected_is_refused_on_every_path(self):
+        run = tigon_run("locks.include=ticket@direct,mcs_malloc@wrapper", "tigon.sites=latch")
+        self.assertEqual(run.mutex_names, ["ticket@direct"])
+        self.assertIn("class-level", run.refused_locks["mcs_malloc@wrapper"])
+
+
 class InstanceTests(unittest.TestCase):
     def test_locks_whose_instances_share_state_are_left_out(self):
         for sites in ("latch", "btree", "latch,btree"):
@@ -141,8 +182,9 @@ class InstanceTests(unittest.TestCase):
 
 
 class StatsTests(unittest.TestCase):
-    TEXT = ("lock_name=ticket\nscope=registered\nfence=0\nmax_threads=10\nclaimed_mutexes=978\n"
-            "peak_live_threads=8\nsite.latch.claimed=5\nsite.latch.found_held=9115\n"
+    TEXT = ("lock_name=ticket\nscope=registered\nsite_path=direct\nfence=0\nmax_threads=10\n"
+            "claimed_mutexes=978\nregistered_direct=978\npeak_live_threads=8\nmax_rss_kb=123456\n"
+            "site.latch.claimed=5\nsite.latch.found_held=9115\n"
             "site.btree.claimed=973\nsite.btree.trylock_busy=0\n")
 
     def test_parse(self):
@@ -150,6 +192,8 @@ class StatsTests(unittest.TestCase):
         self.assertEqual(stats["lock_name"], "ticket")
         self.assertEqual(stats["fence"], 0)
         self.assertEqual(stats["peak_live_threads"], 8)
+        self.assertEqual(stats["site_path"], "direct")
+        self.assertEqual(stats["max_rss_kb"], 123456)
         self.assertEqual(stats["sites"]["latch"], {"claimed": 5, "found_held": 9115})
         self.assertEqual(stats["sites"]["btree"]["claimed"], 973)
 
@@ -177,6 +221,8 @@ class StatsTests(unittest.TestCase):
         self.assertEqual(injection["locks"]["ticket"]["shim_fence"], False)
         self.assertEqual(injection["locks"]["ticket"]["fence_check"]["result"], "passed")
         self.assertEqual(injection["locks"]["uninjected"], {"injected": False, "sites": ["latch", "btree"]})
+        self.assertEqual(injection["locks"]["ticket"]["site_path"], "auto")
+        self.assertEqual(injection["locks"]["ticket"]["site_path_taken"], "direct")
         point = data["shim_stats"][os.path.basename(data_file)]
         self.assertEqual(point["sites"]["btree"]["claimed"], 973)
         tigon = data["tigon_stats"][os.path.basename(data_file)]
@@ -185,6 +231,8 @@ class StatsTests(unittest.TestCase):
         self.assertEqual((rows[0]["lock"], rows[0]["threads"], rows[0]["rep"]), ("ticket", "4", "0"))
         self.assertEqual(rows[0]["latch_contended"], "400")
         self.assertEqual(rows[0]["shim_latch_found_held"], "9115")
+        self.assertEqual(rows[0]["shim_site_path"], "direct")
+        self.assertEqual(rows[0]["shim_max_rss_kb"], "123456")
         json.dumps(data)
 
 
@@ -294,6 +342,20 @@ class SuiteTests(unittest.TestCase):
             self.assertTrue({"tigon_baseline", "uninjected", "system"} <= set(locks), run.key)
             self.assertEqual(run.cfg.plot.speedup, "tigon_baseline")
             self.assertEqual(run.cfg.memory.placement, "process")
+
+    def test_the_shim_paths_suite_runs_each_lock_on_each_path_beside_the_references(self):
+        suite = load_suite(str(ROOT / "experiments" / "suites" / "shim_paths.toml"))
+        names = [run.key for run in suite.runs]
+        self.assertEqual(len(names), 9)
+        self.assertIn("cxl/tpcc-neworder", names)
+        self.assertNotIn("dram/tpcc-neworder", names)
+        for run in suite.runs:
+            locks = run.cfg.locks.include
+            self.assertTrue({"tigon_baseline", "uninjected", "spin", "spin@direct", "spin@wrapper"} <= set(locks))
+            for lock in ("exp_spin", "ticket", "mcs", "bakery", "system"):
+                self.assertIn(lock, locks)
+                self.assertIn(f"{lock}@wrapper", locks)
+            self.assertEqual(run.cfg.plot.speedup, "tigon_baseline")
 
 
 if __name__ == "__main__":

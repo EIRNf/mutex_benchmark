@@ -253,7 +253,7 @@ T* numa_new(const char *type_name) {
     #define MK(Type) []() -> SoftwareMutex* { return new Type(); }
 #endif
 
-static const std::unordered_map<std::string, std::function<SoftwareMutex*()>> kMutexTable = {
+static const std::unordered_map<std::string, MutexFactory> kMutexTable = {
     {"clh", MK(CLHMutex)},
     {"elevator", MK(ElevatorMutex)},
     {"broken", MK(BrokenLock)},
@@ -365,15 +365,20 @@ std::vector<std::string> mutex_names() {
     return names;
 }
 
+const MutexFactory *mutex_factory(const char *mutex_name) {
+    auto it = kMutexTable.find(mutex_name);
+    return it == kMutexTable.end() ? nullptr : &it->second;
+}
+
 SoftwareMutex *get_mutex(const char *mutex_name, size_t num_threads) {
     (void)num_threads; // May be used in the future
 
-    auto it = kMutexTable.find(mutex_name);
-    if (it == kMutexTable.end()) {
+    const MutexFactory *factory = mutex_factory(mutex_name);
+    if (factory == nullptr) {
         fprintf(stderr,
             "Unrecognized mutex '%s'\n", mutex_name
         );
         return nullptr;
     }
-    return it->second();
+    return (*factory)();
 }

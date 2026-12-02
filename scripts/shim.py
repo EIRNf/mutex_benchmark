@@ -18,7 +18,13 @@ run recorded since 2026-11-28:
   which the run record collects into run.json;
 - a lock that cannot be many independent locks is left out of the run
   (``tigon_unusable``): Tigon creates one latch per record and one per
-  B+-tree node, and the B+-tree holds two node latches at once.
+  B+-tree node, and the B+-tree holds two node latches at once;
+- since 2026-12-01, each registered mutex reaches its lock through a site
+  path (``MUTEX_SHIM_SITE_PATH``, the shim's header comment): ``inline`` (the
+  lock built in the mutex itself), ``direct`` (the mutex points to the lock)
+  or ``wrapper`` (every earlier run: mutex -> ShimMutex -> lock). A lock name
+  in the selection may name one, ``exp_spin@wrapper``; a bare name takes
+  ``auto``, inline where the lock fits and direct otherwise.
 """
 
 from __future__ import annotations
@@ -35,6 +41,51 @@ SHIM_STATS_SUFFIX = ".shim.txt"
 
 # Threads beyond the workers that may hold a lock id at the same time.
 EXTRA_THREADS = 2
+
+# MUTEX_SHIM_SITE_PATH values, and the locks the shim can build inside a
+# pthread_mutex_t (inline_kind_for in preload/pthread_lock_shim.cpp; keep the
+# two in step). On glibc x86-64 the mutex leaves 32 bytes after the shim's
+# header: these three fit and allocate nothing in init().
+SITE_PATHS = ("auto", "inline", "direct", "wrapper")
+INLINE_LOCKS = frozenset({"spin", "hard_spin", "exp_spin"})
+SITE_PATH_SEPARATOR = "@"
+
+
+def split_lock(name: str) -> tuple[str, str | None]:
+    """``exp_spin@wrapper`` -> (``exp_spin``, ``wrapper``); a bare name -> (name, None)."""
+    base, sep, path = name.partition(SITE_PATH_SEPARATOR)
+    return base, (path if sep else None)
+
+
+def base_lock(name: str) -> str:
+    """The library lock a selection entry runs (its name without a site path)."""
+    return split_lock(name)[0]
+
+
+def site_path(name: str) -> str:
+    """The site path a selection entry asks the shim for (``auto`` when it names none)."""
+    return split_lock(name)[1] or "auto"
+
+
+def resolved_site_path(name: str) -> str:
+    """The path the shim takes for this entry: what ``auto`` becomes, or the one named."""
+    base, path = split_lock(name)
+    if path in (None, "auto"):
+        return "inline" if base in INLINE_LOCKS else "direct"
+    return path
+
+
+def site_path_error(name: str) -> str | None:
+    """Why a selection entry's site path is invalid, or None."""
+    base, path = split_lock(name)
+    if path is None:
+        return None
+    if path not in SITE_PATHS:
+        return f"{name!r} names site path {path!r}; choose from {', '.join(SITE_PATHS)}"
+    if path == "inline" and base not in INLINE_LOCKS:
+        return (f"{name!r}: {base} cannot live inside a pthread_mutex_t; inline locks are "
+                f"{', '.join(sorted(INLINE_LOCKS))}")
+    return None
 
 
 def max_threads(threads: int) -> int:
@@ -54,6 +105,7 @@ def _fence_checks(path: str = FENCE_CHECK_FILE) -> tuple[dict, ...]:
 
 def fence_check(lock: str) -> dict | None:
     """The newest fence-free check that ran ``lock``: platform, date, result."""
+    lock = base_lock(lock)
     newest = None
     for check in _fence_checks():
         for result in ("passed", "missing_fences", "hangs", "controls"):
@@ -132,6 +184,7 @@ def tigon_unusable(lock: str, sites) -> str | None:
     """
     if not sites or list(sites) == ["none"]:
         return None
+    lock = base_lock(lock)
     if lock in BTREE_SITE_HANGS and "btree" in sites:
         return ("it hangs intermittently at the B+-tree site (the counting-network locks, "
                 "2026-11-29 stress test; under investigation)")

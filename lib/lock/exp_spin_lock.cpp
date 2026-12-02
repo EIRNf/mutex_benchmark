@@ -25,6 +25,15 @@
             }
         }
 
+        // One attempt, never waits. For the preload shim's
+        // pthread_mutex_trylock when the lock lives inside the mutex
+        // (MUTEX_SHIM_SITE_PATH=inline); the benchmarks do not use it.
+        bool trylock(size_t thread_id) {
+            (void)thread_id;
+
+            return !lock_.test_and_set(std::memory_order_acquire);
+        }
+
         void unlock(size_t thread_id) override {
             (void)thread_id; // This parameter is not used in this implementation
 
