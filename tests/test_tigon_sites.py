@@ -121,18 +121,23 @@ class CommandTests(unittest.TestCase):
 class SitePathTests(unittest.TestCase):
     """The shim's path to a registered mutex's lock, named after "@" in a lock entry."""
 
-    def test_names_split_and_auto_resolves_by_whether_the_lock_fits(self):
+    def test_a_bare_name_is_auto_inline_where_the_lock_fits(self):
         self.assertEqual(shim.split_lock("exp_spin@wrapper"), ("exp_spin", "wrapper"))
         self.assertEqual(shim.split_lock("ticket"), ("ticket", None))
         self.assertEqual(shim.site_path("ticket"), "auto")
+        self.assertEqual(shim.site_path("exp_spin"), "auto")
         self.assertEqual(shim.resolved_site_path("exp_spin"), "inline")
-        self.assertEqual(shim.resolved_site_path("spin@auto"), "inline")
-        self.assertEqual(shim.resolved_site_path("ticket"), "direct")
         self.assertEqual(shim.resolved_site_path("exp_spin@direct"), "direct")
+        self.assertEqual(shim.resolved_site_path("spin@auto"), "inline")
+        self.assertEqual(shim.resolved_site_path("ticket@auto"), "direct")
+        self.assertEqual(shim.resolved_site_path("ticket"), "direct")
+        self.assertEqual(shim.resolved_site_path("exp_spin@inline"), "inline")
+        self.assertEqual(shim.resolved_site_path("mcs@colocated"), "colocated")
         self.assertEqual(shim.resolved_site_path("bakery@wrapper"), "wrapper")
 
     def test_site_paths_are_validated(self):
-        load_config(None, [*BASE, "locks.include=exp_spin@wrapper,ticket@direct,spin@inline,tigon_baseline"])
+        load_config(None, [*BASE, "locks.include=exp_spin@wrapper,ticket@direct,spin@inline,"
+                                  "mcs@colocated,bakery@colocated,tigon_baseline"])
         for locks, message in [
             ("ticket@inline", "cannot live inside a pthread_mutex_t"),
             ("exp_spin@sometimes", "names site path 'sometimes'"),
@@ -233,7 +238,23 @@ class StatsTests(unittest.TestCase):
         self.assertEqual(rows[0]["shim_latch_found_held"], "9115")
         self.assertEqual(rows[0]["shim_site_path"], "direct")
         self.assertEqual(rows[0]["shim_max_rss_kb"], "123456")
+        self.assertEqual(rows[0]["shim_registered_colocated"], "")
         json.dumps(data)
+
+    def test_a_colocated_point_that_colocated_nothing_is_flagged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = os.path.join(tmp, "run")
+            run = tigon_run("locks.include=ticket@colocated", "tigon.sites=latch", run_dir=run_dir)
+            record = RunRecord(run)
+            record.start()
+            os.makedirs(run.logs_folder, exist_ok=True)
+            data_file = get_data_file_name(run, "ticket@colocated", 0, threads=4)
+            text = self.TEXT.replace("site_path=direct", "site_path=colocated")
+            with open(shim.stats_path(run.logs_folder, data_file), "w") as handle:
+                handle.write(text + "registered_colocated=0\ncolocated_bytes=112\n")
+            with self.assertLogs("scripts.logger", level="WARNING") as logs:
+                record.finish("complete")
+        self.assertIn("patches/0004", "\n".join(logs.output))
 
 
 class TigonSummaryTests(unittest.TestCase):
@@ -351,10 +372,27 @@ class SuiteTests(unittest.TestCase):
         self.assertNotIn("dram/tpcc-neworder", names)
         for run in suite.runs:
             locks = run.cfg.locks.include
-            self.assertTrue({"tigon_baseline", "uninjected", "spin", "spin@direct", "spin@wrapper"} <= set(locks))
-            for lock in ("exp_spin", "ticket", "mcs", "bakery", "system"):
+            self.assertTrue({"tigon_baseline", "uninjected", "spin", "spin@direct", "spin@wrapper",
+                             "exp_spin", "exp_spin@direct", "exp_spin@wrapper"} <= set(locks))
+            for lock in ("ticket", "mcs", "bakery", "system"):
                 self.assertIn(lock, locks)
                 self.assertIn(f"{lock}@wrapper", locks)
+            self.assertEqual(run.cfg.plot.speedup, "tigon_baseline")
+
+    def test_the_colocated_suite_pairs_each_lock_direct_and_colocated(self):
+        suite = load_suite(str(ROOT / "experiments" / "suites" / "shim_colocated.toml"))
+        names = [run.key for run in suite.runs]
+        self.assertIn("cxl/ycsb-uniform", names)
+        self.assertIn("cxl/tpcc-neworder", names)
+        self.assertNotIn("dram/tpcc-neworder", names)
+        for run in suite.runs:
+            locks = run.cfg.locks.include
+            self.assertTrue({"tigon_baseline", "uninjected", "exp_spin", "exp_spin@direct",
+                             "exp_spin@colocated"} <= set(locks))
+            for lock in ("ticket", "mcs", "bakery", "system"):
+                self.assertIn(lock, locks)
+                self.assertIn(f"{lock}@colocated", locks)
+            self.assertEqual(run.cfg.tigon.sites, ["latch"])
             self.assertEqual(run.cfg.plot.speedup, "tigon_baseline")
 
 

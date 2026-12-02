@@ -1,5 +1,7 @@
 // Build with -Dhardware_cxl to place ALLOCATE'd lock memory on the NUMA node
-// named by MUTEX_BENCH_NUMA_NODE; otherwise ALLOCATE is plain malloc.
+// named by MUTEX_BENCH_NUMA_NODE; otherwise ALLOCATE is plain malloc. Either
+// way, while the preload shim builds a lock in co-located storage
+// (lock_storage.hpp), ALLOCATE takes memory from there.
 
 
 #ifndef __CXL_UTILS_HPP
@@ -8,6 +10,9 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdlib.h>
+
+#include "lock_storage.hpp"
 
 // #ifndef __cpp_lib_hardware_interference_size
 // namespace std {
@@ -227,12 +232,38 @@
         cxl_hardware_free(region, region_size);
     }
 
-    #define ALLOCATE(size) cxl_hardware_alloc(size, __FILE__, __LINE__)
-    #define FREE(ptr, size) cxl_hardware_free(ptr, size)
-#else
-    #define ALLOCATE(size) malloc(size)
-    #define FREE(ptr, size) free(ptr); (void)(size) //
 #endif // hardware_cxl
+
+// A lock's region: from the shim's co-located storage while it builds a lock
+// there (lock_storage.hpp), otherwise the hardware-CXL allocator
+// (-Dhardware_cxl) or malloc.
+inline void *lock_region_alloc(size_t size, const char *owner, int source_line) {
+    if (void *placed = lock_storage_take(size)) {
+        return placed;
+    }
+#if defined(hardware_cxl)
+    return cxl_hardware_alloc(size, owner, source_line);
+#else
+    (void)owner;
+    (void)source_line;
+    return malloc(size);
+#endif
+}
+
+inline void lock_region_free(void *region, size_t size) {
+    if (lock_storage_owns(region)) {
+        return; // the shim's co-located storage belongs to the target
+    }
+#if defined(hardware_cxl)
+    cxl_hardware_free(region, size);
+#else
+    (void)size;
+    free(region);
+#endif
+}
+
+#define ALLOCATE(size) lock_region_alloc((size), __FILE__, __LINE__)
+#define FREE(ptr, size) lock_region_free((void *)(ptr), (size))
 
 // FENCE() was a second copy of Fence(); use Fence() and its named variants in
 // lib/lock/lock.hpp.

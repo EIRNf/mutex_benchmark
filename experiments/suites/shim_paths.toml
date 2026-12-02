@@ -28,7 +28,9 @@
 #   <lock>@wrapper  the path of every run before 2026-12-01: the reference.
 #                   (Its claims got cheaper too: the lock's factory looked up
 #                   once, per-thread claim counters, no global spinlock per
-#                   pthread_mutex_init; its acquisitions did not change.)
+#                   pthread_mutex_init; its acquisitions did not change, but
+#                   since the 2026-12-02 screen its try claims the owner with
+#                   a compare-and-swap, which fixed a deadlock.)
 #   <lock>@direct   the mutex points straight at the lock (A): one load fewer,
 #                   no ShimMutex to allocate or write.
 #   <lock>          the default, auto: inline where the lock fits, direct

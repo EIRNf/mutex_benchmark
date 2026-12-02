@@ -247,13 +247,19 @@ T* numa_new(const char *type_name) {
 // ~270-line strcmp chains (one for hardware_cxl via numa_new<T>(), one for
 // everything else via new T()). The allocation strategy is now factored out
 // once via the MK() macro instead of being repeated per lock name.
+// Each entry also knows how to build its lock at a given address (the preload
+// shim's co-located site path), with the object's size and alignment.
 #ifdef hardware_cxl
-    #define MK(Type) []() -> SoftwareMutex* { return numa_new<Type>(#Type); }
+    #define MK_NEW(Type) []() -> SoftwareMutex* { return numa_new<Type>(#Type); }
 #else
-    #define MK(Type) []() -> SoftwareMutex* { return new Type(); }
+    #define MK_NEW(Type) []() -> SoftwareMutex* { return new Type(); }
 #endif
+#define MK(Type) MutexKind{ \
+    MK_NEW(Type), \
+    [](void *where) -> SoftwareMutex* { return ::new (where) Type(); }, \
+    sizeof(Type), alignof(Type)}
 
-static const std::unordered_map<std::string, MutexFactory> kMutexTable = {
+static const std::unordered_map<std::string, MutexKind> kMutexTable = {
     {"clh", MK(CLHMutex)},
     {"elevator", MK(ElevatorMutex)},
     {"broken", MK(BrokenLock)},
@@ -356,6 +362,7 @@ static const std::unordered_map<std::string, MutexFactory> kMutexTable = {
 };
 
 #undef MK
+#undef MK_NEW
 
 std::vector<std::string> mutex_names() {
     std::vector<std::string> names;
@@ -365,9 +372,14 @@ std::vector<std::string> mutex_names() {
     return names;
 }
 
-const MutexFactory *mutex_factory(const char *mutex_name) {
+const MutexKind *mutex_kind(const char *mutex_name) {
     auto it = kMutexTable.find(mutex_name);
     return it == kMutexTable.end() ? nullptr : &it->second;
+}
+
+const MutexFactory *mutex_factory(const char *mutex_name) {
+    const MutexKind *kind = mutex_kind(mutex_name);
+    return kind == nullptr ? nullptr : &kind->make;
 }
 
 SoftwareMutex *get_mutex(const char *mutex_name, size_t num_threads) {

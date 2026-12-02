@@ -2,11 +2,12 @@
 # run_registered_test.sh <shim_path> <victim_path> <lock_name> <site_path> <expected_path>
 #
 # Runs registered_sites_victim under the shim with MUTEX_SHIM_SCOPE=registered
-# and MUTEX_SHIM_SITE_PATH=<site_path>, then checks the victim's own
-# correctness checks and that the shim took the expected path: every record
-# the victim registers (2048 at start, 512 per producer thread while it runs)
-# claimed through <expected_path>, plus the one recursive mutex through the
-# wrapper, and nothing claimed on first use.
+# and MUTEX_SHIM_SITE_PATH=<site_path> (<site_path> "default" leaves it unset),
+# then checks the victim's own correctness checks and that the shim took the
+# expected path: every record the victim registers (2048 at start, 512 per
+# producer thread while it runs) claimed through <expected_path>, plus the one
+# recursive mutex through the wrapper, and nothing claimed on first use. For
+# colocated, also that the shim asked for storage and every lock fit in it.
 set -eu
 
 shim="$1"
@@ -24,7 +25,11 @@ records=$((2048 + (threads / 2) * 512))
 
 MUTEX_SHIM_LOCK="$lock" ; export MUTEX_SHIM_LOCK
 MUTEX_SHIM_SCOPE=registered ; export MUTEX_SHIM_SCOPE
-MUTEX_SHIM_SITE_PATH="$path" ; export MUTEX_SHIM_SITE_PATH
+if [ "$path" = default ]; then
+    unset MUTEX_SHIM_SITE_PATH
+else
+    MUTEX_SHIM_SITE_PATH="$path" ; export MUTEX_SHIM_SITE_PATH
+fi
 MUTEX_SHIM_STATS=1 ; export MUTEX_SHIM_STATS
 MUTEX_SHIM_STATS_FILE="$stats" ; export MUTEX_SHIM_STATS_FILE
 MUTEX_SHIM_FENCE=0 ; export MUTEX_SHIM_FENCE
@@ -35,13 +40,10 @@ case "$(uname)" in
   *)      LD_PRELOAD="$shim" ; export LD_PRELOAD ;;
 esac
 
-# The wrapper needs the target's own barrier between holding one mutex and
-# trying another (the victim's "bare" phase removes it); direct and inline
-# must not.
-bare=bare
-[ "$expected" = wrapper ] && bare=""
-
-if ! "$victim" "$threads" "$iters" $bare; then
+# "bare": nested holders without the target's own barrier between holding
+# one mutex and trying another. Every path must survive it (the wrapper since
+# 2026-12-01).
+if ! "$victim" "$threads" "$iters" bare; then
     echo "FAIL: victim reported errors under lock=$lock site_path=$path" >&2
     [ -f "$stats" ] && cat "$stats" >&2
     exit 1
@@ -67,5 +69,10 @@ else
     [ "${taken:-0}" -ge $((records + 1000)) ] || fail "registered_$expected=$taken, expected >= $((records + 1000))"
     [ "$(value registered_wrapper)" = 1 ] || fail "the recursive mutex did not go through the wrapper"
 fi
+if [ "$expected" = colocated ]; then
+    [ "${taken:-0}" -eq $((records + 1000)) ] || fail "registered_colocated=$taken, expected $((records + 1000))"
+    [ "$(value colocated_bytes)" -gt 0 ] || fail "colocated_bytes is 0"
+    [ "$(value colocated_spills)" = 0 ] || fail "lock regions spilled out of the storage"
+fi
 
-echo "REGISTERED TEST OK lock=$lock site_path=$path -> $expected registered=$taken max_rss_kb=$(value max_rss_kb)"
+echo "REGISTERED TEST OK lock=$lock site_path=$path -> $expected registered=$taken colocated_bytes=$(value colocated_bytes) max_rss_kb=$(value max_rss_kb)"

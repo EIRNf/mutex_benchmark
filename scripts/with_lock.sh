@@ -11,8 +11,9 @@
 #             app for Tigon). registered: only the mutexes the target registers
 #             with mutex_shim_register (Tigon's lock sites, TIGON_LOCK_SITES)
 #   -P PATH   MUTEX_SHIM_SITE_PATH — how a registered mutex reaches its lock:
-#             auto (default: inline where the lock fits, else direct), inline,
-#             direct or wrapper (the only path before 2026-12-01)
+#             auto (default: inline where the lock fits, else direct),
+#             inline, direct, colocated (in storage the target allocates next
+#             to the mutex) or wrapper (the only path before 2026-12-01)
 #   -F 0|1    MUTEX_SHIM_FENCE — full fences around every claimed lock (default: 1).
 #             0 for locks that pass the fence-free check (inventory/fence_check.toml)
 #   -S        dump interception stats at exit (stderr)
@@ -39,8 +40,8 @@ while getopts "b:n:s:P:F:Sf:v" opt; do
         n) maxt=$OPTARG ;;
         s) scope=$OPTARG ;;
         P) case $OPTARG in
-               auto|inline|direct|wrapper) sitepath=$OPTARG ;;
-               *) echo "error: -P takes auto, inline, direct or wrapper" >&2; exit 2 ;;
+               auto|inline|direct|colocated|wrapper) sitepath=$OPTARG ;;
+               *) echo "error: -P takes auto, inline, direct, colocated or wrapper" >&2; exit 2 ;;
            esac ;;
         F) case $OPTARG in
                0|1) fence=$OPTARG ;;
@@ -55,7 +56,7 @@ done
 shift $((OPTIND - 1))
 
 if [ $# -lt 2 ]; then
-    echo "usage: $0 [-b builddir] [-n max_threads] [-s all|app|region|registered] [-P auto|inline|direct|wrapper] [-F 0|1] [-S] [-f stats_file] [-v] <lock_name> <command> [args...]" >&2
+    echo "usage: $0 [-b builddir] [-n max_threads] [-s all|app|region|registered] [-P auto|inline|direct|colocated|wrapper] [-F 0|1] [-S] [-f stats_file] [-v] <lock_name> <command> [args...]" >&2
     exit 2
 fi
 lock=$1

@@ -40,19 +40,27 @@ test('registered_victim_baseline', registered_victim, args : ['4', '20000'], tim
 
 registered_runner = find_program('run_registered_test.sh')
 
+# 'default' leaves MUTEX_SHIM_SITE_PATH unset.
 foreach combo : [
   ['spin', 'auto', 'inline'],
   ['spin', 'direct', 'direct'],
   ['spin', 'wrapper', 'wrapper'],
+  ['exp_spin', 'default', 'inline'],
   ['exp_spin', 'inline', 'inline'],
-  ['exp_spin', 'direct', 'direct'],
+  ['exp_spin', 'colocated', 'colocated'],
   ['hard_spin', 'inline', 'inline'],
+  ['ticket', 'default', 'direct'],
   ['ticket', 'auto', 'direct'],
   ['ticket', 'wrapper', 'wrapper'],
+  ['ticket', 'colocated', 'colocated'],
   ['mcs', 'direct', 'direct'],
+  ['mcs', 'wrapper', 'wrapper'],
+  ['mcs', 'colocated', 'colocated'],
   ['bakery', 'direct', 'direct'],
+  ['bakery', 'colocated', 'colocated'],
   ['system', 'direct', 'direct'],
   ['system', 'wrapper', 'wrapper'],
+  ['system', 'colocated', 'colocated'],
 ]
   test(
     'registered_' + combo[0] + '_' + combo[1],

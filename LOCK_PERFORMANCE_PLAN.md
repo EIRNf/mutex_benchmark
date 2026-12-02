@@ -21,7 +21,7 @@ It is updated as the work proceeds; see "Keeping this file current".
 | 3 | Consolidate the software locks, and the Phase 1 fixes | done on arm64 apart from the fence-point review; the fence trims are measured on the host; the sleepers wait for Phase 4 |
 | 4 | Wait policies | pending (user, 2026-11-29): sleeping needs more study first; kernel waiting is unlikely to be available in the target environment |
 | 5 | Correctness check on the target host | not started |
-| 6 | Measurements (stages A, B, C, D) | stages A–C not started; stage D (Tigon lock sites): first full `tigon_cxl` suite run on the host 2026-11-30, analysed 2026-12-01 (Findings); injection-cost work (steps A and B of "Injection cost" in Findings) implemented 2026-12-01, its validation suite `shim_paths.toml` ready for the host |
+| 6 | Measurements (stages A, B, C, D) | stages A–C not started; stage D (Tigon lock sites): first full `tigon_cxl` suite run on the host 2026-11-30, analysed 2026-12-01 (Findings); injection-cost work (steps A and B of "Injection cost" in Findings) implemented 2026-12-01; its validation suite `shim_paths.toml` screened on the host (1 rep), analysed 2026-12-01: inline matches the baseline, direct halves the cost (Findings). Step C (`colocated`) implemented 2026-12-01, its suite `shim_colocated.toml` ready for the host |
 | 7 | Analysis | not started |
 | 8 | Act on the results | not started |
 
@@ -48,11 +48,17 @@ processes (see Findings). The short screen and the full matrix have not been
 run; ask the user before running either, and before changing workload size or
 placement. Phase 4 is pending.
 
-**Next (2026-12-01, injection cost):** the user runs
-`experiments/suites/shim_paths.toml` on the host (screen first, see its
-header) and relays the suite folder; then analyse it (spin inline against
-`tigon_baseline` is the calibration), then step C (co-located lock storage),
-then the TwoPL waiting variants. Ask before changing the lock code, the shim
+**Next (2026-12-01, injection cost):** the `shim_paths` screen is analysed
+(Findings: inline matches `tigon_baseline`, direct halves the injection
+cost). Step C is implemented (site path `colocated`, Tigon patch 0004) and
+the wrapper's try deadlock fixed. The user runs
+`experiments/suites/shim_colocated.toml` on the host (screen first, see its
+header; the suite's build step rebuilds Tigon with patch 0004) and relays
+the folder; then analyse it (does co-location close the gap for `ticket`
+and `system`; the prediction that `mcs` and `bakery` gain little), then the
+TwoPL waiting variants. The full 3-repetition `shim_paths` run is optional.
+Before any run, check free memory on both nodes: node 0 had under 2.3 GB
+during the screen and node 1 fell to 27 GB. Ask before changing the lock code, the shim
 or the Tigon patches beyond those steps.
 
 ## Host session (the CXL machine)
@@ -571,7 +577,8 @@ reference; medians with bootstrap 95% confidence intervals.
 | B: focus | ~25: one per group from A, outliers, disputed | 6 contention points × 10 thread counts × 2 pinnings × 5 reps | ~15 h | not started |
 | C: CXL | ~10 | 2 contention levels × 8 thread counts × DRAM / CXL process at 3 latencies / CXL locks only × 5 reps | ~4 h | not started |
 | D: Tigon sites | the `tigon` set + `uninjected` | `experiments/suites/tigon_sites.toml`: YCSB (uniform, Zipf 0.99) and TPC-C (1 and 1/4 partition per worker) × lock at the latch site, the B+-tree site, both, none × 4–32 threads × 3 reps | ~4.7 h | ready (2026-11-28); needs the Tigon build on the host |
-| D2: shim paths | `spin`, `exp_spin` (inline, direct, wrapper); `ticket`, `mcs`, `bakery`, `system` (direct, wrapper); both references | `experiments/suites/shim_paths.toml`: ycsb-uniform, ycsb-hot, Payment at the latch, ycsb-index at the B+-tree, NewOrder at both (CXL only) × DRAM/CXL × 4, 18, 32, 46 threads × 3 reps | ~3 h | ready (2026-12-01) |
+| D3: co-located locks | `exp_spin` (inline, direct, colocated); `ticket`, `system`, `mcs`, `bakery` (direct, colocated); both references | `experiments/suites/shim_colocated.toml`: ycsb-uniform, ycsb-hot, Payment, NewOrder (CXL only, to 32) at the latch × CXL 4, 18, 32, 46 / DRAM 4 × 3 reps | ~2 h | ready (2026-12-01); needs Tigon rebuilt with patch 0004 (the suite's build step does it) |
+| D2: shim paths | `spin`, `exp_spin` (inline, direct, wrapper); `ticket`, `mcs`, `bakery`, `system` (direct, wrapper); both references | `experiments/suites/shim_paths.toml`: ycsb-uniform, ycsb-hot, Payment at the latch, ycsb-index at the B+-tree, NewOrder at both (CXL only) × DRAM/CXL × 4, 18, 32, 46 threads × 3 reps | ~3 h | screen (1 rep × 2 s, 34 min) run 2026-12-02 UTC and analysed (Findings); full run optional |
 
 Stage D measures the locks inside an application, at each place Tigon's
 synchronization can be replaced (README, "Tigon lock sites"): the record
@@ -671,6 +678,17 @@ uninjected. Each point's run.json entry has the shim's counters per site
   change the shim or Tigon patches.
 - **2026-11-30 (user):** keep the x86 fence sweep informational and
   inconclusive, without a `linux-x86_64` check entry, and continue to step 5.
+- **2026-12-01 (user, after the `shim_paths` screen):** fix the wrapper's
+  try (the nested-holder deadlock); make the direct path the default; go
+  ahead with step C. Then, on the default: "if a lock is small enough for
+  an inline injection it should be injected as an inline lock", so the
+  default stays `auto` (inline where the lock fits, direct for every other
+  lock; the wrapper only when named). Done: the wrapper's try claims the
+  owner with a compare-and-swap; step C is the `colocated` site path
+  (shim, `lib/utils/lock_storage.hpp`, Tigon patch 0004), validated by
+  `experiments/suites/shim_colocated.toml`. Step C changes ALLOCATE/FREE
+  (now functions that consult the shim's arena) and bench_utils' lock table
+  (each entry can build its lock at an address); no lock's own code changed.
 - **2026-12-01 (user):** the primary goal is to minimize the cost of
   injection. Implement steps A (a direct path for registered mutexes) and B
   (locks built inside the mutex) in the shim, with an experiment to validate
@@ -1120,16 +1138,48 @@ uninjected. Each point's run.json entry has the shim's counters per site
   374 inline for `exp_spin`. Expected on the host: inline `spin` close to
   `tigon_baseline` on ycsb-uniform (same exchange, same line), direct
   between; what stays between direct and the baseline for the other locks
-  is their own out-of-line memory, the target of step C. To be measured:
-  `experiments/suites/shim_paths.toml`.
-  - *Step C, co-located storage (next):* Tigon asks the shim at startup how
-    many bytes a lock needs, allocates each record's metadata (and each
-    B+-tree node's mutex) with that much room after the latch, and the shim
-    builds the lock there, with the lock's region (what `init()` now
-    ALLOCATEs) placed right after the object. Needs a Tigon patch, a shim
-    API, and a way to give `init()` the memory (an ALLOCATE redirection, or
-    region-size support in each lock). O(N)-space locks (`bakery`, the
-    elevators) keep their per-thread scans: that cost is the algorithm's.
+  is their own out-of-line memory, the target of step C. Measured by the
+  `shim_paths` screen (next finding): as expected.
+  - *Step C, co-located storage (implemented 2026-12-01, site path
+    `colocated`):* Tigon asks the shim once how many bytes a latch's lock
+    needs (`mutex_shim_site_storage`), allocates each record's TwoPL metadata
+    with that much room after it (one 64-byte-aligned allocation: latch, 2PL
+    word, then the storage at byte 56), and registers the latch with it
+    (`mutex_shim_register_at`; Tigon patch 0004). The shim builds the lock
+    object at the start of the storage (its vtable pointer in the latch's
+    line) and, while the lock's `init()` runs, ALLOCATE takes memory from
+    the rest (`lib/utils/lock_storage.hpp`: blocks of 64 bytes or more on a
+    cache line, smaller ones on 16 bytes; FREE leaves it alone). The size is
+    measured once by building the lock at each 8-byte offset from a line
+    and taking the largest. Acquisition is the direct path's (same header),
+    so colocated against direct measures placement alone. Storage per lock
+    at 48 shim threads (46 workers), macOS arm64: `spin`/`exp_spin` 16 B,
+    `ticket` 64, `cxl_fast_exp` 49, `szymanski` 280, `bakery` 3,160, `mcs`
+    3,184. Only the TwoPL record latch gets storage: the other latch-site
+    mutexes (HashMap stripes) and the B+-tree's (page-sized nodes; no path
+    effect in the screen) go direct. A lock that allocates outside ALLOCATE
+    (`new`, `malloc`) keeps that memory on the heap.
+  - *Why `mcs` and `bakery` gain little from it (prediction, to be tested by
+    `shim_colocated.toml`).* Co-location moves bytes, not accesses. An
+    uncontended `mcs` acquisition writes the thread's own queue node and
+    swaps the tail; release reads the node and compares-and-swaps the tail.
+    This library's `mcs` keeps one node per thread *per lock* (so a thread
+    can hold several), 64 bytes each, and the tail after all of them: with
+    the lock co-located, the object is in the record's line but the node
+    (at 64 × thread id) and the tail (3 KB on) are lines of their own, cold
+    in a uniform workload, as before. It saves one miss of three. `bakery`
+    reads every thread's entry on each acquisition, 48 lines at 46 threads,
+    wherever they sit (the adjacent-line prefetcher may help a little, as
+    the entries are now contiguous with the record). Meanwhile each record's
+    metadata grows from 64 bytes to about 3.2 KB, so records spread over
+    50× more pages (TLB misses). The total memory is the same as before (the
+    3 KB per lock was already allocated, apart). What would change `mcs`:
+    nodes per thread rather than per lock (a small per-thread pool indexed
+    by how many locks the thread holds, as Linux's qspinlock does), which
+    makes the lock one 8-byte tail, small enough to be inline; for `bakery`
+    nothing short of a different algorithm, or packing the numbers instead
+    of a line each (≈7 lines instead of 48 at 46 threads, at the price of
+    false sharing under contention). Both are lock changes: ask first.
 - **The wrapper's try can deadlock two nested holders (2026-12-01).** The
   wrapper's `pthread_mutex_trylock` reads the owner word with a plain load
   and, if it reads free, waits in the lock (no native trylock). A thread
@@ -1141,9 +1191,98 @@ uninjected. Each point's run.json entry has the shim's counters per site
   holding a node and trying the next it compare-and-swaps the node's version,
   which orders the store. The direct path claims the owner with a
   compare-and-swap (passes 150/150 stress runs without the barrier); inline
-  locks have a native try. Left unfixed in the wrapper (it stays the
-  reference for the 2026-11-30 data); the fix is the same compare-and-swap,
-  one locked instruction per try — ask the user.
+  locks have a native try. Fixed 2026-12-01 at the user's request, after
+  the `shim_paths` screen: the wrapper's try claims the owner with the same
+  compare-and-swap (one locked instruction per try), and its owner stores
+  after acquiring are release stores. The victim's bare phase now runs on
+  every path: 90/90 wrapper stress runs pass on arm64 (6 locks × 15, 8
+  threads, 50,000 iterations), where every wrapper run hung before. The
+  wrapper's acquisitions are otherwise unchanged; its tries in data from
+  before this fix (2026-11-30 suite, 2026-12-02 screen) are the old ones.
+- **`shim_paths` screen: inline removes the injection cost, direct about
+  half (host run 2026-12-02 02:41–03:15 UTC, `ee8d59f`, 1 repetition of
+  2 s, full thread sweep 4, 18, 32, 46 on CXL; DRAM capped by `sweep_max`;
+  host folder `data/suites/20261202T024138683818-shim_paths`).**
+  All 369 injected points took the intended path (`shim_site_path`), with
+  `claimed_on_first_use` 0. One repetition: single points move by up to
+  ±7% on ycsb-uniform and far more on Payment and ycsb-hot, so only
+  ycsb-uniform is read point by point.
+  - *ycsb-uniform, the clean measurement* (abort rate 0, the latch found
+    held in ≤0.008% of acquisitions). Commits against `tigon_baseline`,
+    geometric mean over the sweep:
+
+    | | inline | direct | wrapper |
+    |---|---|---|---|
+    | CXL `spin` / `exp_spin` | 1.00 / 0.99 | 0.89 / 0.89 | 0.77 / 0.80 |
+    | DRAM (4, 18) | 0.99 / 0.99 | 0.92 / 0.91 | 0.83 / 0.83 |
+    | CXL `ticket`, `mcs`, `system`, `bakery` | | 0.78, 0.72, 0.80, 0.45 | 0.71, 0.64, 0.76, 0.42 |
+
+    (`uninjected` 0.97 CXL, 1.00 DRAM.) As thread time per latch
+    acquisition over the baseline's (threads / acquisitions per second; the
+    baseline's own is 716–2,194 ns on CXL): inline `spin` −41 to +33 ns,
+    which is noise; `spin@direct` 80, 78, 201, 352 ns at 4, 18, 32, 46
+    threads; `spin@wrapper` 198, 271, 505, 608. In DRAM: inline −2 to 15,
+    direct 31–81, wrapper 89–169. The step from inline to direct is the one
+    dependent load to the lock object: 2.5–4× dearer on CXL, and growing
+    with threads (the table grows with them, 50,000 keys a worker, so
+    fewer lock objects stay cached). Beyond that, `ticket` on direct costs
+    another 130–245 ns, its own memory: the target of step C.
+  - *Latch-bound TPC-C Payment and ycsb-hot* (noisy) keep the order:
+    Payment on CXL inline 0.98 / 1.02, direct 0.93 / 0.88, wrapper
+    0.74 / 0.86 (`uninjected` 0.91); ycsb-hot inline 1.11 / 1.01, direct
+    1.03 / 0.96, wrapper 0.92 / 0.90. The abort rate follows latch speed as
+    before (Payment at 46 threads: baseline and inline 0.35, direct 0.37,
+    wrapper 0.39–0.40, `bakery` 0.64–0.71).
+  - *Found-held counts are not comparable across paths.* Tigon tries the
+    latch first. Inline is a real try and matches the baseline (Payment
+    0.05–0.06% of acquisitions vs 0.07%). Direct reports 0.18–0.31%: its
+    try claims the owner word, then waits in `lock()` through the miss on
+    the lock object, so the latch reads as held for that much longer
+    (direct's try is also two locked instructions, the owner swap and the
+    lock's own). The wrapper reports 0.10–0.15% and, on ycsb-uniform at
+    32–46 threads, none at all: its try reads free and then waits in
+    `lock()`, so a wait it causes is never counted.
+  - *Memory.* Peak RSS, ycsb-uniform at 46 threads (2.3M latches): `spin`
+    2.91 GB wrapper, 2.72 direct, 2.69 inline (ShimMutex ≈ 80 B a latch,
+    the lock object 16 B); Payment at 46: 2.64, 2.12, 2.01 GB (−24%).
+    `mcs` and `bakery` are 3.5 KB a lock at 46 threads (a cache line per
+    thread per lock): 10.9 GB on ycsb-uniform, 22–27 GB on Payment and
+    NewOrder at 46, so the path changes their footprint by 1–2%. These
+    per-thread arrays cannot sensibly sit next to each record: step C helps
+    small locks (`ticket`, `system`, `cxl_fast_exp`) most.
+  - *B+-tree site (ycsb-index):* no effect of the path, as expected (few node
+    mutexes, cached; readers are optimistic): `exp_spin` 0.97 inline, 1.09
+    direct, 1.08 wrapper. The baseline's restart storm at 46 threads on CXL
+    reappeared (3.4M restarts/s and 3.1M lock waits/s against 0.1–0.4M
+    restarts and ≤16k waits for every injected lock and `uninjected`), yet
+    the baseline kept 2.14M commits/s. `spin@direct` at 46 fell to 717k
+    with few restarts: the slow mode of 2026-11-30's 733k baseline rep, not
+    a path effect (`spin` inline and wrapper were at 1.74M and 2.07M).
+  - *NewOrder at 46 threads is bimodal* independent of lock and path:
+    ≈160k commits/s at abort rate 0.45–0.52 (`spin` on all three paths,
+    `exp_spin` direct and wrapper, `ticket`) or 410–475k at 0.17–0.20
+    (`uninjected`, inline `exp_spin`, `ticket@wrapper`); the baseline at
+    258k. 46 workers on a 48-CPU node plus Tigon's own threads; one
+    repetition cannot separate this from a lock effect. At 4–32 threads:
+    `spin` inline 1.03, 1.18, 0.90; direct 0.96, 1.03, 0.94; wrapper 0.96,
+    0.96, 0.85.
+  - *DRAM points lost to node-0 memory, not to the shim.* 10 of 80 DRAM
+    points were SIGKILLed (OOM) at 18 threads: `mcs@wrapper` on ycsb-uniform;
+    `mcs`, `bakery` on both paths on ycsb-hot (2.2–2.5 GB, killed while
+    loading); on ycsb-index `uninjected`, `spin`, `spin@direct`,
+    `exp_spin@direct`, `ticket@wrapper` (1.2 GB). Node 0 had 2,266 MB free
+    at the first DRAM run, 806 MB at ycsb-index and 98 MB when the CXL runs
+    began (run.json `numactl --hardware`). The surviving 18-thread
+    ycsb-index points are invalid (baseline 46k commits/s against 1.2M at 4
+    threads; the others 50k–2.2M), and DRAM `mcs` at 18 on ycsb-uniform
+    (0.44, 2.5 GB) is suspect. Node 1's free memory also fell, from 52.6 GB
+    to 27.2 GB over the CXL runs, while NewOrder's `mcs` and `bakery` at 46
+    threads peaked at 24–27.5 GB in 2 s: a 3 s run of those points may not
+    fit. Cause of node 1's drop not known (other tenants or page cache).
+  - *Verdict:* steps A and B do what they were meant to: for locks that fit
+    in the mutex the injection cost is gone, and the direct path halves
+    it for the rest. What remains for them is the pointer to the lock
+    object and the lock's own memory, which is step C.
 
 - **2026-11-20, roof old vs new (macOS 4P+4E, unpinned).** New/old median
   throughput, geometric mean over 16 cells: 1.05 (warmup 0) and 1.07
@@ -1432,3 +1571,42 @@ uninjected. Each point's run.json entry has the shim's counters per site
   end-to-end Tigon run in the container (8 lock entries, both sites) took
   the expected path on every point. Found: the wrapper's try deadlock
   (Findings).
+- **2026-12-01:** committed and pushed steps A and B (`ee8d59f`). Analysed
+  the user's `shim_paths` screen (host, 2026-12-02 UTC, 1 rep × 2 s):
+  - CXL ycsb-uniform against `tigon_baseline`: inline `spin` 1.00 and
+    `exp_spin` 0.99; direct 0.89; wrapper 0.77–0.80.
+  - Lost DRAM points were node-0 OOM kills.
+  (Findings.) No code changed.
+- **2026-12-01:** fixed the wrapper's try deadlock and implemented step C (the
+  user's go-ahead; committed and pushed at their request). The default site path stays `auto` (user: a
+  lock that fits inline is injected inline).
+  - *Wrapper:* the try claims the owner with a compare-and-swap; owner
+    stores after acquiring are release stores.
+  - *Step C, site path `colocated`:*
+    - Shim: `mutex_shim_site_storage`, `mutex_shim_register_at`; the
+      direct header gains the storage; stats `registered_colocated`,
+      `colocated_bytes`, `colocated_spills`.
+    - `lib/utils/lock_storage.hpp`; ALLOCATE/FREE as functions.
+    - bench_utils `MutexKind` (`mutex_kind()`).
+    - Tigon patch 0004 (`TwoPLMetadataInit`, `tigon_latch_init_at`,
+      `tigon_sites::latch_storage`/`mutex_init_at`; left applied in the
+      submodule's working tree, not committed to the fork).
+    - Harness: `@colocated`; `tigon_stats.csv` columns
+      `shim_registered_colocated` and `shim_colocated_bytes`; a warning
+      when a colocated point co-located nothing.
+    - Suite `experiments/suites/shim_colocated.toml`; README.
+  - *Tests:*
+    - Meson 30/30 on macOS arm64 and in the Linux x86-64 container (new:
+      colocated for 5 locks, the default for 2, mcs wrapper; "bare" on
+      every path).
+    - 225/225 stress runs on arm64 (wrapper × 6 locks, colocated × 9; 15
+      each, 8 threads, 50,000 iterations, bare).
+    - 137 Python tests.
+  - *Container Tigon runs (qemu; correctness only):*
+    - YCSB through the harness, 4 threads, 8 lock entries: all complete,
+      20,004 latches co-located per point, no spills.
+    - TPC-C NewOrder run directly (the harness's 45 s timeout is too short
+      for TPC-C loading under qemu, `tigon_baseline` included), `mcs` and
+      `ticket` colocated: about 2.3M latches co-located, inserts included;
+      3,988 latch-site mutexes without storage went direct; commits
+      normal.

@@ -62,6 +62,17 @@ SoftwareMutex *get_mutex(const char *mutex_name, size_t num_threads);
 // are destroyed.
 using MutexFactory = std::function<SoftwareMutex *()>;
 const MutexFactory *mutex_factory(const char *mutex_name);
+// Everything known about one lock: `make` as above; `place` builds a new,
+// uninitialized lock at `where` (at least `size` bytes, aligned to `align`)
+// and returns it (destroy with ~SoftwareMutex(), not delete). For the preload
+// shim's co-located site path. Same lifetime as mutex_factory()'s result.
+struct MutexKind {
+    MutexFactory make;
+    SoftwareMutex *(*place)(void *where);
+    size_t size;
+    size_t align;
+};
+const MutexKind *mutex_kind(const char *mutex_name);
 // Every name get_mutex() accepts in this build, sorted.
 std::vector<std::string> mutex_names();
 #ifdef __linux__

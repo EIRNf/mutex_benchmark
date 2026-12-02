@@ -1,0 +1,131 @@
+diff --git a/common/tigon_latch.h b/common/tigon_latch.h
+index fa0f102..e955349 100644
+--- a/common/tigon_latch.h
++++ b/common/tigon_latch.h
+@@ -45,6 +45,16 @@ inline int tigon_latch_init(pthread_mutex_t *latch, int pshared)
+ 	return pthread_spin_init(tigon_latch_as_spin(latch), pshared);
+ }
+ 
++// tigon_latch_init for a latch with storage next to it for its lock
++// (`bytes` = tigon_sites::latch_storage(); see TwoPLMetadataInit).
++inline int tigon_latch_init_at(pthread_mutex_t *latch, int pshared, void *storage, size_t bytes)
++{
++	if (tigon_sites::latch()) {
++		return tigon_sites::mutex_init_at(latch, "latch", storage, bytes);
++	}
++	return pthread_spin_init(tigon_latch_as_spin(latch), pshared);
++}
++
+ inline int tigon_latch_destroy(pthread_mutex_t *latch)
+ {
+ 	if (tigon_sites::latch()) {
+diff --git a/common/tigon_lock_sites.h b/common/tigon_lock_sites.h
+index 5ef27e4..55762c6 100644
+--- a/common/tigon_lock_sites.h
++++ b/common/tigon_lock_sites.h
+@@ -109,6 +109,47 @@ inline int mutex_init(pthread_mutex_t *m, const char *site)
+ 	return rc;
+ }
+ 
++// ─── Co-located lock storage (the shim's site path "colocated") ─────────────
++// The shim can build the lock it injects in memory the target allocates next
++// to the mutex, instead of on its own heap: the lock then shares the cache
++// lines of the data it guards. TwoPLMetadataInit asks how many bytes a latch
++// needs and allocates them right after the record's metadata.
++
++typedef size_t (*storage_fn)(const char *);
++typedef int (*register_at_fn)(pthread_mutex_t *, const char *, void *, size_t);
++
++// Bytes of storage to put next to each latch-site mutex, 8-byte aligned, or
++// 0: no shim, the latch site off, or the shim builds its locks itself (any
++// path but colocated). Asked once; the answer is fixed for the run.
++inline size_t latch_storage()
++{
++	static const size_t bytes = []() -> size_t {
++		if (!latch()) {
++			return 0;
++		}
++		storage_fn fn = reinterpret_cast<storage_fn>(dlsym(RTLD_DEFAULT, "mutex_shim_site_storage"));
++		return fn != nullptr ? fn("latch") : 0;
++	}();
++	return bytes;
++}
++
++// mutex_init, giving the shim `bytes` of `storage` (latch_storage() of them)
++// to build the mutex's lock in. The storage must outlive the mutex.
++inline int mutex_init_at(pthread_mutex_t *m, const char *site, void *storage, size_t bytes)
++{
++	static const register_at_fn at = reinterpret_cast<register_at_fn>(dlsym(RTLD_DEFAULT, "mutex_shim_register_at"));
++	int rc = pthread_mutex_init(m, nullptr);
++	if (rc != 0) {
++		return rc;
++	}
++	if (at != nullptr) {
++		at(m, site, storage, bytes);
++	} else if (register_fn fn = shim_register()) {
++		fn(m, site);
++	}
++	return rc;
++}
++
+ // ─── Contention counters ─────────────────────────────────────────────────────
+ // One block per thread, written only by that thread with plain loads and
+ // stores (no read-modify-write on the hot path), read by the coordinator. A
+diff --git a/protocol/TwoPL/TwoPLHelper.h b/protocol/TwoPL/TwoPLHelper.h
+index b072c32..54364ff 100644
+--- a/protocol/TwoPL/TwoPLHelper.h
++++ b/protocol/TwoPL/TwoPLHelper.h
+@@ -5,8 +5,10 @@
+ #pragma once
+ 
+ #include <atomic>
++#include <cstdlib>
+ #include <cstring>
+ #include <glog/logging.h>
++#include <new>
+ #include <tuple>
+ 
+ namespace star
+@@ -21,6 +23,17 @@ struct TwoPLMetadata {
+                 pthread_spin_init(&latch, PTHREAD_PROCESS_PRIVATE);
+         }
+ 
++#if defined(TIGON_USE_PTHREAD_MUTEX)
++        // mutex_benchmark: a latch whose injected lock the preload shim builds
++        // in `storage`, right after this metadata (TwoPLMetadataInit).
++        TwoPLMetadata(void *storage, size_t bytes)
++                : tid(0)
++                , is_valid(false)
++        {
++                tigon_latch_init_at(&latch, PTHREAD_PROCESS_PRIVATE, storage, bytes);
++        }
++#endif
++
+         void lock()
+ 	{
+                 pthread_spin_lock(&latch);
+@@ -40,6 +53,24 @@ struct TwoPLMetadata {
+ 
+ uint64_t TwoPLMetadataInit(bool is_tuple_valid = true)
+ {
++#if defined(TIGON_USE_PTHREAD_MUTEX)
++	// mutex_benchmark: when the preload shim co-locates its locks
++	// (MUTEX_SHIM_SITE_PATH=colocated), the latch's lock lives in the same
++	// allocation, right after the metadata: its first bytes share the cache
++	// line of the latch and the 2PL word, the rest (the lock's own memory)
++	// follows. Cache-line aligned. The metadata is never freed, as before.
++	// With any other path, or without the shim, latch_storage() is 0 and
++	// nothing changes.
++	if (size_t bytes = tigon_sites::latch_storage()) {
++		const size_t offset = (sizeof(TwoPLMetadata) + 7) & ~(size_t)7;
++		const size_t total = (offset + bytes + 63) & ~(size_t)63;
++		void *mem = aligned_alloc(64, total);
++		CHECK(mem != nullptr);
++		auto lmeta = new (mem) TwoPLMetadata(static_cast<char *>(mem) + offset, bytes);
++		lmeta->is_valid = is_tuple_valid;
++		return reinterpret_cast<uint64_t>(lmeta);
++	}
++#endif
+ 	auto lmeta = new TwoPLMetadata();
+         lmeta->is_valid = is_tuple_valid;
+         return reinterpret_cast<uint64_t>(lmeta);

@@ -13,15 +13,20 @@
  *           order, so a try that can wait would deadlock sooner or later.
  *           Between the two, a compare-and-swap on the first record's
  *           version, as Tigon's upgradeToWriteLockOrRestart does.
- *   bare    (with "bare") nested again without that compare-and-swap. The
- *           shim's direct and inline paths must survive it; the wrapper does
- *           not (its try reads the owner with a plain load, so two threads
- *           can each miss the other's owner store and both wait: seen on
- *           arm64 within seconds, 2026-12-01).
+ *   bare    (with "bare") nested again without that compare-and-swap. Every
+ *           path must survive it. The wrapper did not until 2026-12-01: its
+ *           try read the owner with a plain load, so two threads could each
+ *           miss the other's owner store and both wait (seen on arm64 within
+ *           seconds).
  *   insert  records created and registered while other threads lock.
  *   reinit  destroy, re-init and re-register a mutex between uses.
  *   busy    a try on a mutex another thread holds returns EBUSY.
  *   types   a recursive mutex registered at a site still recurses.
+ *
+ * When the shim asks for storage next to each mutex (site path colocated,
+ * mutex_shim_site_storage), every record gets its own and registers with
+ * mutex_shim_register_at, and the reinit phase reuses it, as Tigon does with
+ * the bytes after a record's metadata.
  *
  * Mutual exclusion is checked by an owner field written inside each
  * critical section and by plain (non-atomic) counters whose totals must
@@ -49,10 +54,16 @@ struct record {
 };
 
 typedef int (*register_fn)(pthread_mutex_t *, const char *);
+typedef int (*register_at_fn)(pthread_mutex_t *, const char *, void *, size_t);
+typedef size_t (*storage_fn)(const char *);
 
 static register_fn shim_register;
+static register_at_fn shim_register_at;
 static struct record *records;
 static struct record *inserted;
+/* Colocated: storage_bytes per mutex, in slots of storage_slot bytes. */
+static size_t storage_bytes, storage_slot;
+static char *record_storage, *inserted_storage;
 static int threads;
 static int iterations;
 static atomic_int violations;
@@ -64,11 +75,18 @@ static void fail(const char *what, int tid) {
     }
 }
 
-static void site_init(pthread_mutex_t *m, const char *site) {
+/* The storage for record i of `base` (NULL when the shim wants none). */
+static void *storage_for(char *base, size_t i) {
+    return storage_bytes != 0 ? base + i * storage_slot : NULL;
+}
+
+static void site_init(pthread_mutex_t *m, const char *site, void *storage) {
     if (pthread_mutex_init(m, NULL) != 0) {
         fail("pthread_mutex_init failed", -1);
     }
-    if (shim_register != NULL) {
+    if (storage != NULL && shim_register_at != NULL) {
+        shim_register_at(m, site, storage, storage_bytes);
+    } else if (shim_register != NULL) {
         shim_register(m, site);
     }
 }
@@ -170,7 +188,8 @@ static void *insert_worker(void *arg) {
         for (int i = 0; i < INSERTED_PER_THREAD; i++) {
             mine[i].owner = 0;
             mine[i].count = 0;
-            site_init(&mine[i].latch, "latch");
+            site_init(&mine[i].latch, "latch",
+                      storage_for(inserted_storage, (size_t)tid * INSERTED_PER_THREAD + (size_t)i));
             atomic_store_explicit(&inserted_ready[tid], i + 1, memory_order_release);
         }
         return NULL;
@@ -241,13 +260,32 @@ int main(int argc, char **argv) {
         /* POSIX's way to turn dlsym's object pointer into a function pointer. */
         void *symbol = dlsym(RTLD_DEFAULT, "mutex_shim_register");
         memcpy(&shim_register, &symbol, sizeof shim_register);
+        symbol = dlsym(RTLD_DEFAULT, "mutex_shim_register_at");
+        memcpy(&shim_register_at, &symbol, sizeof shim_register_at);
+        storage_fn storage = NULL;
+        symbol = dlsym(RTLD_DEFAULT, "mutex_shim_site_storage");
+        memcpy(&storage, &symbol, sizeof storage);
+        if (storage != NULL && shim_register_at != NULL) storage_bytes = storage("latch");
     }
-    printf("shim %s\n", shim_register != NULL ? "present" : "absent");
+    printf("shim %s, storage per mutex %zu bytes\n",
+           shim_register != NULL ? "present" : "absent", storage_bytes);
 
     records = calloc(RECORDS, sizeof *records);
     inserted = calloc((size_t)threads * INSERTED_PER_THREAD, sizeof *inserted);
     if (records == NULL || inserted == NULL) return 2;
-    for (int i = 0; i < RECORDS; i++) site_init(&records[i].latch, "latch");
+    if (storage_bytes != 0) {
+        /* 8-byte aligned slots, as the shim requires, filled with garbage:
+         * the shim must not rely on the target zeroing them. */
+        storage_slot = (storage_bytes + 7) & ~(size_t)7;
+        record_storage = malloc(RECORDS * storage_slot);
+        inserted_storage = malloc((size_t)threads * INSERTED_PER_THREAD * storage_slot);
+        if (record_storage == NULL || inserted_storage == NULL) return 2;
+        memset(record_storage, 0xA5, RECORDS * storage_slot);
+        memset(inserted_storage, 0xA5, (size_t)threads * INSERTED_PER_THREAD * storage_slot);
+    }
+    for (int i = 0; i < RECORDS; i++) {
+        site_init(&records[i].latch, "latch", storage_for(record_storage, (size_t)i));
+    }
 
     /* latch */
     run_phase("latch", latch_worker);
@@ -276,7 +314,7 @@ int main(int argc, char **argv) {
     for (int round = 0; round < 1000; round++) {
         struct record *r = &records[round % RECORDS];
         if (pthread_mutex_destroy(&r->latch) != 0) fail("destroy failed", -1);
-        site_init(&r->latch, "latch");
+        site_init(&r->latch, "latch", storage_for(record_storage, (size_t)(round % RECORDS)));
         latch_lock(&r->latch, 0);
         pthread_mutex_unlock(&r->latch);
     }

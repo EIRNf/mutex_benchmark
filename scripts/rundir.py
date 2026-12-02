@@ -281,6 +281,7 @@ class RunRecord:
             stats = shim.collect_stats(self._run.logs_folder)
             if stats:
                 self.data["shim_stats"] = stats
+                _warn_uncolocated(stats)
             # Per point: Tigon's commits and aborts by cause, and each site's
             # contention, over the measured seconds, for every lock including
             # the pseudo-locks (scripts/tigon_stats.py). Also as a table.
@@ -295,6 +296,16 @@ class RunRecord:
 
     def _write(self):
         write_json_atomic(self.record_path, self.data)
+
+
+def _warn_uncolocated(stats: dict) -> None:
+    """Flag points that asked for site path colocated but co-located nothing:
+    a Tigon built without patch 0004 never offers the shim storage, and every
+    latch then quietly goes direct."""
+    for point, values in sorted(stats.items()):
+        if values.get("site_path") == "colocated" and not values.get("registered_colocated"):
+            logger.warning("%s: site path colocated, but no latch was co-located (is Tigon built "
+                           "with apps/tigon_db_bench/patches/0004?); its latches went direct", point)
 
 
 def write_json_atomic(path: str, data) -> None:

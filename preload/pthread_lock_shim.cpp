@@ -64,30 +64,47 @@
 //    lock, i.e. how many dependent loads an acquisition makes before it
 //    touches the lock's first word (each a cache miss when the mutex is cold,
 //    and on CXL memory twice as slow as on DRAM):
-//      wrapper - as every mutex claimed on first use: header -> ShimMutex
-//                (owner, recursion depth, shadow mutex, counters) -> the lock,
-//                allocated on its own -> the lock's region, if it has one.
-//                Full pthread semantics. Before 2026-12-01 the only path.
-//      direct  - header = {magic, lock*, owner}: no ShimMutex to allocate,
-//                initialize, or load and write on every acquisition.
-//      inline  - the lock is built in the mutex's own bytes after the magic:
-//                no dependent load at all. Only for a lock whose whole state
-//                fits (kInlineBytes: 32 on glibc x86-64) and whose init()
-//                allocates nothing: spin, hard_spin, exp_spin.
-//      auto    - inline when the lock can be, direct otherwise (default).
-//    direct and inline serve plain mutexes, which is what a site registers
-//    (Tigon's latches were pthread spinlocks): no recursion, no condition
-//    variables (the shim stops the program if one waits on them), unlocked
-//    by the thread that locked (inline does not check). A mutex initialized
-//    recursive or errorcheck goes through the wrapper whatever the path.
-//    These paths count no acquisitions: the target counts its own (Tigon's
-//    site_stats line).
+//      wrapper   - as every mutex claimed on first use: header -> ShimMutex
+//                  (owner, recursion depth, shadow mutex, counters) -> the
+//                  lock, allocated on its own -> the lock's region, if it has
+//                  one. Full pthread semantics. Before 2026-12-01 the only
+//                  path.
+//      direct    - header = {magic, lock*, owner}: no ShimMutex to allocate,
+//                  initialize, or load and write on every acquisition.
+//      inline    - the lock is built in the mutex's own bytes after the
+//                  magic: no dependent load at all. Only for a lock whose
+//                  whole state fits (kInlineBytes: 32 on glibc x86-64) and
+//                  whose init() allocates nothing: spin, hard_spin, exp_spin.
+//      colocated - direct's header, with the lock (object and the regions its
+//                  init() ALLOCATEs) built in storage the target allocated
+//                  next to the mutex: mutex_shim_site_storage() says how many
+//                  bytes, mutex_shim_register_at() passes them (Tigon: right
+//                  after each record's metadata). A mutex registered without
+//                  storage goes direct.
+//      auto      - inline when the lock can be, direct otherwise (default:
+//                  a lock that fits in the mutex is always injected inline).
+//    The paths other than wrapper serve plain mutexes, which is what a site
+//    registers (Tigon's latches were pthread spinlocks): no recursion, no
+//    condition variables (the shim stops the program if one waits on them),
+//    unlocked by the thread that locked (inline does not check). A mutex
+//    initialized recursive or errorcheck goes through the wrapper whatever
+//    the path. These paths count no acquisitions: the target counts its own
+//    (Tigon's site_stats line).
+//
+//  * Trylock without a native try. SoftwareMutex has no trylock, so the
+//    wrapper and direct paths answer a try with the owner word: claim it
+//    with a compare-and-swap if it is free (EBUSY if not), then wait in the
+//    lock, which is free or about to be. The swap matters when the caller
+//    holds another mutex: with a plain read, two threads that each hold one
+//    and try the other's can both miss the other's owner store and both
+//    wait — a deadlock the wrapper had until 2026-12-01 (seen on arm64).
 //
 // Environment:
 //   MUTEX_SHIM_LOCK=<name>        lock to inject (required; unset = inert)
 //   MUTEX_SHIM_MAX_THREADS=N      dense-tid pool / SoftwareMutex::init(N)
 //   MUTEX_SHIM_SCOPE=all|app|region|registered
-//   MUTEX_SHIM_SITE_PATH=auto|inline|direct|wrapper   registered mutexes (above)
+//   MUTEX_SHIM_SITE_PATH=auto|inline|direct|colocated|wrapper   registered
+//                                 mutexes (above; default auto)
 //   MUTEX_SHIM_TARGET_LIBS=a,b    extra text ranges counted as "app"
 //   MUTEX_SHIM_REGION_FLAGS=shared|anon|all
 //   MUTEX_SHIM_STATS=1            dump counters at exit
@@ -248,15 +265,16 @@ const char* scope_name(Scope scope) {
 
 // How a registered mutex reaches its lock (header comment, "Site paths").
 // Auto is resolved to Inline or Direct when the shim starts.
-enum class SitePath : uint8_t { Auto, Inline, Direct, Wrapper };
-constexpr int kSitePaths = 4;
+enum class SitePath : uint8_t { Auto, Inline, Direct, Wrapper, Colocated };
+constexpr int kSitePaths = 5;
 
 const char* site_path_name(SitePath path) {
     switch (path) {
-        case SitePath::Auto:    return "auto";
-        case SitePath::Inline:  return "inline";
-        case SitePath::Direct:  return "direct";
-        case SitePath::Wrapper: return "wrapper";
+        case SitePath::Auto:      return "auto";
+        case SitePath::Inline:    return "inline";
+        case SitePath::Direct:    return "direct";
+        case SitePath::Wrapper:   return "wrapper";
+        case SitePath::Colocated: return "colocated";
     }
     return "?";
 }
@@ -654,15 +672,19 @@ struct ShimMutex {
     pthread_mutex_t shadow;               // real mutex for the condvar protocol
 };
 
-// Site path direct: the header is the whole wrapper. The owner shares the
-// mutex's cache line, which the target's critical section usually writes
-// anyway (Tigon's record latch sits next to the record's 2PL word).
+// Site paths direct and colocated: the header is the whole wrapper. The
+// owner shares the mutex's cache line, which the target's critical section
+// usually writes anyway (Tigon's record latch sits next to the record's 2PL
+// word). Colocated differs only in where the lock was built, which matters
+// when it is destroyed, so both take the same acquisition path.
 constexpr uint64_t kDirectMagic = 0x51C0FFEED12EC700ull;
 
 struct DirectHeader {
     uint64_t magic;
     SoftwareMutex* impl;
     std::atomic<uint32_t> owner_plus1; // dense tid + 1; 0 = free (direct_try)
+    uint32_t storage_bytes;            // colocated: the target's storage, else 0
+    void* storage;                     //   (the lock lives there; never freed)
 };
 static_assert(sizeof(DirectHeader) <= sizeof(pthread_mutex_t),
               "pthread_mutex_t too small for a direct claim");
@@ -797,26 +819,102 @@ void disable_claims(const char* why) {
     if (g_cfg.strict) shim_fatal(why);
 }
 
-// The factory for MUTEX_SHIM_LOCK, looked up on the first claim (by then
-// bench_utils' table is built: its translation unit initializes first).
-std::atomic<const MutexFactory*> g_factory{nullptr};
+// The MUTEX_SHIM_LOCK entry of bench_utils' lock table, looked up on the
+// first claim (by then the table is built: its translation unit initializes
+// first). nullptr (and no further claims) if there is no such lock.
+std::atomic<const MutexKind*> g_kind{nullptr};
 
-// A new, initialized lock of the MUTEX_SHIM_LOCK kind. nullptr (and no
-// further claims) if there is no such lock.
-SoftwareMutex* new_lock() {
-    const MutexFactory* factory = g_factory.load(std::memory_order_acquire);
-    if (factory == nullptr) {
-        factory = mutex_factory(g_cfg.lock_name);
-        if (factory == nullptr) {
+const MutexKind* lock_kind() {
+    const MutexKind* kind = g_kind.load(std::memory_order_acquire);
+    if (kind == nullptr) {
+        kind = mutex_kind(g_cfg.lock_name);
+        if (kind == nullptr) {
             disable_claims("MUTEX_SHIM_LOCK did not name a known lock");
             return nullptr;
         }
-        g_factory.store(factory, std::memory_order_release);
+        g_kind.store(kind, std::memory_order_release);
     }
-    SoftwareMutex* impl = (*factory)();
+    return kind;
+}
+
+// A new, initialized lock of the MUTEX_SHIM_LOCK kind, on the heap.
+SoftwareMutex* new_lock() {
+    const MutexKind* kind = lock_kind();
+    if (kind == nullptr) return nullptr;
+    SoftwareMutex* impl = kind->make();
     impl->init(g_cfg.max_threads);
     return impl;
 }
+
+// ── Site path colocated: the lock built in the target's storage ──
+// The lock object first (its vtable pointer then shares the mutex's cache
+// line when the target puts the storage right after the mutex's line-mates),
+// then each region its init() ALLOCATEs, laid out by LockStorageArena
+// (lib/utils/lock_storage.hpp). Storage must be 8-byte aligned.
+constexpr size_t kStorageAlign = 8;
+
+inline size_t colocated_object_align(const MutexKind* kind) {
+    return kind->align > kStorageAlign ? kind->align : kStorageAlign;
+}
+
+// The bytes one lock needs, whatever the storage's position in its cache
+// line: the lock is built once per 8-byte offset from a line boundary,
+// recording what each build would take. 0 if the lock cannot be built.
+size_t measure_colocated_bytes() {
+    const MutexKind* kind = lock_kind();
+    if (kind == nullptr) return 0;
+    size_t worst = 0;
+    for (size_t misalignment = 0; misalignment < LockStorageArena::kLine;
+         misalignment += kStorageAlign) {
+        LockStorageArena arena = LockStorageArena::measure(misalignment);
+        arena.take(kind->size, colocated_object_align(kind));
+        void* object = nullptr;
+        if (posix_memalign(&object, colocated_object_align(kind), kind->size) != 0) {
+            return 0;
+        }
+        SoftwareMutex* lock = kind->place(object);
+        t_lock_storage = &arena; // count init()'s regions; the heap serves them
+        lock->init(g_cfg.max_threads);
+        t_lock_storage = nullptr;
+        lock->destroy();
+        lock->~SoftwareMutex();
+        free(object);
+        size_t bytes = arena.offset - misalignment;
+        if (bytes > worst) worst = bytes;
+    }
+    return worst;
+}
+
+// What mutex_shim_site_storage() answers: the measured size when the path is
+// colocated, else 0. Measured on the first call (the target's, after every
+// constructor has run), under a spinlock: the target may ask from several
+// threads at once.
+std::atomic<size_t> g_colocated_bytes{0};
+std::atomic<bool> g_colocated_measured{false};
+ShimSpinLock g_measure_lock;
+
+size_t colocated_bytes() {
+    if (g_colocated_measured.load(std::memory_order_acquire)) {
+        return g_colocated_bytes.load(std::memory_order_relaxed);
+    }
+    g_measure_lock.lock();
+    if (!g_colocated_measured.load(std::memory_order_relaxed)) {
+        size_t bytes = 0;
+        if (g_cfg.site_path == SitePath::Colocated && g_cfg.enabled) {
+            t_state.guard++; // a lock's init() may call pthread functions
+            bytes = measure_colocated_bytes();
+            t_state.guard--;
+        }
+        g_colocated_bytes.store(bytes, std::memory_order_relaxed);
+        g_colocated_measured.store(true, std::memory_order_release);
+    }
+    g_measure_lock.unlock();
+    return g_colocated_bytes.load(std::memory_order_relaxed);
+}
+
+// Regions that did not fit the storage and went to the heap (should be 0:
+// the storage is measured with the same layout).
+std::atomic<uint64_t> g_colocated_spills{0};
 
 void delete_lock(SoftwareMutex* impl) {
     impl->destroy();
@@ -861,16 +959,56 @@ ShimMutex* install_claim(pthread_mutex_t* m, uint32_t site) {
     return sm;
 }
 
+void write_direct_header(pthread_mutex_t* m, SoftwareMutex* impl, void* storage,
+                         size_t storage_bytes) {
+    DirectHeader* h = reinterpret_cast<DirectHeader*>(m);
+    h->impl = impl;
+    ::new (static_cast<void*>(&h->owner_plus1)) std::atomic<uint32_t>(0);
+    h->storage_bytes = (uint32_t)storage_bytes;
+    h->storage = storage;
+    __atomic_store_n(&h->magic, kDirectMagic, __ATOMIC_RELEASE);
+}
+
 // Site path direct: the lock, and {magic, lock*, owner} over `m`.
 bool install_direct(pthread_mutex_t* m, uint32_t site) {
     SoftwareMutex* impl = new_lock();
     if (impl == nullptr) return false;
-    DirectHeader* h = reinterpret_cast<DirectHeader*>(m);
-    h->impl = impl;
-    ::new (static_cast<void*>(&h->owner_plus1)) std::atomic<uint32_t>(0);
-    __atomic_store_n(&h->magic, kDirectMagic, __ATOMIC_RELEASE);
+    write_direct_header(m, impl, nullptr, 0);
     log_claim(m, site, SitePath::Direct);
     return true;
+}
+
+// Site path colocated: the lock built in `storage` (at least
+// colocated_bytes(), 8-byte aligned), and the direct header over `m`.
+bool install_colocated(pthread_mutex_t* m, uint32_t site, void* storage, size_t bytes) {
+    const MutexKind* kind = lock_kind();
+    if (kind == nullptr) return false;
+    memset(storage, 0, bytes); // as the heap's fresh pages, for every lock alike
+    LockStorageArena arena = LockStorageArena::place(storage, bytes);
+    void* object = arena.take(kind->size, colocated_object_align(kind));
+    if (object == nullptr) return false;
+    SoftwareMutex* impl = kind->place(object);
+    t_lock_storage = &arena;
+    impl->init(g_cfg.max_threads);
+    t_lock_storage = nullptr;
+    if (arena.spilled != 0) g_colocated_spills.fetch_add(arena.spilled, std::memory_order_relaxed);
+    write_direct_header(m, impl, storage, bytes);
+    log_claim(m, site, SitePath::Colocated);
+    return true;
+}
+
+// Destroy a direct or colocated claim's lock: a colocated one is destroyed in
+// place, and its regions, in the target's storage, are not freed.
+void destroy_direct_lock(DirectHeader* h) {
+    if (h->storage == nullptr) {
+        delete_lock(h->impl);
+        return;
+    }
+    LockStorageArena arena = LockStorageArena::place(h->storage, h->storage_bytes);
+    t_lock_storage = &arena;
+    h->impl->destroy();
+    h->impl->~SoftwareMutex();
+    t_lock_storage = nullptr;
 }
 
 // Site path inline: the lock built in `m` itself, after the magic.
@@ -894,7 +1032,7 @@ void release_site_claim(pthread_mutex_t* m, uint64_t magic) {
     __atomic_store_n(reinterpret_cast<uint64_t*>(m), 0, __ATOMIC_RELEASE);
     t_state.guard++;
     if (magic == kDirectMagic) {
-        delete_lock(reinterpret_cast<DirectHeader*>(m)->impl);
+        destroy_direct_lock(reinterpret_cast<DirectHeader*>(m));
     } else {
         inline_op(m, InlineOp::Destroy);
     }
@@ -993,13 +1131,24 @@ int shim_lock_acquire(ShimMutex* sm) {
     sm->impl->lock(me - 1);
     t_state.guard--;
     acquire_side_fence();
-    sm->owner_plus1.store(me, std::memory_order_relaxed);
+    // Release: ordered before this thread's next try's compare-and-swap
+    // (shim_trylock), so a thread that holds this mutex and tries another is
+    // seen as the owner here.
+    sm->owner_plus1.store(me, std::memory_order_release);
     sm->depth = 1;
     sm->acquisitions++;
     count_acquisition(sm, me, owner != 0);
     return 0;
 }
 
+// The owner word stands in for a native try (header comment, "Trylock
+// without a native try"): claim it with a compare-and-swap, not a plain read,
+// so two threads that each hold one mutex and try the other's cannot both see
+// it free and both wait in the lock. The swap that wins can still wait
+// briefly in lock(): a lock() caller may hold the lock without having written
+// its id yet (it then overwrites ours, so ours is written again). Until
+// 2026-12-01 this read the owner with a plain load; see LOCK_PERFORMANCE_PLAN.md,
+// "The wrapper's try can deadlock two nested holders".
 int shim_trylock(ShimMutex* sm) {
     uint32_t me = my_tid() + 1;
     uint32_t cur = sm->owner_plus1.load(std::memory_order_relaxed);
@@ -1007,18 +1156,17 @@ int shim_trylock(ShimMutex* sm) {
         sm->depth++;
         return 0;
     }
-    if (cur != 0) {
+    if (cur != 0 || !sm->owner_plus1.compare_exchange_strong(cur, me, std::memory_order_seq_cst,
+                                                             std::memory_order_relaxed)) {
         g_slots[me - 1].trylock_busy++;
         g_slots[me - 1].site_trylock_busy[sm->site]++;
         return EBUSY;
     }
-    // Observed free: acquire. Under a race this can block briefly — the
-    // SoftwareMutex interface has no native trylock (documented caveat).
     t_state.guard++;
     sm->impl->lock(me - 1);
     t_state.guard--;
     acquire_side_fence();
-    sm->owner_plus1.store(me, std::memory_order_relaxed);
+    sm->owner_plus1.store(me, std::memory_order_release);
     sm->depth = 1;
     sm->acquisitions++;
     count_acquisition(sm, me, false);
@@ -1093,7 +1241,8 @@ inline int direct_acquire(DirectHeader* h) {
 // swap orders this thread's earlier owner store before its read, so at least
 // one of them sees the other and backs off. A swap that wins can still wait
 // briefly in lock(): a lock() caller may hold the lock and not yet have
-// written its id, and then overwrites ours, so we write it again.
+// written its id, and then overwrites ours, so we write it again. (The
+// wrapper's shim_trylock does the same since 2026-12-01.)
 inline int direct_try(DirectHeader* h) {
     uint32_t me = my_tid() + 1;
     if (h->owner_plus1.load(std::memory_order_relaxed) != 0) return EBUSY;
@@ -1161,21 +1310,29 @@ bool filter_claimable(pthread_mutex_t* m, const void* caller) {
 // use, and loading a database registers millions of them from several
 // threads. A mutex initialized process-shared, robust or priority-protocol
 // is not claimed (as on first use); one initialized recursive or errorcheck
-// goes through the wrapper, the only path that emulates those types.
-int register_mutex(pthread_mutex_t* m, const char* site) {
+// goes through the wrapper, the only path that emulates those types. On the
+// colocated path, a mutex registered without storage (or with too little, or
+// misaligned) goes direct.
+int register_mutex(pthread_mutex_t* m, const char* site, void* storage, size_t bytes) {
     if (((uintptr_t)m & 7) != 0 || t_state.guard != 0 || !shim_active()) return 0;
     uint64_t magic = header_magic(m);
     if (magic == kClaimMagic || is_site_claim(magic)) return 0; // already claimed
     if (g_ignore_set.find(m) != nullptr) return 0;
     SitePath path = g_cfg.site_path;
     if (t_state.nonplain_init == m) path = SitePath::Wrapper;
+    if (path == SitePath::Colocated &&
+        (storage == nullptr || ((uintptr_t)storage & (kStorageAlign - 1)) != 0 ||
+         bytes == 0 || bytes < colocated_bytes())) {
+        path = SitePath::Direct;
+    }
     t_state.guard++;
     uint32_t index = site_index(site);
     bool claimed = false;
     switch (path) {
-        case SitePath::Inline: claimed = install_inline(m, index); break;
-        case SitePath::Direct: claimed = install_direct(m, index); break;
-        default:               claimed = install_claim(m, index) != nullptr; break;
+        case SitePath::Inline:    claimed = install_inline(m, index); break;
+        case SitePath::Direct:    claimed = install_direct(m, index); break;
+        case SitePath::Colocated: claimed = install_colocated(m, index, storage, bytes); break;
+        default:                  claimed = install_claim(m, index) != nullptr; break;
     }
     if (claimed) count_claim(index, path, true);
     t_state.guard--;
@@ -1310,8 +1467,8 @@ int hook_cond_wait_common(pthread_cond_t* c, pthread_mutex_t* m,
         // Its glibc bytes are gone and the paths keep no shadow mutex; a
         // silent fallback would wait on garbage.
         shim_fatal("pthread_cond_wait on a mutex registered through site path "
-                   "direct or inline; a registered site must be a plain mutex "
-                   "(run it with MUTEX_SHIM_SITE_PATH=wrapper)");
+                   "direct, inline or colocated; a registered site must be a "
+                   "plain mutex (run it with MUTEX_SHIM_SITE_PATH=wrapper)");
     }
     ShimMutex* sm = lookup(m);
     if (sm == nullptr) {
@@ -1342,7 +1499,7 @@ int hook_cond_wait_common(pthread_cond_t* c, pthread_mutex_t* m,
     sm->impl->lock(me - 1);
     t_state.guard--;
     acquire_side_fence();
-    sm->owner_plus1.store(me, std::memory_order_relaxed);
+    sm->owner_plus1.store(me, std::memory_order_release); // see shim_lock_acquire
     sm->depth = saved_depth;
     sm->acquisitions++;
     count_acquisition(sm, me, false);
@@ -1472,8 +1629,10 @@ void shim_init() {
         if (strcmp(sp, "inline") == 0) path = SitePath::Inline;
         else if (strcmp(sp, "direct") == 0) path = SitePath::Direct;
         else if (strcmp(sp, "wrapper") == 0) path = SitePath::Wrapper;
-        else if (strcmp(sp, "auto") != 0) {
-            shim_fatal("MUTEX_SHIM_SITE_PATH must be auto, inline, direct or wrapper");
+        else if (strcmp(sp, "colocated") == 0) path = SitePath::Colocated;
+        else if (strcmp(sp, "auto") == 0) path = SitePath::Auto;
+        else {
+            shim_fatal("MUTEX_SHIM_SITE_PATH must be auto, inline, direct, colocated or wrapper");
         }
     }
     if (g_cfg.enabled) {
@@ -1598,6 +1757,9 @@ void shim_fini() {
                      "registered_inline=%llu\n"
                      "registered_direct=%llu\n"
                      "registered_wrapper=%llu\n"
+                     "registered_colocated=%llu\n"
+                     "colocated_bytes=%llu\n"
+                     "colocated_spills=%llu\n"
                      "ignored_mutexes=%llu\n"
                      "shim_acquisitions=%llu\n"
                      "cond_waits=%llu\n"
@@ -1619,6 +1781,11 @@ void shim_fini() {
                      (unsigned long long)path_claimed[(int)SitePath::Inline],
                      (unsigned long long)path_claimed[(int)SitePath::Direct],
                      (unsigned long long)path_claimed[(int)SitePath::Wrapper],
+                     (unsigned long long)path_claimed[(int)SitePath::Colocated],
+                     (unsigned long long)(g_colocated_measured.load(std::memory_order_acquire)
+                                              ? g_colocated_bytes.load(std::memory_order_relaxed)
+                                              : 0),
+                     (unsigned long long)g_colocated_spills.load(std::memory_order_relaxed),
                      (unsigned long long)g_ignored.load(std::memory_order_relaxed),
                      (unsigned long long)acq,
                      (unsigned long long)cwaits,
@@ -1661,7 +1828,30 @@ void shim_fini() {
 // claimed, 0 if it stays a real pthread mutex (shim inert, or claims off).
 extern "C" __attribute__((visibility("default")))
 int mutex_shim_register(pthread_mutex_t* m, const char* site) {
-    return register_mutex(m, site);
+    return register_mutex(m, site, nullptr, 0);
+}
+
+// Site path colocated (header comment): the bytes of storage, 8-byte aligned,
+// the target should allocate next to each mutex of `site` and pass to
+// mutex_shim_register_at() for the shim to build that mutex's lock in; 0
+// when the shim builds its locks itself (any other path, or inert), and then
+// the target should allocate nothing extra. The same for every call of a run.
+extern "C" __attribute__((visibility("default")))
+size_t mutex_shim_site_storage(const char* site) {
+    (void)site; // every site gets the same lock
+    if (!g_cfg.ready.load(std::memory_order_acquire) || !g_cfg.enabled ||
+        g_cfg.site_path != SitePath::Colocated) {
+        return 0;
+    }
+    return colocated_bytes();
+}
+
+// mutex_shim_register() with the storage mutex_shim_site_storage() asked for.
+// The storage belongs to the target and must outlive the mutex; the shim
+// never frees it. Without enough storage the mutex is claimed as direct.
+extern "C" __attribute__((visibility("default")))
+int mutex_shim_register_at(pthread_mutex_t* m, const char* site, void* storage, size_t bytes) {
+    return register_mutex(m, site, storage, bytes);
 }
 
 #ifdef __APPLE__

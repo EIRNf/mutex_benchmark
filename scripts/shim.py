@@ -21,10 +21,12 @@ run recorded since 2026-11-28:
   B+-tree node, and the B+-tree holds two node latches at once;
 - since 2026-12-01, each registered mutex reaches its lock through a site
   path (``MUTEX_SHIM_SITE_PATH``, the shim's header comment): ``inline`` (the
-  lock built in the mutex itself), ``direct`` (the mutex points to the lock)
-  or ``wrapper`` (every earlier run: mutex -> ShimMutex -> lock). A lock name
-  in the selection may name one, ``exp_spin@wrapper``; a bare name takes
-  ``auto``, inline where the lock fits and direct otherwise.
+  lock built in the mutex itself), ``direct`` (the mutex points to the lock),
+  ``colocated`` (the lock built in storage Tigon allocates after each record's
+  metadata; patch 0004) or ``wrapper`` (every earlier run: mutex -> ShimMutex
+  -> lock). A lock name in the selection may name one, ``exp_spin@wrapper``; a
+  bare name takes ``auto``: inline where the lock fits, direct otherwise (the
+  user, 2026-12-01: a lock small enough to be inline is injected inline).
 """
 
 from __future__ import annotations
@@ -46,7 +48,8 @@ EXTRA_THREADS = 2
 # pthread_mutex_t (inline_kind_for in preload/pthread_lock_shim.cpp; keep the
 # two in step). On glibc x86-64 the mutex leaves 32 bytes after the shim's
 # header: these three fit and allocate nothing in init().
-SITE_PATHS = ("auto", "inline", "direct", "wrapper")
+SITE_PATHS = ("auto", "inline", "direct", "colocated", "wrapper")
+DEFAULT_SITE_PATH = "auto"
 INLINE_LOCKS = frozenset({"spin", "hard_spin", "exp_spin"})
 SITE_PATH_SEPARATOR = "@"
 
@@ -64,13 +67,18 @@ def base_lock(name: str) -> str:
 
 def site_path(name: str) -> str:
     """The site path a selection entry asks the shim for (``auto`` when it names none)."""
-    return split_lock(name)[1] or "auto"
+    return split_lock(name)[1] or DEFAULT_SITE_PATH
 
 
 def resolved_site_path(name: str) -> str:
-    """The path the shim takes for this entry: what ``auto`` becomes, or the one named."""
+    """The path the shim takes for this entry: what ``auto`` becomes, or the one named.
+
+    ``colocated`` is what the record latches take when Tigon allocates the
+    storage (patch 0004); the shim's other mutexes, without storage, go direct.
+    """
     base, path = split_lock(name)
-    if path in (None, "auto"):
+    path = path or DEFAULT_SITE_PATH
+    if path == "auto":
         return "inline" if base in INLINE_LOCKS else "direct"
     return path
 

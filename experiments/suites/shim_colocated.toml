@@ -1,0 +1,127 @@
+# Step C of the injection-cost work (LOCK_PERFORMANCE_PLAN.md, "Injection
+# cost"): what co-locating each injected lock with the record it guards buys.
+#
+#   python -m scripts suite experiments/suites/shim_colocated.toml --list
+#   python -m scripts suite experiments/suites/shim_colocated.toml -o seconds=2 -o repetitions=1   # screen, ~40 min
+#   python -m scripts suite experiments/suites/shim_colocated.toml
+#   python -m scripts suite --resume data/suites/<timestamp>-shim_colocated
+#
+# 7 runs (4 workloads on CXL, 3 on DRAM), 13 lock entries, threads 4, 18, 32,
+# 46 on CXL (NewOrder to 32), 4 on DRAM; 3 repetitions of 3 s: about 2 h,
+# most of it Tigon loading its database before each point.
+#
+# BEFORE RUNNING, on the host:
+#   - Tigon must be rebuilt: the suite's build step runs
+#     apps/tigon_db_bench/build.sh, which applies patches/0004 (Tigon gives
+#     each record latch storage for its lock). A Tigon without it never
+#     offers storage, every latch goes direct, and the run warns
+#     ("no latch was co-located").
+#   - Free memory on both nodes (`numactl --hardware`): during the
+#     2026-12-02 shim_paths screen node 0 had 0.1-2.3 GB free (other
+#     tenants) and node 1 fell from 53 to 27 GB. mcs and bakery need about
+#     3 KB per record at 46 threads, so the DRAM runs stop at 4 threads and
+#     NewOrder (which inserts records all the time) at 32.
+#
+# ── The comparison ───────────────────────────────────────────────────────────
+# Since 2026-12-01 the shim reaches an injected lock directly (the mutex
+# holds {magic, lock*, owner}), and for spin, hard_spin and exp_spin can build
+# it in the mutex itself (inline). The shim_paths screen measured, on CXL
+# ycsb-uniform: inline = tigon_baseline, direct 0.89 of it, and for ticket
+# another 130-245 ns per acquisition beyond direct spin: the lock's own memory,
+# allocated apart from the record. Here, with patch 0004, Tigon allocates each
+# record's TwoPL metadata (latch, 2PL word) with room after it, sized by the
+# shim (mutex_shim_site_storage), and the shim builds the lock there: the lock
+# object right after the 2PL word, in the latch's cache line, then each
+# region its init() allocates (ticket's two counters; mcs's per-thread queue
+# nodes and tail; bakery's per-thread entries).
+#
+#   <lock>            the default (auto): direct for these four locks, the
+#                     lock and its regions on the heap; exp_spin, which fits
+#                     in the mutex, inline: the floor, no dependent load.
+#   <lock>@direct     exp_spin through the direct path, for comparison.
+#   <lock>@colocated  the same lock, built after the record's metadata.
+#
+# Expected: colocated close to inline for exp_spin (one more load, in the same
+# line, and the direct path's owner compare-and-swap) and a clear gain for
+# ticket and system, whose whole state then sits in the record's first two
+# lines. For mcs and bakery, little or nothing: an acquisition still touches a
+# line per thread (mcs: its own queue node and the tail, which follows all the
+# nodes; bakery: every thread's entry), wherever they are, and each record's
+# metadata grows from 64 bytes to about 3 KB at 46 threads. This suite is the
+# test of that.
+#
+# Only the latch site: the B+-tree's node mutexes are few, stay cached, and
+# showed no effect of the path (shim_paths screen); its nodes are page-sized,
+# so they are not given storage. The latch site's other mutexes (HashMap
+# stripes) register without storage and go direct.
+#
+# ── What each point records ─────────────────────────────────────────────────
+# tigon_stats.csv: commits, aborts and latch contention as in shim_paths, and
+# shim_registered_colocated (latches built in Tigon's storage; 0 means Tigon
+# was built without patch 0004) and shim_colocated_bytes (the storage each
+# took: the lock object and its regions).
+#
+# ── What to send back ───────────────────────────────────────────────────────
+# The suite folder (data/suites/<timestamp>-shim_colocated), or at least
+# suite.json, suite.log and each run's run.json and tigon_stats.csv.
+
+name = "shim_colocated"
+
+[defaults]
+capture     = "throughput"
+seconds     = 3
+repetitions = 3
+sweep       = { var = "threads", start = 4, stop = 46, step = 14 }   # 4, 18, 32, 46
+locks       = { include = [
+    "tigon_baseline", "uninjected",
+    "exp_spin", "exp_spin@direct", "exp_spin@colocated",
+    "ticket", "ticket@colocated",
+    "system", "system@colocated",
+    "mcs", "mcs@colocated",
+    "bakery", "bakery@colocated",
+] }
+plot        = { layout = "faceted", speedup = "tigon_baseline" }
+
+[[environments]]
+name   = "dram"
+memory = { placement = "process", node = 0 }
+
+[[environments]]
+name   = "cxl"
+memory = { placement = "process", node = 1 }   # this host's CXL node
+
+# ── Workloads ────────────────────────────────────────────────────────────────
+# As in shim_paths.toml, at the latch site only.
+
+# 1. YCSB uniform: the pure cost of an acquisition, most records cold. The
+#    main result.
+[[experiments]]
+name  = "ycsb-uniform"
+bench = "tigon_ycsb"
+tigon = { query = "rmw", zipf = 0.0, partition_ratio = "threads", keys = 50000, sites = ["latch"] }
+sweep_max = { dram = 4 }
+
+# 2. YCSB hot records: handoff under contention, and the abort rate a slower
+#    latch drives up (TwoPL is NO_WAIT).
+[[experiments]]
+name  = "ycsb-hot"
+bench = "tigon_ycsb"
+tigon = { query = "rmw", zipf = 0.99, read_write_ratio = 50, partition_ratio = "quarter", sites = ["latch"] }
+sweep_max = { dram = 4 }
+
+# 3. TPC-C Payment: the hottest single latch (the warehouse's).
+[[experiments]]
+name  = "tpcc-payment"
+bench = "tigon_tpcc"
+tigon = { query = "payment", partition_ratio = "quarter", sites = ["latch"] }
+sweep_max = { dram = 4 }
+
+# 4. TPC-C NewOrder: every commit inserts about 11 latched rows, so each
+#    insert builds a lock in its new record's storage inside the measured
+#    window. CXL only, and to 32 threads (memory, see above).
+[[experiments]]
+name  = "tpcc-neworder"
+bench = "tigon_tpcc"
+tigon = { query = "neworder", partition_ratio = "quarter", sites = ["latch"] }
+environments = ["cxl"]
+sweep_max = { cxl = 32 }

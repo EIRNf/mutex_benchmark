@@ -178,7 +178,8 @@ CSV_COLUMNS = [
     "lock", "threads", "rep", "commits_per_s", "aborts_per_s", "abort_lock_per_s", "abort_no_retry_per_s",
     "abort_read_validation_per_s", "abort_rate", "latch_acquisitions", "latch_contended", "latch_contended_share",
     "btree_write_locks", "btree_lock_waits", "btree_upgrade_failures", "btree_restarts",
-    "shim_latch_found_held", "shim_btree_found_held", "shim_site_path", "shim_max_rss_kb", "file",
+    "shim_latch_found_held", "shim_btree_found_held", "shim_site_path", "shim_max_rss_kb",
+    "shim_registered_colocated", "shim_colocated_bytes", "file",
 ]
 
 
@@ -215,6 +216,10 @@ def write_csv(file_name: str, tigon: dict, shim: dict) -> None:
             # and the process's peak resident memory, locks included.
             "shim_site_path": shim_point.get("site_path", ""),
             "shim_max_rss_kb": shim_point.get("max_rss_kb", ""),
+            # Site path colocated: the latches whose lock Tigon gave storage
+            # for, and the bytes it gave each (the lock object and its regions).
+            "shim_registered_colocated": shim_point.get("registered_colocated", ""),
+            "shim_colocated_bytes": shim_point.get("colocated_bytes", ""),
             "file": point,
         })
     with open(file_name, "w", encoding="utf-8", newline="") as handle:
