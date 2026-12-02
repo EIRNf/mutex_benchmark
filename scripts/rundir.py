@@ -76,6 +76,14 @@ def git_info(path: str = ".") -> dict | None:
     }
 
 
+def _read_text(path: str) -> str | None:
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return handle.read().strip()
+    except OSError:
+        return None
+
+
 def host_info() -> dict:
     info = {
         "hostname": socket.gethostname(),
@@ -84,6 +92,20 @@ def host_info() -> dict:
     }
     if shutil.which("numactl"):
         info["numactl_hardware"] = _capture(["numactl", "--hardware"])
+    # What makes timings drift (Linux; absent elsewhere): other load when the
+    # run started, the CPU frequency governor, turbo/boost, SMT.
+    loadavg = _read_text("/proc/loadavg")
+    if loadavg is not None:
+        info["loadavg"] = loadavg
+    for key, path in (
+        ("cpu_governor", "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"),
+        ("cpu_boost", "/sys/devices/system/cpu/cpufreq/boost"),
+        ("intel_no_turbo", "/sys/devices/system/cpu/intel_pstate/no_turbo"),
+        ("smt_active", "/sys/devices/system/cpu/smt/active"),
+    ):
+        value = _read_text(path)
+        if value is not None:
+            info[key] = value
     return info
 
 
@@ -92,7 +114,7 @@ def expected_data_files(run) -> list[str]:
     paths = []
     for rep in range(run.n_program_iterations):
         if run.iter:
-            for value in range(*run.iter_range):
+            for value in run.iter_values:
                 for mutex_name in run.mutex_names:
                     paths.append(get_data_file_name(
                         run, mutex_name, rep, **{run.iter_variable_name: value}
@@ -299,11 +321,14 @@ class RunRecord:
 
 
 def _warn_uncolocated(stats: dict) -> None:
-    """Flag points that asked for site path colocated but co-located nothing:
-    a Tigon built without patch 0004 never offers the shim storage, and every
-    latch then quietly goes direct."""
+    """Flag points that took site path colocated, with the latch site on, but
+    co-located nothing: a Tigon built without patch 0004 never offers the shim
+    storage, and every latch then quietly goes direct. (A B+-tree-only run
+    co-locates nothing by design: node mutexes get no storage.)"""
     for point, values in sorted(stats.items()):
-        if values.get("site_path") == "colocated" and not values.get("registered_colocated"):
+        latch_claimed = values.get("sites", {}).get("latch", {}).get("claimed", 0)
+        if (values.get("site_path") == "colocated" and latch_claimed
+                and not values.get("registered_colocated")):
             logger.warning("%s: site path colocated, but no latch was co-located (is Tigon built "
                            "with apps/tigon_db_bench/patches/0004?); its latches went direct", point)
 

@@ -539,7 +539,7 @@ def run_experiment_iter_single_threaded(run):
     timeout = _bench_timeout(run)
     tally = _PointTally()
     for i in range(run.n_program_iterations):
-        for iter_variable_value in range(*run.iter_range):
+        for iter_variable_value in run.iter_values:
             # iter_kwargs names the sweep variable only (used for file names).
             # cmd_kwargs additionally includes rusage for the C++ argv.
             iter_kwargs = {run.iter_variable_name: iter_variable_value}

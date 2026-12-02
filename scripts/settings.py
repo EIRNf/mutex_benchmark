@@ -24,6 +24,7 @@ from .config import (
     RunPaths,
     resolve_lock_names,
     run_work_tag,
+    sweep_values,
     tigon_warmup_seconds,
     with_run_defaults,
 )
@@ -51,7 +52,8 @@ class RunSettings:
     thread_level: bool
     iter: bool                      # has a sweep
     iter_variable_name: str | None  # the swept variable, None without a sweep
-    iter_range: list[int] | None    # [start, stop + 1, step]
+    iter_range: list[int] | None    # [start, stop + 1, step]; [first, last + 1, 0] for explicit values
+    iter_values: list[int] | None   # every value the sweep runs, in order
 
     data_folder: str
     figs_folder: str
@@ -110,6 +112,14 @@ class RunSettings:
     skip_build: bool                # reuse build_dir as is (still verified)
 
     log: int                        # console log level
+
+
+def _iter_range(sweep) -> list[int]:
+    """[start, stop + 1, step]; for explicit values, [first, last + 1, 0]."""
+    if sweep.values is not None:
+        values = sweep_values(sweep)
+        return [values[0], values[-1] + 1, 0]
+    return [sweep.start, sweep.stop + 1, sweep.step]
 
 
 def resolve_run(cfg: ExperimentConfig, paths: RunPaths | None = None, *,
@@ -178,7 +188,8 @@ def resolve_run(cfg: ExperimentConfig, paths: RunPaths | None = None, *,
         thread_level=cfg.capture in ("throughput", "rusage"),
         iter=cfg.sweep is not None,
         iter_variable_name=cfg.sweep.var if cfg.sweep else None,
-        iter_range=[cfg.sweep.start, cfg.sweep.stop + 1, cfg.sweep.step] if cfg.sweep else None,
+        iter_range=_iter_range(cfg.sweep) if cfg.sweep else None,
+        iter_values=sweep_values(cfg.sweep) if cfg.sweep else None,
         data_folder=paths.data,
         figs_folder=paths.plots,
         logs_folder=paths.logs,

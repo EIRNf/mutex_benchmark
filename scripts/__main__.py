@@ -5,6 +5,7 @@
     python -m scripts suite SUITE.toml [-o KEY=VALUE ...] [--list] [--only GLOB ...]
     python -m scripts suite --resume SUITE_DIR
     python -m scripts compare SUITE_DIR [--by environment|experiment] [--baseline NAME]
+    python -m scripts characterize SUITE_DIR [--only GLOB ...] [--clusters N]
     python -m scripts inventory [--build DIR ...] [--no-build] [--table-only]
 
 ``run`` executes one experiment into a new run folder (default
@@ -24,6 +25,11 @@ suite that stopped part way.
 ``compare`` plots a suite's runs against each other (see scripts/compare.py):
 each experiment across environments, or the experiments within each
 environment, into SUITE_DIR/compare/.
+
+``characterize`` profiles every lock of a max-benchmark suite (see
+scripts/characterize.py): per-lock costs, scaling and fairness, behaviour
+groups from the data, and the best lock of each family, into
+SUITE_DIR/characterize/.
 
 ``inventory`` writes inventory/LOCK_INVENTORY.md: what each registered lock
 is (class, atomics and wait calls in its compiled lock()/unlock(), memory,
@@ -170,6 +176,27 @@ def _build_parser():
     )
     compare.add_argument("--out", metavar="DIR", help="output folder (default: SUITE_DIR/compare)")
 
+    characterize = commands.add_parser(
+        "characterize",
+        help="profile every lock of a max-benchmark suite and propose a champion per family",
+        description="Profile every lock of a max throughput suite (environments x workloads, each "
+                    "a thread sweep): costs, scaling, fairness, behaviour groups and the best lock "
+                    "of each family. Writes CSVs, figures and summary.md to SUITE_DIR/characterize/.",
+    )
+    characterize.add_argument("suite_dir", help="suite folder (data/suites/<timestamp>-<name>)")
+    characterize.add_argument(
+        "--only",
+        action="append",
+        default=[],
+        metavar="GLOB",
+        help="use only runs whose key, experiment or environment matches; repeatable",
+    )
+    characterize.add_argument(
+        "--clusters", type=int, metavar="N",
+        help="number of behaviour groups (default: the number of families present)",
+    )
+    characterize.add_argument("--out", metavar="DIR", help="output folder (default: SUITE_DIR/characterize)")
+
     inventory = commands.add_parser(
         "inventory",
         help="describe every registered lock (inventory/LOCK_INVENTORY.md)",
@@ -311,6 +338,27 @@ def _compare(parser, ns):
     return 0
 
 
+def _characterize(parser, ns):
+    suite_dir = os.path.abspath(ns.suite_dir)
+    out_dir = os.path.abspath(ns.out) if ns.out else None
+    setup()
+    from .characterize import characterize_suite  # imports the plotting stack
+    try:
+        result = characterize_suite(suite_dir, only=ns.only, out_dir=out_dir, clusters=ns.clusters)
+    except ConfigError as exc:
+        parser.error(str(exc))
+    for note in result.notes:
+        print(f"note: {note}", file=sys.stderr)
+    locks = result.profiles["lock"].nunique() if not result.profiles.empty else 0
+    print(f"Characterized {locks} locks over {len(result.regimes)} regime(s).")
+    if not result.families.empty:
+        print("Best lock per family: " + ", ".join(
+            f"{row.family}={row.champion}" for row in result.families.itertuples()))
+    for path in result.written:
+        print(f"  {path}")
+    return 0
+
+
 def _inventory(parser, ns):
     builds = [] if ns.table_only else [os.path.abspath(b) for b in (ns.build or ["build"])]
     setup()
@@ -336,6 +384,8 @@ def main(argv=None):
         return _suite(parser, ns)
     if ns.command == "compare":
         return _compare(parser, ns)
+    if ns.command == "characterize":
+        return _characterize(parser, ns)
     if ns.command == "inventory":
         return _inventory(parser, ns)
     parser.error(f"unknown command {ns.command!r}")  # pragma: no cover

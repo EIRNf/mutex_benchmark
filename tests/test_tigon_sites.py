@@ -129,8 +129,9 @@ class SitePathTests(unittest.TestCase):
         self.assertEqual(shim.resolved_site_path("exp_spin"), "inline")
         self.assertEqual(shim.resolved_site_path("exp_spin@direct"), "direct")
         self.assertEqual(shim.resolved_site_path("spin@auto"), "inline")
-        self.assertEqual(shim.resolved_site_path("ticket@auto"), "direct")
-        self.assertEqual(shim.resolved_site_path("ticket"), "direct")
+        self.assertEqual(shim.resolved_site_path("ticket@auto"), "colocated")
+        self.assertEqual(shim.resolved_site_path("ticket"), "colocated")
+        self.assertEqual(shim.resolved_site_path("ticket@direct"), "direct")
         self.assertEqual(shim.resolved_site_path("exp_spin@inline"), "inline")
         self.assertEqual(shim.resolved_site_path("mcs@colocated"), "colocated")
         self.assertEqual(shim.resolved_site_path("bakery@wrapper"), "wrapper")
@@ -227,7 +228,7 @@ class StatsTests(unittest.TestCase):
         self.assertEqual(injection["locks"]["ticket"]["fence_check"]["result"], "passed")
         self.assertEqual(injection["locks"]["uninjected"], {"injected": False, "sites": ["latch", "btree"]})
         self.assertEqual(injection["locks"]["ticket"]["site_path"], "auto")
-        self.assertEqual(injection["locks"]["ticket"]["site_path_taken"], "direct")
+        self.assertEqual(injection["locks"]["ticket"]["site_path_taken"], "colocated")
         point = data["shim_stats"][os.path.basename(data_file)]
         self.assertEqual(point["sites"]["btree"]["claimed"], 973)
         tigon = data["tigon_stats"][os.path.basename(data_file)]
@@ -375,7 +376,7 @@ class SuiteTests(unittest.TestCase):
             self.assertTrue({"tigon_baseline", "uninjected", "spin", "spin@direct", "spin@wrapper",
                              "exp_spin", "exp_spin@direct", "exp_spin@wrapper"} <= set(locks))
             for lock in ("ticket", "mcs", "bakery", "system"):
-                self.assertIn(lock, locks)
+                self.assertIn(f"{lock}@direct", locks)
                 self.assertIn(f"{lock}@wrapper", locks)
             self.assertEqual(run.cfg.plot.speedup, "tigon_baseline")
 
@@ -390,7 +391,7 @@ class SuiteTests(unittest.TestCase):
             self.assertTrue({"tigon_baseline", "uninjected", "exp_spin", "exp_spin@direct",
                              "exp_spin@colocated"} <= set(locks))
             for lock in ("ticket", "mcs", "bakery", "system"):
-                self.assertIn(lock, locks)
+                self.assertIn(f"{lock}@direct", locks)
                 self.assertIn(f"{lock}@colocated", locks)
             self.assertEqual(run.cfg.tigon.sites, ["latch"])
             self.assertEqual(run.cfg.plot.speedup, "tigon_baseline")

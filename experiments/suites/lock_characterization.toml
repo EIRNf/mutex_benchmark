@@ -1,0 +1,132 @@
+# Every lock on the max benchmark, on the CXL host: Stage A of
+# LOCK_PERFORMANCE_PLAN.md Phase 6, and the data for Phase 7's per-lock
+# profiles, behaviour groups and an updated champions set (one lock per
+# family). Analyse with `python -m scripts characterize <suite folder>`.
+#
+#   python -m scripts suite experiments/suites/lock_characterization.toml --list
+#   python -m scripts suite experiments/suites/lock_characterization.toml -o seconds=1 -o repetitions=1 -o sweep.stop=24   # screen, ~1.5 h
+#   python -m scripts suite experiments/suites/lock_characterization.toml --only dram                                    # ~7.5 h
+#   python -m scripts suite experiments/suites/lock_characterization.toml --only cxl                                     # ~7.5 h
+#   python -m scripts suite --resume data/suites/<timestamp>-lock_characterization
+#   python -m scripts characterize data/suites/<timestamp>-lock_characterization
+#
+# BEFORE RUNNING, on the host (threadripper: one socket, 24 cores / 48 CPUs on
+# node 0, the CXL expander is node 1 with memory and no CPUs):
+#   - Quiet the machine: `uptime` and `top` (other tenants' work skews every
+#     point; the 2026-11-30 notes found Copilot's tgrep using GBs and CPU).
+#     Run in tmux.
+#   - Fix the clock if you can (the host ran governor powersave with boost
+#     on, 2026-11-30): `sudo cpupower frequency-set -g performance` and
+#     `echo 0 | sudo tee /sys/devices/system/cpu/cpufreq/boost`; restore both
+#     afterwards. Each run.json records the governor, boost and load average.
+#   - The suite builds build/ (DRAM) and build-hardware_cxl/ (the cxl
+#     environment needs -Dhardware_cxl and libnuma-dev). The max benchmark
+#     needs little memory, so node 0's low free memory does not matter here.
+#
+# ── What it measures ────────────────────────────────────────────────────────
+# Each point runs N threads that take and release one lock for 3 s (after a
+# 0.5 s warmup), each thread pinned compactly: one per physical core first
+# (1-24), then the SMT siblings (25-48), then wrapping around (72 = 1.5x the
+# CPUs, oversubscribed). The critical section is fence-free, so a lock must
+# order its own handoff; the benchmark checks mutual exclusion on every run.
+# Per-thread counts give throughput and fairness (Jain's index, the slowest
+# thread's share, how often a thread reacquired the lock it just released).
+#
+# Three workloads, the contention levels of the plan's Stage A:
+#   roof       no work: back-to-back acquisitions, the pure handoff cost.
+#   contended  200 ns critical section, 1 us (mean) between acquisitions:
+#              saturates at about 6 threads.
+#   light      200 ns critical section, 10 us between acquisitions: mostly
+#              uncontended until ~50 threads, closest to a database latch.
+#
+# Two environments: the lock's memory in DRAM (the whole process bound to
+# node 0) or on the CXL node (placement = locks: only what a lock allocates,
+# its object and regions, is bound to node 1; threads, stacks and the
+# benchmark stay in DRAM), so the second isolates what CXL does to each lock.
+#
+# Locks are interleaved within each repetition and thread count, so slow
+# drift (thermal, other tenants) spreads over all of them; `ticket` is the
+# drift reference the plan asks for.
+#
+# ── Which locks ─────────────────────────────────────────────────────────────
+# All 93 registered locks (inventory/catalog.toml) but 10:
+#   controls     null (no exclusion: fails the check by design), broken
+#                (sleeps 1 s per failed attempt), unfenced_ticket (a fence
+#                test, not a lock)
+#   aliases      bakery_nonatomic (= bakery), dijkstra_nonatomic (= dijkstra),
+#                lw_bitonic_cas (= seq_bitonic_cas's class),
+#                lw_bitonic_bakery (= wf_bitonic_bakery's class)
+#   on request   boost, nsync (need their libraries), umwait (Intel WAITPKG;
+#                not on this AMD CPU)
+# A test (tests/test_characterize.py) checks that this list plus those 10 is
+# every catalog lock, so a new lock cannot be missed silently.
+# hbo, lw_periodic_bl and threadlocal_ticket each hung in at least one arm64
+# run (inventory/fence_check.toml); a hang costs its point a 50 s timeout and
+# is recorded with its reason, which is part of the characterization.
+#
+# ── What to send back ───────────────────────────────────────────────────────
+# The suite folder (data/suites/<timestamp>-lock_characterization), or at
+# least suite.json, suite.log and each run's run.json, config.toml and raw/.
+
+name = "lock_characterization"
+
+[defaults]
+bench       = "max"
+capture     = "throughput"
+seconds     = 3
+repetitions = 3
+sweep       = { var = "threads", values = [1, 2, 4, 8, 12, 16, 24, 32, 48, 72] }
+workload    = { warmup = 0.5, pin = "compact", cs_fence = false }
+plot        = { layout = "faceted" }
+locks       = { include = [
+    # system (OS) locks
+    "system", "cpp_std",
+    # spinlocks
+    "spin", "hard_spin", "exp_spin", "cxl_fast_exp", "wait_spin",
+    # ticket locks
+    "ticket", "ring_ticket", "threadlocal_ticket",
+    # queue locks
+    "mcs", "mcs_nca", "mcs_sleeper", "mcs_malloc", "clh", "hopscotch", "hopscotch_nca", "elevator",
+    # hierarchical and cohort locks
+    "hclh", "hmcs", "cohortMCS", "cohortTAS", "cohortTicket", "cohortPTicket", "hbo",
+    # read/write ("software") algorithms
+    "bakery", "boulangerie", "burns_lamport", "dijkstra", "dijkstra_nonatomic_sleeper",
+    "knuth", "knuth_sleeper", "lamport", "lamport_sleeper", "peterson", "szymanski",
+    "yang", "yang_sleeper",
+    # designated-waker elevators
+    "linear_cas_elevator", "linear_bl_elevator", "linear_lamport_elevator",
+    "linear_cas_elevator_nca", "linear_bl_elevator_nca", "linear_lamport_elevator_nca",
+    "tree_cas_elevator", "tree_bl_elevator", "tree_lamport_elevator",
+    "tree_cas_elevator_nca", "tree_bl_elevator_nca", "tree_lamport_elevator_nca",
+    "net_elevator",
+    # counting-network base locks
+    "bitonic_cas", "bitonic_bl", "bitonic_lamport", "bitonic_bakery", "bitonic_elevator",
+    "periodic_cas", "periodic_bl", "periodic_lamport", "periodic_bakery", "periodic_elevator",
+    # linearizable counting locks (the new designs)
+    "seq_bitonic_cas", "seq_periodic_cas",
+    "lw_bitonic_bl", "lw_bitonic_lamport",
+    "lw_periodic_cas", "lw_periodic_bl", "lw_periodic_lamport", "lw_periodic_bakery",
+    "wf_bitonic_cas", "wf_bitonic_bl", "wf_bitonic_lamport", "wf_bitonic_bakery",
+    "wf_periodic_cas", "wf_periodic_bl", "wf_periodic_lamport", "wf_periodic_bakery",
+    "bo_bitonic_cas", "bo_periodic_cas", "hb_bitonic_cas", "hb_periodic_cas",
+    "skew_bitonic_cas", "skew_periodic_cas",
+] }
+
+[[environments]]
+name   = "dram"
+memory = { placement = "process", node = 0 }
+
+[[environments]]
+name   = "cxl"
+memory = { placement = "locks", node = 1 }   # this host's CXL node
+
+[[experiments]]
+name = "roof"
+
+[[experiments]]
+name     = "contended"
+workload = { critical_ns = 200, noncritical_ns = 1000 }
+
+[[experiments]]
+name     = "light"
+workload = { critical_ns = 200, noncritical_ns = 10000 }

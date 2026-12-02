@@ -33,8 +33,10 @@
 #                   a compare-and-swap, which fixed a deadlock.)
 #   <lock>@direct   the mutex points straight at the lock (A): one load fewer,
 #                   no ShimMutex to allocate or write.
-#   <lock>          the default, auto: inline where the lock fits, direct
-#                   otherwise.
+#   <lock>          the default, auto: inline where the lock fits (spin,
+#                   exp_spin here), otherwise colocated since 2026-12-02 (direct
+#                   before; the 2026-12-02 screen ran ticket, mcs, bakery and
+#                   system bare, i.e. direct). They are named @direct now.
 #   inline          the lock lives in the mutex's own bytes (B): no dependent
 #                   load at all. spin, hard_spin and exp_spin fit.
 #
@@ -80,10 +82,10 @@ locks       = { include = [
     "tigon_baseline", "uninjected",
     "spin", "spin@direct", "spin@wrapper",
     "exp_spin", "exp_spin@direct", "exp_spin@wrapper",
-    "ticket", "ticket@wrapper",
-    "mcs", "mcs@wrapper",
-    "bakery", "bakery@wrapper",
-    "system", "system@wrapper",
+    "ticket@direct", "ticket@wrapper",
+    "mcs@direct", "mcs@wrapper",
+    "bakery@direct", "bakery@wrapper",
+    "system@direct", "system@wrapper",
 ] }
 plot        = { layout = "faceted", speedup = "tigon_baseline" }
 

@@ -94,9 +94,24 @@ class LockSelection:
 @dataclass
 class Sweep:
     var: str     # threads | critical_delay | noncritical_delay
-    start: int
-    stop: int    # inclusive
-    step: int
+    start: int | None = None
+    stop: int | None = None    # inclusive
+    step: int | None = None
+    # Explicit values instead of start/stop/step, for sweeps that are not
+    # arithmetic (threads 1, 2, 4, 8, 16, 24, 48, ...). With `values`, a
+    # `start` or `stop` trims the list (a suite's `sweep_max`, or a screen's
+    # `-o sweep.stop=18`), and `step` must not be set.
+    values: list[int] | None = None
+
+
+def sweep_values(sweep: Sweep) -> list[int]:
+    """The values a sweep runs, in order."""
+    if sweep.values is not None:
+        return [
+            v for v in sweep.values
+            if (sweep.start is None or v >= sweep.start) and (sweep.stop is None or v <= sweep.stop)
+        ]
+    return list(range(sweep.start, sweep.stop + 1, sweep.step))
 
 
 @dataclass
@@ -310,7 +325,7 @@ def _unwrap_optional(tp):
 
 def _describe(tp) -> str:
     if typing.get_origin(tp) is list:
-        return "a list of strings"
+        return "a list of integers" if typing.get_args(tp) == (int,) else "a list of strings"
     return {int: "an integer", float: "a number", str: "a string", bool: "true or false"}.get(
         tp, getattr(tp, "__name__", str(tp))
     )
@@ -337,7 +352,12 @@ def _coerce(value, tp, path):
     elif inner is str:
         ok = isinstance(value, str)
     elif typing.get_origin(inner) is list:
-        ok = isinstance(value, list) and all(isinstance(v, str) for v in value)
+        item = (typing.get_args(inner) or (str,))[0]
+        if item is int:
+            ok = isinstance(value, list) and all(
+                isinstance(v, int) and not isinstance(v, bool) for v in value)
+        else:
+            ok = isinstance(value, list) and all(isinstance(v, str) for v in value)
         if ok:
             value = list(value)
     else:  # pragma: no cover - schema uses only the types above
@@ -409,8 +429,15 @@ def _parse_override_value(raw: str, tp):
         value = tomllib.loads(f"v = {raw}")["v"]
     except tomllib.TOMLDecodeError:
         value = raw  # bare word such as `bench=max`
-    if typing.get_origin(tp) is list and isinstance(value, str):
-        value = [item.strip() for item in value.split(",") if item.strip()]
+    if typing.get_origin(tp) is list and isinstance(value, (str, int)) and not isinstance(value, bool):
+        items = [item.strip() for item in str(value).split(",") if item.strip()]
+        if typing.get_args(tp) == (int,):
+            try:
+                value = [int(item) for item in items]
+            except ValueError:
+                value = items  # rejected with a clear message by validation
+        else:
+            value = items
     elif tp is str and not isinstance(value, str):
         value = raw  # e.g. `name=2026` stays a string
     return value
@@ -598,8 +625,19 @@ def validate(cfg: ExperimentConfig):
     sweep = cfg.sweep
     if sweep is not None:
         _one_of(sweep.var, SWEEP_VARS, "sweep.var")
-        _require(sweep.step > 0, "`sweep.step` must be > 0")
-        _require(sweep.stop >= sweep.start, "`sweep.stop` must be >= `sweep.start`")
+        if sweep.values is not None:
+            _require(len(sweep.values) > 0, "`sweep.values` must list at least one value")
+            _require(all(b > a for a, b in zip(sweep.values, sweep.values[1:])),
+                     "`sweep.values` must be in increasing order, without repeats")
+            _require(sweep.step is None, "set either `sweep.values` or `sweep.step`, not both")
+            _require(len(sweep_values(sweep)) > 0,
+                     "`sweep.start`/`sweep.stop` leave none of `sweep.values`")
+        else:
+            missing = [name for name in ("start", "stop", "step") if getattr(sweep, name) is None]
+            _require(not missing,
+                     "`sweep` is missing " + ", ".join(f"`sweep.{name}`" for name in missing))
+            _require(sweep.step > 0, "`sweep.step` must be > 0")
+            _require(sweep.stop >= sweep.start, "`sweep.stop` must be >= `sweep.start`")
 
     if cfg.memory.placement == "none":
         _require(cfg.memory.node is None,
@@ -651,7 +689,7 @@ def _validate_max_workload(cfg: ExperimentConfig):
         _require(cfg.bench == "max", f"`sweep.var = {sweep.var}` only applies to bench max")
         _require(getattr(w, sweep.var) is None,
                  f"set either `workload.{sweep.var}` or `sweep.var = {sweep.var}`, not both")
-        _require(sweep.start >= 0, f"`sweep.start` must be >= 0 for `sweep.var = {sweep.var}`")
+        _require(sweep_values(sweep)[0] >= 0, f"the sweep's values must be >= 0 for `sweep.var = {sweep.var}`")
 
     swept = sweep.var if sweep is not None else None
     for name in LEGACY_DELAYS:
@@ -846,7 +884,8 @@ def run_work_tag(cfg: ExperimentConfig, *, with_sweep: bool = True) -> str:
         return ""
     swept = {}
     if with_sweep and cfg.sweep is not None and cfg.sweep.var in ("critical_ns", "noncritical_ns"):
-        swept[cfg.sweep.var] = (cfg.sweep.start, cfg.sweep.stop)
+        values = sweep_values(cfg.sweep)
+        swept[cfg.sweep.var] = (values[0], values[-1])
     w = cfg.workload
     return work_tag(w.critical_ns, w.noncritical_ns, w.pin, swept=swept, cs_fence=w.cs_fence)
 

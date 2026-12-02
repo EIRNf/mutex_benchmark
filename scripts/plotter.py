@@ -140,8 +140,9 @@ def get_savefig_filepath(run, suffix=""):
     sweep_part = ""
     if run.iter:
         var = run.iter_variable_name
-        r = run.iter_range        # [start, stop+1, step]
-        sweep_part = f"-sweep-{var}-{r[0]}to{r[1]-1}s{r[2]}"
+        r = run.iter_range        # [start, stop+1, step]; step 0 = explicit values
+        step = f"s{r[2]}" if r[2] else f"v{len(run.iter_values)}"
+        sweep_part = f"-sweep-{var}-{r[0]}to{r[1]-1}{step}"
 
     run_part = (
         f"t{run.bench_n_threads}"

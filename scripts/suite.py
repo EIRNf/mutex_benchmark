@@ -85,6 +85,7 @@ from .config import (
     load_config,
     resolve_lock_names,
     set_dotted,
+    sweep_values,
     tigon_warmup_seconds,
     timestamp,
     to_toml,
@@ -428,9 +429,12 @@ def suite_from_data(data: dict, overrides=(), *, base_dir: str = ".", default_na
             limit = (sweep_max or {}).get(env.name) if env else None
             if limit is not None:
                 sweep = run_data.get("sweep")
-                if not isinstance(sweep, dict) or not isinstance(sweep.get("stop"), int):
+                if isinstance(sweep, dict) and "values" in sweep and not isinstance(sweep.get("stop"), int):
+                    sweep["stop"] = limit  # trims the explicit values
+                elif not isinstance(sweep, dict) or not isinstance(sweep.get("stop"), int):
                     raise ConfigError(f"run {key}: `sweep_max` needs the experiment to have a sweep with a `stop`")
-                sweep["stop"] = min(sweep["stop"], limit)
+                else:
+                    sweep["stop"] = min(sweep["stop"], limit)
             if env is not None and env.memory is not None:
                 if sets_memory:
                     raise ConfigError(
@@ -534,7 +538,7 @@ def plan_builds(runs) -> list[BuildPlan]:
 
 
 def executions(cfg: ExperimentConfig) -> int:
-    points = len(range(cfg.sweep.start, cfg.sweep.stop + 1, cfg.sweep.step)) if cfg.sweep else 1
+    points = len(sweep_values(cfg.sweep)) if cfg.sweep else 1
     return len(resolve_lock_names(cfg.locks)) * points * cfg.repetitions
 
 
@@ -593,7 +597,7 @@ def describe_suite(suite: Suite, statuses: dict[str, str] | None = None) -> str:
         seconds = count * seconds_per_execution(cfg)
         total_executions += count
         total_seconds += seconds
-        points = len(range(cfg.sweep.start, cfg.sweep.stop + 1, cfg.sweep.step)) if cfg.sweep else 1
+        points = len(sweep_values(cfg.sweep)) if cfg.sweep else 1
         line = (
             f"  {run.key:<{width}}  {cfg.bench:<10}  {_placement_text(cfg):<15}  "
             f"{len(resolve_lock_names(cfg.locks)):>5}  {points:>6}  {cfg.repetitions:>4}  "

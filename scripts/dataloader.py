@@ -124,7 +124,7 @@ def read_point(path: str, rusage: bool) -> pd.DataFrame:
 def load_data_iter(run):
     for mutex_name in run.mutex_names:
         all_dataframes = []
-        for iter_variable_value in range(*run.iter_range):
+        for iter_variable_value in run.iter_values:
             # Use only the sweep variable in the file-name lookup (rusage is
             # encoded in the capture segment, not as a separate kwarg).
             iter_kwargs = {run.iter_variable_name: iter_variable_value}

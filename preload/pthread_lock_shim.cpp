@@ -81,8 +81,10 @@
 //                  bytes, mutex_shim_register_at() passes them (Tigon: right
 //                  after each record's metadata). A mutex registered without
 //                  storage goes direct.
-//      auto      - inline when the lock can be, direct otherwise (default:
-//                  a lock that fits in the mutex is always injected inline).
+//      auto      - the default: inline when the lock fits in the mutex;
+//                  otherwise colocated, which is direct for a mutex
+//                  registered without storage (user, 2026-12-02: the
+//                  cheapest path each lock can take).
 //    The paths other than wrapper serve plain mutexes, which is what a site
 //    registers (Tigon's latches were pthread spinlocks): no recursion, no
 //    condition variables (the shim stops the program if one waits on them),
@@ -264,7 +266,7 @@ const char* scope_name(Scope scope) {
 }
 
 // How a registered mutex reaches its lock (header comment, "Site paths").
-// Auto is resolved to Inline or Direct when the shim starts.
+// Auto is resolved to Inline or Colocated when the shim starts.
 enum class SitePath : uint8_t { Auto, Inline, Direct, Wrapper, Colocated };
 constexpr int kSitePaths = 5;
 
@@ -1644,7 +1646,7 @@ void shim_init() {
             shim_fatal("MUTEX_SHIM_SITE_PATH=inline for a lock that does not fit");
         }
         if (path == SitePath::Auto) {
-            path = kind != InlineKind::None ? SitePath::Inline : SitePath::Direct;
+            path = kind != InlineKind::None ? SitePath::Inline : SitePath::Colocated;
         }
         if (path == SitePath::Inline) g_inline_kind = kind;
     }

@@ -25,8 +25,9 @@ run recorded since 2026-11-28:
   ``colocated`` (the lock built in storage Tigon allocates after each record's
   metadata; patch 0004) or ``wrapper`` (every earlier run: mutex -> ShimMutex
   -> lock). A lock name in the selection may name one, ``exp_spin@wrapper``; a
-  bare name takes ``auto``: inline where the lock fits, direct otherwise (the
-  user, 2026-12-01: a lock small enough to be inline is injected inline).
+  bare name takes ``auto``: inline where the lock fits (the user, 2026-12-01),
+  colocated otherwise (the user, 2026-12-02; until then direct), which is
+  direct for any mutex registered without storage.
 """
 
 from __future__ import annotations
@@ -79,7 +80,7 @@ def resolved_site_path(name: str) -> str:
     base, path = split_lock(name)
     path = path or DEFAULT_SITE_PATH
     if path == "auto":
-        return "inline" if base in INLINE_LOCKS else "direct"
+        return "inline" if base in INLINE_LOCKS else "colocated"
     return path
 
 
