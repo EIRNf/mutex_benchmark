@@ -368,9 +368,11 @@ any, when a registered lock has no catalog entry, or when the table is stale.
 - Waiting goes through a policy from `lib/lock/wait_policy.hpp`
   (`template <class Wait> ... Wait w; while (cond) w.pause();`), so the
   same lock can be measured with different ways of waiting.
-- The critical section in the max benchmark has no fences, so a lock
-  missing its acquire or release fails the lost-update check on arm64 in
-  lock-level mode; `--cs-fence` shows whether fences are what it lacks.
+- No benchmark fences its critical section (max since 2026-11-23, min and
+  grouped since 2026-12-02; their throughput before and after is not
+  comparable). Only max counts lost updates, so check a lock there: one
+  missing its acquire or release fails on arm64 in lock-level mode, and
+  `--cs-fence` shows whether fences are what it lacks.
 
 Known problems are also tagged in the lock sources: `TODO(label)` where an
 implementation does not match its name, `FIXME(cohort)` where a cohort lock is

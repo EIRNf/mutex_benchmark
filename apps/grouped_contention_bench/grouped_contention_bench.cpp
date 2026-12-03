@@ -66,7 +66,7 @@ int grouped_contention_bench(int num_threads, double run_time, int num_groups, b
                     // Perform the locking operations
                     thread_args[i].lock->lock(thread_args[i].thread_id);
                     thread_args[i].stats.num_iterations++;
-                    breach->enter(i, true, lock);
+                    breach->enter(i, false, lock); // no fence: the lock alone must order the critical section
                     thread_args[i].lock->unlock(thread_args[i].thread_id);
 
                 }

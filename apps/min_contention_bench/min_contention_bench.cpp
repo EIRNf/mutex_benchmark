@@ -62,8 +62,7 @@ int min_contention_bench(
             while (!*end_flag) {
                 lock->lock(i);
                 thread_args[i].stats.num_iterations++;
-                (*counter) += 1; // Critical section
-                Fence(); //ensure that counter was updated before unlocking; required for any impl.
+                (*counter) += 1; // Critical section: no fence, unlock() must order it
                 lock->unlock(i);
             }
         });
