@@ -81,13 +81,17 @@ class CommandTests(unittest.TestCase):
         run = tigon_run("locks.include=ticket", "tigon.sites=latch")
         self.assertEqual(flag(get_command(run, "ticket", threads=4), "-F"), "0")
         self.assertEqual(flag(get_command(run, "boulangerie", threads=4), "-F"), "0")
-        self.assertEqual(flag(get_command(run, "dijkstra_nonatomic_sleeper", threads=4), "-F"), "1")
-        self.assertEqual(flag(get_command(run, "hbo", threads=4), "-F"), "1")       # hangs
+        # Failed the 2026-11-23 check, passed the newest one after its fences were added.
+        self.assertEqual(flag(get_command(run, "dijkstra_nonatomic_sleeper", threads=4), "-F"), "0")
+        self.assertEqual(flag(get_command(run, "hbo", threads=4), "-F"), "0")       # likewise, its hang
+        # Retired locks whose newest recorded check is a failure.
+        self.assertTrue(shim.shim_fence("mcs_local", "auto"))                       # missing fences
+        self.assertTrue(shim.shim_fence("threadlocal_ticket", "auto"))              # hangs
         self.assertEqual(flag(get_command(run, "umwait", threads=4), "-F"), "1")    # never checked
         forced = tigon_run("locks.include=ticket", "tigon.shim_fence=on")
         self.assertEqual(flag(get_command(forced, "ticket", threads=4), "-F"), "1")
         off = tigon_run("locks.include=ticket", "tigon.shim_fence=off")
-        self.assertEqual(flag(get_command(off, "hbo", threads=4), "-F"), "0")
+        self.assertEqual(flag(get_command(off, "umwait", threads=4), "-F"), "0")
 
     def test_uninjected_runs_tigon_without_the_shim(self):
         run = tigon_run("locks.include=uninjected", "tigon.sites=btree")

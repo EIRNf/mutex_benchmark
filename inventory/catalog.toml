@@ -183,6 +183,7 @@ design = "Hierarchical back-off lock (Radović and Hagersten): CAS the holder's 
 ordering = "unfair"
 wait = "backoff"
 wait_detail = "back-off is a loop of sched_yield calls (10 to 5000)"
+notes = "2026-12-02: hang fixed (a waiter on another node waited for the lock value to change even when the lock was free; LOCK_PERFORMANCE_PLAN.md, Findings)."
 issues = "TODO(rework) (user, 2026-12-02): kept, but needs modification (real topology; state through ALLOCATE so CXL placement reaches it). Node = thread id mod N (TODO(topology))."
 
 # ── Software mutual exclusion (classic) ──────────────────────────────────────
@@ -203,6 +204,7 @@ design = "dijkstra whose waiters block on the lock's semaphore."
 ordering = "deadlock-free only"
 wait = "block"
 wait_detail = "one binary semaphore per lock: each unlock wakes at most one sleeper"
+notes = "2026-12-02: the fences its original has and it lacked were added; it lost updates on arm64 without them. Still not dijkstra's algorithm: it does not re-check the turn after taking it."
 
 [bakery]
 rmw_free = true
@@ -238,6 +240,7 @@ design = "Lamport fast mutex whose waits on y block on the lock's semaphore (the
 ordering = "deadlock-free only"
 wait = "block"
 wait_detail = "one binary semaphore per lock: each unlock wakes at most one sleeper"
+notes = "2026-12-02: the fences its original has and it lacked were added; it lost updates on arm64 without them."
 
 [knuth]
 rmw_free = true
@@ -293,6 +296,8 @@ design = "Yang and Anderson whose waiters block on per-thread semaphores."
 ordering = "starvation-free"
 wait = "block"
 wait_detail = "binary semaphore per thread"
+notes = "2026-12-02: the fences its original has and it lacked were added; it lost updates on arm64 without them."
+issues = "TODO(fix): semaphores malloc'd and never constructed, slots not zeroed, release() can pass the maximum, leaks in destroy(); left for Phase 4's replacement (user, 2026-12-02)."
 
 [burns_lamport]
 rmw_free = true

@@ -72,3 +72,23 @@ passed = [
     "wf_periodic_cas", "wf_periodic_lamport"
 ]
 controls = ["unfenced_ticket"]
+
+[[checks]]
+platform = "darwin-arm64"
+date = "2026-12-02"
+what = """The three sleepers after their missing fences were added: lock-level and \
+thread-level, 2/4/8 threads, 5 repetitions of 0.3 s, no failure or hang (before the \
+change, 42 of 45 lock-level runs lost updates). unfenced_ticket failed 15 of 15 \
+lock-level runs as the control."""
+passed = ["dijkstra_nonatomic_sleeper", "lamport_sleeper", "yang_sleeper"]
+controls = ["unfenced_ticket"]
+
+[[checks]]
+platform = "darwin-arm64"
+date = "2026-12-02"
+what = """hbo after its hang was fixed (it waited for the lock's value to change while \
+the lock was free): lock-level and thread-level, 2/4/8 threads, 5 repetitions of \
+0.3 s, no failure or hang. unfenced_ticket failed 15 of 15 lock-level runs as the \
+control."""
+passed = ["hbo"]
+controls = ["unfenced_ticket"]

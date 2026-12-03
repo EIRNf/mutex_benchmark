@@ -161,8 +161,9 @@ class Constants:
             "lamport",
             "lamport_sleeper",
             # "yang",           # works (see above); left out until yang_sleeper does
-            # "yang_sleeper",   # lacks the July yang fixes and fails the fence-free
-                                # check; waits for Phase 4's sleeping policies
+            # "yang_sleeper",   # fences fixed 2026-12-02 (passes on arm64), but its
+                                # semaphores are never constructed and it hung once at
+                                # 32 threads on the host; waits for Phase 4
         ]
 
         FENCING_SET = [

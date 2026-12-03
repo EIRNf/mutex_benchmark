@@ -17,7 +17,7 @@ It is updated as the work proceeds; see "Keeping this file current".
 |---|---|---|
 | 0 | Fix the max benchmark | done; pinning, warmup and the fence-free check confirmed on the CXL host by Stage A's data (audit 2026-12-02). Open: the pinned old/new roof check |
 | 1 | Inventory of what each lock is | done; rerun 2026-12-02 after the pruning (46 locks). The Linux facts are the host's from 2026-11-30, not rerun |
-| 2 | Fence correctness | arm64 sweep done 2026-11-23 and repeated on the pruned library 2026-12-02 (same verdicts: 3 sleepers fail, `hbo` hangs, the rest pass); x86 attempt on the host inconclusive (the control passes there), kept informational. Open: the static review; the min and grouped benchmarks still fence |
+| 2 | Fence correctness | arm64 sweep done 2026-11-23 and repeated on the pruned library 2026-12-02 (same verdicts: 3 sleepers fail, `hbo` hangs, the rest pass); the sleepers' missing fences added the same day, they pass now, and `hbo`'s hang fixed, so every lock built on this Mac but the controls passes; x86 attempt on the host inconclusive (the control passes there), kept informational. No benchmark fences its critical section any more (2026-12-02; max keeps the opt-in `--cs-fence` diagnostic). Open: the static review |
 | 3 | Consolidate the software locks, and the Phase 1 fixes | done but for three open items: fence points in the catalog, the fence trims on the host, the sleepers (Phase 4) |
 | 4 | Wait policies | planned 2026-12-02 (user), not started; the interface and spinning policies exist (Phase 3) |
 | 5 | Correctness check on the target host | partly: Stage A found no lost update in 8,660 fence-free thread-level runs on the host (pre-pruning library), 55 hangs. Open: lock-level repeated runs on the pruned library |
@@ -43,9 +43,9 @@ Phases 2–5 are now 5–8.
    Phase 8's sets and champion tables, including the TODO on the seven locks in
    no set; Phase 4 stages W0 onward, Stage B/C, TwoPL waiting.
 4. **Known lock bugs:** hangs in `tree_lamport_elevator` (once, 2 threads),
-   `yang_sleeper` (32), `burns_lamport` (72); `hbo` (4 of 15 lock-level runs on arm64); `hclh` starves threads; three sleepers
-   (`dijkstra_nonatomic_sleeper`, `lamport_sleeper`, `yang_sleeper`) lose updates
-   fence-free.
+   `yang_sleeper` (32, before its fences were added: not retested on the host),
+   `burns_lamport` (72); `hclh` starves threads. Fixed 2026-12-02: `hbo`'s
+   hang and the three sleepers that lost updates fence-free.
 
 Rules: ask the user before changing lock code, the shim or the Tigon patches,
 or before a long host run. Check free memory on both nodes before one.
@@ -295,9 +295,12 @@ not the CXL host.
       see Findings. The arm64 run remains the positive-control validation.
 - [ ] **Static review**: the three fence points per lock, recorded in the
       catalog, starting from the 2026-11-23 audit table in Findings.
-- [ ] The min and grouped benchmarks still fence their critical sections
-      (min: `Fence()` before `unlock()`; grouped: `breach->enter(i, true, lock)`;
-      both confirmed 2026-12-02). Give them the same option, or retire them.
+- [x] **The min and grouped benchmarks no longer fence their critical
+      sections** (2026-12-02, user): min's `Fence()` before `unlock()`
+      (thread-level mode) and grouped's fence in the breach check are gone, with
+      no option to restore them. Neither counts lost updates (min runs one
+      thread; grouped has only the breach check), so the max benchmark's
+      lock-level mode stays the oracle. Numbers in the progress log.
 - [ ] Repeat the sweep on the CXL host (x86): only write→read bugs can show
       there. Run 2026-11-30, inconclusive: the control passed (Findings).
 
@@ -456,8 +459,8 @@ elevators; the network locks.
       locks' waker path), measured on the host.
 - Deferred to Phase 4 (pending): the sleeper variants
   (`dijkstra_nonatomic_sleeper`, `lamport_sleeper`, `knuth_sleeper`,
-  `yang_sleeper`). Until then they keep their semaphores; three of them fail
-  the fence-free check, and the Tigon harness keeps the shim's fences on them.
+  `yang_sleeper`). Until then they keep their semaphores; three of them failed
+  the fence-free check until their missing fences were added (2026-12-02).
 
 - [x] **Base class** (2026-11-29, user's decision): `SoftwareMutex` carries
       no state. The `std::binary_semaphore` moved into the three locks that
@@ -481,7 +484,7 @@ lock is fixed, renamed or removed, delete its tag and update this table.
 | Tag | Meaning | Where |
 |---|---|---|
 | `TODO(rework)` | kept, but needs modification before its results mean what its name says (user, 2026-12-02) | `clh` (a node allocated per acquisition, static tail), `hclh`, `hmcs`, `hbo`, `cohortPTicket` (topology made up; state outside ALLOCATE) |
-| `TODO(fix)` | known defect | `anderson` (was `ring_ticket`): the holder's ticket is a static thread_local shared by every instance |
+| `TODO(fix)` | known defect | `anderson` (was `ring_ticket`): the holder's ticket is a static thread_local shared by every instance; `yang_sleeper`: semaphores never constructed, slots not zeroed, `release()` past the maximum, leaks in `destroy()` (left for Phase 4's replacement, user 2026-12-02) |
 | `TODO(topology)` | hierarchical lock with a made-up topology | `cohortPTicket`, `hbo`, `HMCS`, `HCLH`, and `HIERARCHICAL_SERIES` in `constants.py` |
 
 
@@ -506,7 +509,7 @@ dynamics, and use it to replace the sleeper locks. Earlier (user,
 | own sleeping code: the locks to replace | `wait_spin`, `lamport_sleeper`, `dijkstra_nonatomic_sleeper` (one `SleepSlot` semaphore per lock), `knuth_sleeper` (a semaphore per thread, 50 us timed waits), `yang_sleeper` (a semaphore per thread) |
 
 Each sleeper is a separate copy of an algorithm, so it misses fixes made to
-the original (three of the five lose updates fence-free on arm64), and it
+the original (three of the five lost updates fence-free on arm64 until 2026-12-02), and it
 answers only "this lock, sleeping one way".
 
 **What must change in the interface.** `while (cond) w.pause();` does not tell
@@ -664,9 +667,10 @@ uninjected. Each point's run.json entry has the shim's counters per site
   - [ ] `anderson`: no measurement under this name (`ring_ticket` in the
         2026-12-02 runs); TODO(fix) shared state.
   - [ ] `cohortPTicket`, `hmcs`: made-up topology (TODO(topology)).
-  - [ ] `hbo`: hangs (4 of 15 lock-level runs on arm64); made-up topology.
+  - [ ] `hbo`: hang fixed 2026-12-02, so its earlier data is from the old code; made-up topology.
   - [ ] `knuth_sleeper`: collapsed in both 2026-12-02 runs.
-  - [ ] `yang_sleeper`: loses updates fence-free; hung at 32 threads.
+  - [ ] `yang_sleeper`: fences fixed 2026-12-02; hung at 32 threads before that;
+        semaphores never constructed.
   - [ ] `umwait`: not in the Stage A suite; needs an Intel host with WAITPKG
         (the CXL host is AMD) and the compiler define `inc_umwait`
         (`scripts/builder.py`).
@@ -800,8 +804,45 @@ uninjected. Each point's run.json entry has the shim's counters per site
   "Category review"); `CHAMPIONS_SET` waits for the full Stage A run.
 - **2026-12-02 (user):** the seven usable locks in no set are not added yet:
   run and characterize them first (TODO in Phase 8).
+- **2026-12-02 (user):** no benchmark fences its critical section: remove the
+  fences left in min and grouped. (Not asked of the user: the max
+  benchmark's `cs_fence` / `--cs-fence` was left in, off by default, as the
+  diagnostic that tells a missing fence from a protocol bug.)
+- **2026-12-02 (user):** add the missing fences to the sleeper locks now, rather
+  than leave them failing until Phase 4; investigate `hbo`'s hang.
+- **2026-12-02 (user):** apply the `hbo` fix. Leave `yang_sleeper`'s remaining
+  defects for Phase 4, which replaces it; describe the fix in a TODO in its file.
 
 ## Findings
+
+- **`hbo` hung because it waited for the lock's value to change while the lock is
+  free (2026-12-02, macOS arm64; fixed the same day, user).**
+  - *Bug:* `hbo_lock.cpp`'s slow path, when the holder is on another node, waits
+    `while (lock_ == is_spinning_[my_node])`. Both are `FREE` when the lock is
+    free and nobody of the node is spinning, so a thread that gets there just
+    after the release waits until somebody else takes the lock. If nobody does,
+    it waits forever. It reaches that branch because a failed compare-and-swap is
+    followed by a separate load, which can already read `FREE`, and `FREE` is not
+    its own node.
+  - *Origin:* in Radović and Hagersten's HBO_GT (from memory, paper not
+    rechecked) `is_spinning[node]` holds the *address* of the lock a node mate
+    is remote-spinning on, so that only one thread per node does; here it was
+    compared with the lock's *value*. It is an algorithm bug, not a fence bug:
+    the orderings (acquire CAS, release store) are right, and no run lost updates.
+  - *Evidence:* 20 of 48 lock-level runs of 0.2 s hung (2, 3, 4, 8 threads: 4, 7,
+    6, 3 of 12). Both hangs sampled with `sample` had the main thread in `join`
+    and one worker yielding in that loop. A one-release test (hold, let 1, 3 or 7
+    threads queue, release, never lock again) got stuck in 5 of 9 settings;
+    `ticket` and `exp_spin` did not. Busy re-acquirers hide it, so it shows at the
+    end of a run and in lock-level mode (20 thread-level runs: no hang), which
+    fits the host's thread-level Stage A listing no `hbo` hang.
+  - *Fix (tested in a scratch copy first, then applied):* wait while a node mate is
+    spinning (`while (is_spinning_[my_node] != FREE)`), then set the flag to
+    `my_node`. Every thread that sets the flag keeps trying and clears it on both
+    ways out, so it cannot stay set. 9 of 9 one-release settings pass (3,000
+    rounds each) and 264 of 264 max-benchmark runs (1-24 threads, both modes, 12
+    each). Throughput against the current code 0.95-1.07 at 1, 2, 4, 8 threads
+    (within this Mac's noise). Node mapping is still made up (TODO(topology)).
 
 - **2026-11-30, Linux CXL host (step 2).** `threadripper`: AMD Ryzen
   Threadripper 7960X, one socket, 24 physical cores/48 logical CPUs, x86-64;
@@ -2064,3 +2105,59 @@ uninjected. Each point's run.json entry has the shim's counters per site
   `wf_bitonic_cas` over `ticket`, the upper end of `hb`/`seq`, `hclh`'s median.
   No conclusion changes; the adjusted Rand indices are now also given for the
   kept locks only. Python tests 150/150 on macOS.
+- **2026-12-02:** removed the critical-section fences from the min and grouped
+  benchmarks (`8fe8a56`). macOS arm64, unpinned, old and new interleaved,
+  3 runs of 0.2 s, 41 locks (the controls `null`, `broken`, `unfenced_ticket`
+  left out): no failure or hang in either. New/old throughput, geometric mean:
+  min 1.08; grouped (1 group) 1.13, 1.11, 1.15 at 2, 4, 8 threads, with single
+  locks from 0.63 to 3.24 at 4-8 threads (this Mac's noise). **Min and
+  grouped throughput from before this change is not comparable with later
+  runs**, and unlike max runs, neither their titles nor run.json say which side
+  a run is on: use the commit in run.json. Grouped still catches `null` in 10
+  of 10 runs at 2, 4 and 8 threads, old and new.
+  Fence-free check (max) rerun on the three sleepers, 15 runs per mode,
+  lock-level / thread-level failures: `lamport_sleeper` 15 / 15,
+  `yang_sleeper` 15 / 11, `dijkstra_nonatomic_sleeper` 12 / 12; with
+  `--cs-fence` 0 / 0 for all three, so they are missing fences, not broken
+  protocols. Control `unfenced_ticket` 15 / 5. Grouped passed all three, which
+  shows it cannot see this class of bug. Python tests 150/150, Meson 31/31.
+- **2026-12-02:** added the missing fences to `lamport_sleeper`,
+  `dijkstra_nonatomic_sleeper` and `yang_sleeper` (user), as in the
+  locks they copy: `StoreFence` between `b[i]` and `x`, the slow path's reads in
+  order (Lamport); the entry protocol's reads in order and a full fence after the
+  ack (Yang); acquire at the end of `lock()`, release at the start of `unlock()`
+  (all three). arm64 lock-level failures before, then after: 42 of 45, then 0 of
+  45 (thread-level 38 of 45, then 0 of 45), control `unfenced_ticket` 15 of 15
+  lock-level both times. Then 432 runs at 1-24 threads (1, 2, 3, 5, 6, 7, 12, 16,
+  24; both modes; 8 each) and 48 lock-level runs on pre-scribbled malloc memory:
+  no failure or hang. No throughput cost could be measured: the old binaries
+  mostly fail, and the unchanged `ticket` itself read 0.72-0.98. `[[checks]]`
+  entry added, so the Tigon harness no longer adds the shim's fences to these
+  three. Inventory rerun for arm64 and x86-64 macOS: fence counts changed for
+  these three only; on x86-64 just one, `yang_sleeper`'s `lock()` 3 -> 4. The
+  host's `facts/linux-x86_64.csv` still has the old `yang_sleeper` row: rerun
+  `inventory` there. **Not fixed (not fences):** `yang_sleeper`'s semaphores are
+  malloc'd and never constructed, its slots not zeroed, and `unlock()` can post
+  a semaphore that already has a permit; `SleepSlot::wake()` can do the same when
+  two threads call it at once; `dijkstra_nonatomic_sleeper` does not re-check the
+  turn after taking it. `hbo`'s hang explained (Findings), fixed in the next
+  entry. `build/` was configured by an older Meson, so `meson compile` (and
+  `inventory` without `--no-build`) refuses it until `meson setup --reconfigure
+  build`; `ninja -C build` works.
+- **2026-12-02:** applied the `hbo` fix (user). Repo build, arm64:
+  fence-free check 0 failures and 0 hangs in 30 runs (control `unfenced_ticket`
+  15 of 15 lock-level), 220 of 220 stress runs (1-24 threads, both modes, 10
+  each), one-release test 9 of 9 settings. `[[checks]]` entry added, so the
+  Tigon harness runs `hbo` without the shim's fences. **`hbo` numbers from before
+  this change (Stage A included) are the old code's.** `TODO(fix)` written in
+  `yang_sleeper_lock.cpp` (comment only).
+- **2026-12-02:** committed and pushed at the user's request: the benchmark
+  fences (`8fe8a56`), then the sleeper fences and the `hbo` fix with this entry.
+  The user was already running benchmarks from the earlier code at that point.
+  **Those runs have the old `hbo`, `lamport_sleeper`,
+  `dijkstra_nonatomic_sleeper` and `yang_sleeper`**: rerun those four from this
+  commit before using their numbers (every lock shares one translation unit, so
+  others may also compile slightly differently). Do not pull on the host until
+  the suite ends: it builds once at the start, but each child run starts fresh
+  Python and records the commit checked out at that moment, so run.json would
+  name the new commit for the old binary.

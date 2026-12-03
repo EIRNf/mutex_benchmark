@@ -48,9 +48,12 @@ public:
                 goto try_again;
             }
         }
-
+        // 2026-12-02: acquire and release fences added, as in dijkstra_lock.cpp;
+        // it lost updates on arm64 without them.
+        AcquireFence(); // the critical section starts after the reads that let us in
     }
     void unlock(size_t thread_id) override {
+        ReleaseFence(); // the critical section finishes before the lock is seen free
         unlocking[thread_id] = true;
         c[thread_id] = true;
         Fence(); //this fence might speeds thing up (makes sure they know that it is unlocked before being awoken)

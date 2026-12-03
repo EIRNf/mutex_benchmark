@@ -84,12 +84,18 @@ private:
             // If the lock is held by a different node, the thread applies a less aggressive backoff strategy
             b = REMOTE_BACKOFF_BASE;
 
-            // Waits until a change in the lock state is detected
-            while (lock_.load(std::memory_order_relaxed) == is_spinning_[my_node].load(std::memory_order_relaxed)) {
+            // Global throttling (Radovic and Hagersten's HBO_GT): one thread of a
+            // node spins on a remotely held lock at a time; its node mates wait
+            // here until it leaves. is_spinning_ is per lock, so it only says
+            // whether someone spins: FREE = nobody. Whoever sets it keeps trying
+            // for the lock and clears it on both ways out, so it cannot stay set.
+            // Until 2026-12-02 this compared the lock's value with the flag, so
+            // with the lock free and nobody spinning (both FREE) a waiter waited
+            // for someone else to take the lock, forever if nobody did.
+            while (is_spinning_[my_node].load(std::memory_order_relaxed) != FREE) {
                 std::this_thread::yield();
             }
-
-            is_spinning_[my_node].store(lock_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            is_spinning_[my_node].store(my_node, std::memory_order_relaxed);
 
             while (true) {
                 backoff(&b, REMOTE_BACKOFF_CAP);

@@ -3,7 +3,10 @@
 #include <stdexcept>
 #include <iostream>
 
-
+// Lamport's fast mutex whose waits on y block on one semaphore per lock.
+// 2026-12-02: the fences lamport_lock.hpp has and this copy lacked (b[i] before
+// x, the slow path's reads in order, acquire, release); it lost updates on
+// arm64 without them.
 class LamportSleeperLock : public virtual SoftwareMutex {
 public:
     void init(size_t num_threads) override {
@@ -21,6 +24,7 @@ public:
     void lock(size_t thread_id) override {
     start:
         b[thread_id] = true; //trying to grab the lock
+        StoreFence(); // b[i] is visible before x: a slow-path thread that sees our x must see b[i]
         *x = thread_id+1; //first confirmation
         Fence();
 
@@ -35,6 +39,7 @@ public:
 
         if (*x!=thread_id+1){ //someone started going for the lock
             b[thread_id] = false; //not longer going for the lock
+            AcquireFence(); // the x read above happens before the b[] reads below
             for (int j=0; j<(int)num_threads; j++){while(b[j]){}} //wait for contention to go down
             Fence();
             if (*y!=thread_id+1){ //while waiting, someone messed with second confirmation
@@ -42,9 +47,11 @@ public:
                 goto start;
             }
         }
+        AcquireFence(); // the critical section starts after the read that let us in
     }
     
     void unlock(size_t thread_id) override {
+        ReleaseFence(); // the critical section finishes before the lock is seen free
         *y=0;
         Fence();
         b[thread_id] = false;

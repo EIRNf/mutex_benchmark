@@ -58,9 +58,9 @@
 #                this AMD CPU)
 # A test (tests/test_characterize.py) checks that this list plus those 5 is
 # every catalog lock, so a new lock cannot be missed silently.
-# hbo hung in at least one arm64 run (inventory/fence_check.toml), and
-# burns_lamport, tree_lamport_elevator and yang_sleeper in the CXL run of
-# 2026-12-02; a hang costs its point a 50 s timeout and is recorded with its
+# burns_lamport, tree_lamport_elevator and yang_sleeper hung in the CXL run of
+# 2026-12-02 (yang_sleeper before its fences were fixed, and hbo's hang, seen on
+# arm64, is fixed since); a hang costs its point a 50 s timeout and is recorded with its
 # reason, which is part of the characterization.
 #
 # ── What to send back ───────────────────────────────────────────────────────
