@@ -15,61 +15,39 @@ It is updated as the work proceeds; see "Keeping this file current".
 
 | Phase | What | Status |
 |---|---|---|
-| 0 | Fix the max benchmark | done on macOS; pinning and the old/new check still to repeat on the CXL host |
-| 1 | Inventory of what each lock is | done on macOS and the Linux CXL host |
-| 2 | Fence correctness | arm64 sweep done; Linux x86-64 attempt inconclusive (control passes; see Findings) |
-| 3 | Consolidate the software locks, and the Phase 1 fixes | done on arm64 apart from the fence-point review; the fence trims are measured on the host; the sleepers wait for Phase 4 |
-| 4 | Wait policies | planned 2026-12-02 (user): a generalized wait policy for every lock, which then replaces the five sleeper locks; not started |
-| 5 | Correctness check on the target host | not started |
-| 6 | Measurements (stages A, B, C, D) | stage A: CXL half done 2026-12-02 (3 repetitions, 1-72 threads), DRAM only a 1 s, 1-repetition, 1-12 thread screen; B and C not started; stage D (Tigon lock sites): first full `tigon_cxl` suite run on the host 2026-11-30, analysed 2026-12-01 (Findings); injection-cost work (steps A and B of "Injection cost" in Findings) implemented 2026-12-01; its validation suite `shim_paths.toml` screened on the host (1 rep), analysed 2026-12-01: inline matches the baseline, direct halves the cost (Findings). Step C (`colocated`) implemented 2026-12-01 and screened on the host 2026-12-02: co-location brings `ticket` and `system` to co-located `exp_spin`'s level, `mcs` gains little, `bakery` none (Findings) |
-| 7 | Analysis | not started |
-| 8 | Act on the results | not started |
+| 0 | Fix the max benchmark | done; pinning, warmup and the fence-free check confirmed on the CXL host by Stage A's data (audit 2026-12-02). Open: the pinned old/new roof check |
+| 1 | Inventory of what each lock is | done; rerun 2026-12-02 after the pruning (46 locks). The Linux facts are the host's from 2026-11-30, not rerun |
+| 2 | Fence correctness | arm64 sweep done 2026-11-23 and repeated on the pruned library 2026-12-02 (same verdicts: 3 sleepers fail, `hbo` hangs, the rest pass); x86 attempt on the host inconclusive (the control passes there), kept informational. Open: the static review; the min and grouped benchmarks still fence |
+| 3 | Consolidate the software locks, and the Phase 1 fixes | done but for three open items: fence points in the catalog, the fence trims on the host, the sleepers (Phase 4) |
+| 4 | Wait policies | planned 2026-12-02 (user), not started; the interface and spinning policies exist (Phase 3) |
+| 5 | Correctness check on the target host | partly: Stage A found no lost update in 8,660 fence-free thread-level runs on the host (pre-pruning library), 55 hangs. Open: lock-level repeated runs on the pruned library |
+| 6 | Measurements (stages A, B, C, D) | A: CXL complete (3 repetitions, 1-72 threads), DRAM only a 1 s, 1-repetition, 1-12 thread screen, both on the pre-pruning library. B, C: not started. D: `tigon_cxl` full matrix complete (36/36 runs, 2026-11-30) and analysed; D2 `shim_paths` and D3 `shim_colocated` screened and analysed |
+| 7 | Analysis | `characterize` (first version) applied to the CXL data; DRAM compared with it (Findings). Open: bootstrap intervals, latency, hardware counters, the pruned library's data |
+| 8 | Act on the results | the alias names are gone (pruning, 2026-12-02). Open: rebuild the sets, the champion tables |
 
 Phases 2–4 were inserted on 2026-11-23 (see the decisions log); the old
 Phases 2–5 are now 5–8.
 
-**Next:** on the Linux CXL host, steps 1–3 are complete; step 4 remains
-inconclusive because the x86 positive control passed. The user chose to keep
-that result informational and proceed. Steps 5 (pinning smoke test) and 6
-(Tigon check) are complete. The short Tigon CXL screen was attempted in tmux
-but hit a node-0-local OOM during its first DRAM run. The memory follow-up
-traced the failure to the 32-worker YCSB/MCS footprint exceeding node 0's
-available memory while the whole process was bound there. An isolated rerun
-of that exact MCS/32 point reproduced the OOM; its tmux-spawn scope failed
-with `oom-kill` and left stale `running` records. The rest of the screen and
-the full matrix were not run. A separate CXL-node rerun of the same point
-completed at about 5.84 GiB RSS, confirming that the workload fits node 1 but
-not the available DRAM-node budget. The selected CXL point is complete; the
-suite remains incomplete because no other runs were selected. The user then
-chose per-workload DRAM thread caps (`sweep_max` in `tigon_cxl.toml`: YCSB 18,
-Payment 11, Mixed and NewOrder 4; CXL keeps the full sweep). An end-to-end
-DRAM check of the caps was stopped after a node-0 OOM caused by other
-processes (see Findings). The short screen and the full matrix have not been
-run; ask the user before running either, and before changing workload size or
-placement. Phase 4 is pending.
+**Next** (rewritten 2026-12-02; the history it replaced is in the progress log):
 
-**Next (2026-12-01, injection cost):** the `shim_paths` screen is analysed
-(Findings: inline matches `tigon_baseline`, direct halves the injection
-cost). Step C is implemented (site path `colocated`, Tigon patch 0004) and
-the wrapper's try deadlock fixed. The user runs
-`experiments/suites/shim_colocated.toml` on the host (screen first, see its
-header; the suite's build step rebuilds Tigon with patch 0004) and relays
-the folder; then analyse it (does co-location close the gap for `ticket`
-and `system`; the prediction that `mcs` and `bakery` gain little): done
-2026-12-02, both confirmed (Findings). Open for the user: whether `auto`
-should co-locate the locks that do not fit inline when Tigon offers storage;
-a native try for the locks that have one (cuts the direct header's owner
-swap); the `mcs` and `bakery` layout changes. Then the TwoPL waiting
-variants. 2026-12-02: `auto` now co-locates (user); the native try and the
-layouts are in the proposal doc (decisions log), awaiting the user. The full 3-repetition `shim_paths` run is optional.
-2026-12-02, before the native try (user): Stage A, every lock on the max
-benchmark (`experiments/suites/lock_characterization.toml`; screen first, and
-see its header for the clock and quiet-machine checks). The user relays the
-suite folder; then `python -m scripts characterize` and an updated champions
-set (Phase 8: `CHAMPIONS_SET` in `scripts/constants.py`, after the user agrees).
-Before any run, check free memory on both nodes: node 0 had under 2.3 GB
-during the screen and node 1 fell to 27 GB. Ask before changing the lock code, the shim
-or the Tigon patches beyond those steps.
+1. **Full Stage A on the pruned library**, both environments
+   (`experiments/suites/lock_characterization.toml`, 41 locks, ~3.6 h each),
+   on a quiet machine with the clock fixed (see its header). The existing CXL
+   data predates the pruning, which changed the compiled code of 8 of 44 locks
+   on GCC 13.3 (progress log), and the DRAM data is a screen. The host needs the
+   pruned branch (pushed 2026-12-02): pull it there first.
+2. **Decisions waiting for the user:** the lock-category changes (Findings,
+   "Category review"); a rebuilt `CHAMPIONS_SET`; the native try-lock proposal
+   (Claude Doc); Phase 4's two open questions (`park`; RMW in policies).
+3. **Then:** Phase 8's sets and champion tables, Phase 4 stages W0 onward,
+   Stage B/C, TwoPL waiting.
+4. **Known lock bugs:** hangs in `tree_lamport_elevator` (once, 2 threads),
+   `yang_sleeper` (32), `burns_lamport` (72); `hbo` (4 of 15 lock-level runs on arm64); `hclh` starves threads; three sleepers
+   (`dijkstra_nonatomic_sleeper`, `lamport_sleeper`, `yang_sleeper`) lose updates
+   fence-free.
+
+Rules: ask the user before changing lock code, the shim or the Tigon patches,
+or before a long host run. Check free memory on both nodes before one.
 
 ## Host session (the CXL machine)
 
@@ -199,8 +177,7 @@ the roof as before (plus warmup, which every new run gets).
 - [x] **Delays declared.** The run folder name, suite run key, data file
       names, plot titles and run.json all state the added work (e.g.
       `cs200ns-ncs1000ns`); the roof is titled as the roof.
-- [x] **Pinning.** (Implemented; the Linux code path is only unit-tested against a
-      simulated two-socket sysfs so far. Smoke-test it on the CXL host, see Next.) `workload.pin = none | compact | scatter` (Linux). The
+- [x] **Pinning.** (Smoke-tested on the CXL host 2026-11-30; in Stage A all 167,006 threads ended on their assigned CPU.) `workload.pin = none | compact | scatter` (Linux). The
       CPU order comes from sysfs topology: compact fills one socket's
       physical cores, then the next socket, then SMT siblings; scatter
       alternates sockets. Each thread's assigned CPU and the CPU and NUMA
@@ -244,7 +221,7 @@ clang 17, this Mac; x86-64 built with `-arch x86_64`, probe run under
 Rosetta).
 
 - [x] Implementation behind each name; aliases collapsed. The probe reports
-      each name's dynamic class: 92 names, 90 implementations.
+      each name's dynamic class: 92 names, 90 implementations at the time (46 names since the pruning).
 - [x] Family or design; controls (`null`, `broken`) marked. Families follow
       the `constants.py` series, with two corrections from reading the code
       (`elevator` is a queue lock; `threadlocal_ticket` is not a ticket lock
@@ -318,10 +295,10 @@ not the CXL host.
 - [ ] **Static review**: the three fence points per lock, recorded in the
       catalog, starting from the 2026-11-23 audit table in Findings.
 - [ ] The min and grouped benchmarks still fence their critical sections
-      (min: `Fence()` before `unlock()`; grouped: `criticalSection()`'s
-      default). Give them the same option, or retire them.
+      (min: `Fence()` before `unlock()`; grouped: `breach->enter(i, true, lock)`;
+      both confirmed 2026-12-02). Give them the same option, or retire them.
 - [ ] Repeat the sweep on the CXL host (x86): only write→read bugs can show
-      there.
+      there. Run 2026-11-30, inconclusive: the control passed (Findings).
 
 ## Phase 3: consolidate the software locks
 
@@ -642,10 +619,10 @@ reference; medians with bootstrap 95% confidence intervals.
 
 | Stage | Locks | Grid | Time | Status |
 |---|---|---|---|---|
-| A: screen | all eligible: 83 (`lock_characterization.toml` header lists the 10 left out) | 3 workloads (roof; 200 ns CS with 1 µs or 10 µs between) × threads 1, 2, 4, 8, 12, 16, 24, 32, 48, 72 × compact × 3 reps of 3 s, × lock memory in DRAM or on CXL (placement = locks) | ~7.3 h per environment | ready (2026-12-02): `experiments/suites/lock_characterization.toml`; analysis `python -m scripts characterize` |
+| A: screen | all eligible: 41 since the pruning (83 in the data so far; `lock_characterization.toml` header lists the ones left out) | 3 workloads (roof; 200 ns CS with 1 µs or 10 µs between) × threads 1, 2, 4, 8, 12, 16, 24, 32, 48, 72 × compact × 3 reps of 3 s, × lock memory in DRAM or on CXL (placement = locks) | ~3.6 h per environment | CXL half run on the pre-pruning 83 locks (analysed); DRAM only a 1 s, 1-12 thread screen; to rerun on the pruned library |
 | B: focus | ~25: one per group from A, outliers, disputed | 6 contention points × 10 thread counts × 2 pinnings × 5 reps | ~15 h | not started |
 | C: CXL | ~10 | 2 contention levels × 8 thread counts × DRAM / CXL process at 3 latencies / CXL locks only × 5 reps | ~4 h | not started |
-| D: Tigon sites | the `tigon` set + `uninjected` | `experiments/suites/tigon_sites.toml`: YCSB (uniform, Zipf 0.99) and TPC-C (1 and 1/4 partition per worker) × lock at the latch site, the B+-tree site, both, none × 4–32 threads × 3 reps | ~4.7 h | ready (2026-11-28); needs the Tigon build on the host |
+| D: Tigon sites | the `tigon` set + `uninjected` | `experiments/suites/tigon_sites.toml`: YCSB (uniform, Zipf 0.99) and TPC-C (1 and 1/4 partition per worker) × lock at the latch site, the B+-tree site, both, none × 4–32 threads × 3 reps | ~4.7 h | superseded by `tigon_cxl.toml`, complete 2026-11-30 (36/36 runs) and analysed (Findings); `tigon_sites.toml` itself not run on the host |
 | D3: co-located locks | `exp_spin` (inline, direct, colocated); `ticket`, `system`, `mcs`, `bakery` (direct, colocated); both references | `experiments/suites/shim_colocated.toml`: ycsb-uniform, ycsb-hot, Payment, NewOrder (CXL only, to 32) at the latch × CXL 4, 18, 32, 46 / DRAM 4 × 3 reps | ~2 h | screen (1 rep × 2 s, threads 4–44 step 5) run 2026-12-02 and analysed (Findings) |
 | D2: shim paths | `spin`, `exp_spin` (inline, direct, wrapper); `ticket`, `mcs`, `bakery`, `system` (direct, wrapper); both references | `experiments/suites/shim_paths.toml`: ycsb-uniform, ycsb-hot, Payment at the latch, ycsb-index at the B+-tree, NewOrder at both (CXL only) × DRAM/CXL × 4, 18, 32, 46 threads × 3 reps | ~3 h | screen (1 rep × 2 s, 34 min) run 2026-12-02 UTC and analysed (Findings); full run optional |
 
@@ -680,20 +657,20 @@ uninjected. Each point's run.json entry has the shim's counters per site
 
 - [ ] Rebuild the sets in `constants.py`: series by design, comparison sets by
       measured behaviour.
-- [ ] Remove the alias names left by Phase 3 and the Phase 1 aliases.
+- [x] Remove the alias names left by Phase 3 and the Phase 1 aliases (2026-12-02, with the pruning).
 - [ ] Update the champion tables in the two docs.
 
 ## Claims to confirm or retire
 
 | Claim | Source | Test | Result |
 |---|---|---|---|
-| RMW-freedom is essentially free | `ELEVATOR_SET_COMPARISON.md` §7.8 point 1 | Pairs differing only in primitive (`linear_bl_elevator` vs `linear_cas_elevator`, `wf_bitonic_bakery` vs `wf_bitonic_cas`), within and across sockets | open |
+| RMW-freedom is essentially free | `ELEVATOR_SET_COMPARISON.md` §7.8 point 1 | Pairs differing only in primitive (`linear_bl_elevator` vs `linear_cas_elevator`, `wf_bitonic_bakery` vs `wf_bitonic_cas`), within and across sockets | partly (Stage A, one socket): holds for the elevators (`bl`/`cas` 0.93-1.24 on roof, 0.97-1.22 contended, CXL and DRAM); not for the waiting filter on roof (`wf_bitonic_bakery`/`_cas` 0.71 on CXL and 0.65 in DRAM at 8 threads), about even on contended and light (0.86-1.06) |
 | Families separate by regime; the 12–16 thread inversion | §7.8 points 2–3 | Oversubscription regime with wait policy recorded; pairs differing only in wait policy | open |
-| Network-shaped fair locks beat ticket 1.5–1.9× at saturation | `COUNTING_LOCKS.md` §3 point 2 | Saturated FIFO regime, pinned | open |
-| Designs F and G do not separate from B | `COUNTING_LOCKS.md` §3 point 4 | Oversubscription regime | open |
+| Network-shaped fair locks beat ticket 1.5–1.9× at saturation | `COUNTING_LOCKS.md` §3 point 2 | Saturated FIFO regime, pinned | partly (Stage A, CXL, 8-48 threads): `wf_bitonic_cas` beats `ticket` 1.4-1.8x contended and 1.9-3.2x on roof; `seq_bitonic_cas`, `lw_periodic_cas`, `periodic_cas` and `bitonic_bakery` are 0.8-1.3x contended, so it is the waiting filter, not the network shape |
+| Designs F and G do not separate from B | `COUNTING_LOCKS.md` §3 point 4 | Oversubscription regime | contradicted for G at 8-24 threads (Stage A, CXL): `hb_bitonic_cas`/`seq_bitonic_cas` 0.66-0.95. F (`bo_*`) was removed |
 | One champion per series | `CHAMPIONS_SET` comment | Per-series ranks with CIs, per regime | open |
 | Hierarchical locks win across sockets | design intent | After the topology fix, scatter pinning | blocked (topology TODO) |
-| `software_cxl` is RMW-free | `constants.py` | Phase 1 disassembly | arm64: 11/11 yes. x86-64 (Apple clang): 5/11; `lamport`, `peterson`, `knuth`, `linear_lamport_elevator`, `tree_bl_elevator`, `tree_lamport_elevator` compile seq_cst stores to `xchg`. Recheck with the host compiler |
+| `software_cxl` is RMW-free | `constants.py` | Phase 1 disassembly | arm64: 11/11 yes. x86-64 (Apple clang): 5/11 in November; `lamport`, `peterson`, `knuth`, `linear_lamport_elevator`, `tree_bl_elevator`, `tree_lamport_elevator` compiled seq_cst stores to `xchg`. **Confirmed since Phase 3: 11/11 on arm64, x86-64 macOS and the Linux host's facts (2026-11-30)** |
 
 ## Decisions log
 
@@ -1506,6 +1483,35 @@ uninjected. Each point's run.json entry has the shim's counters per site
     (unfair: slowest thread 0.2%) wait for DRAM; `seq_periodic_cas` (0.78),
     `bo_bitonic_cas` (0.74), `hb_*` (0.69-0.71) are the slow-path designs.
 
+- **Category review (2026-12-02, user's request; nothing changed in the sets):**
+  - *The family says what a lock is, not how it behaves.* Stage A's groups
+    matched the wait policy (adjusted Rand index 0.77), not the family (0.16) or
+    the ordering (0.16). Kept locks on CXL fall into: handoff (queue, ticket,
+    elevator, network, counting, `hmcs`, `cohortPTicket`), barging
+    test-and-set (`exp_spin`, `hbo`), other test-and-set or yield
+    (`hard_spin`, `cxl_fast_exp`, `cpp_std`, `dijkstra`, `lamport`, `yang`,
+    `yang_sleeper`), sleepers (`wait_spin`, `lamport_sleeper`,
+    `dijkstra_nonatomic_sleeper`), scans (`bakery`, `boulangerie`, `knuth`),
+    singletons (`peterson`, `szymanski`, `hclh`), collapsed (`burns_lamport`,
+    `knuth_sleeper`, `clh` on CXL).
+  - *One entry contradicts its catalog ordering:* `hclh` is "bounded overtaking"
+    but starves threads: at 24 threads on CXL roof the slowest thread made 4,059
+    acquisitions, the median 105,634, the fastest 6.8M; in DRAM at 12 threads one
+    group of four made 20k each, another 2.0M. Its high throughput scores come
+    with that. `hmcs` is close to fair (Jain 0.89).
+  - *Series and comments out of date:* `QUEUE_SERIES` lacks `hopscotch`;
+    `SPIN_SERIES` lacks `cxl_fast_exp`; `SOFTWARE_CLASSIC_SERIES` leaves `yang`
+    out though it is the best software lock on contended in both environments;
+    the champions header calls `tree_lamport_elevator` the best RMW-free elevator
+    (the linear ones are faster); `clh` "slow" holds on CXL only; no set or
+    command uses `TICKET_`, `QUEUE_` or `HIERARCHICAL_SERIES`; 8 comparable locks
+    are in no set (`anderson`, `cohortPTicket`, `hbo`, `hmcs`, `yang`,
+    `yang_sleeper`, `knuth_sleeper`, and `umwait`, not run here).
+  - *Proposed, for the user to decide:* keep the families; add a measured
+    behaviour group beside them, regenerated by `characterize`; mark `hclh`
+    unfair; fix the series above; rebuild `CHAMPIONS_SET` only after the full
+    run on the pruned library.
+
 - **Stage A, DRAM screen against the CXL run (2026-12-02,
   `data/20261202T214213121590-lock_characterization-dram`; per-lock table in
   its `cxl_vs_dram.csv`): the two agree on which locks are good; the DRAM half
@@ -2009,3 +2015,18 @@ uninjected. Each point's run.json entry has the shim's counters per site
   binary. The tool itself was corrected: the shim's arena pointer
   `t_lock_storage` (`72847da`) was counted as `clh`'s shared state and, on
   macOS, as 24 B of every `ALLOCATE` lock's 1-thread memory.
+- **2026-12-02:** committed the pruning as `dfdc0f4` (pushed with this audit) and tagged the
+  commit before it `pre-prune-2026-12-02` (`8c7dda6`, 93 locks). Audited every
+  completed step of this plan against the repo and the data: Status and Next
+  rewritten, stale lines fixed, claims answered where Stage A can, category
+  review in Findings. Evidence: 8,660 Stage A runs all with 0.5 s warmup,
+  fence-free critical sections, pinned (167,006 threads, all ended on their
+  assigned CPU), 55 failures, all timeouts; `rmw_free` (16 locks) agrees with the
+  facts on all three platforms; no `std::atomic` in the consolidated software
+  locks, no `FENCE()`, no `BnWakerLock`. The min benchmark still fences its
+  critical section. Fence-free check rerun on arm64, 44 locks x 2 modes x
+  2/4/8 threads x 5 runs of 0.3 s (macOS build; `nsync` and `umwait` are not
+  built): lock-level failures `lamport_sleeper` 15/15, `yang_sleeper` 15/15,
+  `dijkstra_nonatomic_sleeper` 10/15 (4 and 8 threads), hangs `hbo` 4/15, the
+  controls `null` and `unfenced_ticket` 15/15; every other lock passes every
+  run. No new `[[checks]]` entry was added to `inventory/fence_check.toml`.
