@@ -9,6 +9,7 @@ from pathlib import Path
 import pandas as pd
 
 from scripts.characterize import adjusted_rand_index, agglomerate, characterize_suite
+from scripts.inventory import BEHAVIOUR, load_behaviour
 from scripts.config import ConfigError, RunPaths, load_config, sweep_values
 from scripts.rundir import expected_data_files
 from scripts.runner import get_data_file_name
@@ -222,6 +223,31 @@ class CharacterizeTests(unittest.TestCase):
         self.assertFalse(clusters.set_index("lock").loc["peterson", "outlier"])   # a 1-1 split is no outlier
         points = pd.read_csv(out / "points.csv")
         self.assertEqual(len(points), 4 * 7 * 4 * 2 - 4)   # regimes x locks x threads x reps, less peterson's 4
+
+    def test_saved_groups_are_the_clusters_and_the_inventory_reads_them(self):
+        root = Path(self.tmp.name, "root")
+        (root / BEHAVIOUR).parent.mkdir(parents=True)
+        result = characterize_suite(self.suite_dir, save_groups=str(root / BEHAVIOUR))
+        source, behaviour = load_behaviour(root)
+        self.assertEqual(source, "suite")
+        self.assertEqual(set(behaviour), set(LEVEL))
+        clusters = result.clusters.set_index("lock")["cluster"]
+        for lock, row in behaviour.items():
+            self.assertEqual(row["group"], "collapsed" if clusters[lock] < 0 else str(clusters[lock]), lock)
+            self.assertEqual(row["regimes"], "4", lock)
+        self.assertEqual(behaviour["ticket"]["lowest_jain"], "1.00")
+        self.assertLess(float(behaviour["hard_spin"]["lowest_jain"]), 0.6)
+
+    def test_saving_groups_leaves_out_locks_missing_from_the_inventory(self):
+        inventory = Path(self.tmp.name, "inventory.csv")
+        kept = sorted(set(LEVEL) - {"hopscotch"})
+        inventory.write_text("name,family,ordering,wait,rmw_free\n" +
+                             "".join(f"{lock},f,o,w,False\n" for lock in kept), encoding="utf-8")
+        path = Path(self.tmp.name, "groups.csv")
+        result = characterize_suite(self.suite_dir, inventory_path=str(inventory), save_groups=str(path))
+        self.assertEqual(set(result.profiles["lock"]), set(kept))
+        self.assertNotIn("hopscotch", path.read_text(encoding="utf-8"))
+        self.assertTrue(any("hopscotch" in note for note in result.notes))
 
     def test_clustering_helpers(self):
         dist = [[0, 1, 9, 9], [1, 0, 9, 9], [9, 9, 0, 1], [9, 9, 1, 0]]

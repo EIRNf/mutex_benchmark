@@ -21,6 +21,7 @@ class Constants:
         SPIN_SERIES = [
             "exp_spin",
             "hard_spin",
+            "cxl_fast_exp",
             # "wait_spin",  # sleep-based variant; excluded from defaults
         ]
 
@@ -33,7 +34,9 @@ class Constants:
         # -- Queue locks (FIFO via per-thread nodes; hardware RMW) ------------
         QUEUE_SERIES = [
             "mcs",
-            "clh",                  # note: one allocation per lock() — slow
+            "clh",                  # allocates on every lock(): collapses in CXL memory, not in
+                                    # DRAM (Stage A, 2026-12-02)
+            "hopscotch",
         ]
 
         # -- Hierarchical / cohort locks (NUMA-structured) ---------------------
@@ -58,9 +61,9 @@ class Constants:
             "peterson",
             "szymanski",
             # "burns_lamport",  # passes current sweeps; fences added 2026-07-11
-            # "yang",           # its deadlock was fixed in July 2026 and it passes the
-                                # fence-free check (2026-11-23); left out until Phase 8
-                                # rebuilds the sets
+            "yang",             # deadlock fixed July 2026; passes the fence-free check
+                                # (2026-11-23, 2026-12-02); the best software lock on the
+                                # contended workload in both environments (Stage A)
         ]
 
         # -- Elevator locks (designated-waker scan/tree) -----------------------
@@ -70,7 +73,7 @@ class Constants:
             "linear_lamport_elevator",
             "tree_cas_elevator",
             "tree_bl_elevator",
-            "tree_lamport_elevator",   # passes all 2026-07 sweeps (old deadlock note stale)
+            "tree_lamport_elevator",   # hung once at 2 threads (Stage A, CXL, 2026-12-02)
         ]
         ELEVATOR_NCA_SERIES = [        # the one packed layout kept, as the false-sharing control
             "linear_bl_elevator_nca",
@@ -99,12 +102,15 @@ class Constants:
 
         # THE headline comparison: every new design against the measured
         # champion of each classical series (champions per
-        # ELEVATOR_SET_COMPARISON.md §7.8-7.10, this hardware):
+        # ELEVATOR_SET_COMPARISON.md §7.8-7.10: old Mac data, not the CXL host). To be rebuilt
+        # after the full Stage A run on the pruned library, when the user agrees. Stage A
+        # already contradicts the hclh line (it starves threads) and the tree one (the
+        # linear elevators are faster):
         #   unfair spin ..... exp_spin           (absolute throughput ceiling)
         #   ticket .......... ticket             (robustness-per-line champion)
         #   queue ........... mcs                (best strict FIFO at 2-8T)
         #   hierarchical .... hclh               (best ordered at 12T+)
-        #   elevator ........ tree_lamport_elevator (best RMW-free elevator)
+        #   elevator ........ tree_lamport_elevator (best RMW-free elevator in that old data)
         #   elevator ........ linear_bl_elevator (RMW-free, best at 8T)
         #   network base .... periodic_cas       (best base CAS network)
         #   network base .... bitonic_bakery     (RMW-free network champion)
@@ -154,7 +160,7 @@ class Constants:
             "mcs",
             "lamport",
             "lamport_sleeper",
-            # "yang",           # fixed, see above; left out until Phase 8
+            # "yang",           # works (see above); left out until yang_sleeper does
             # "yang_sleeper",   # lacks the July yang fixes and fails the fence-free
                                 # check; waits for Phase 4's sleeping policies
         ]
@@ -200,7 +206,7 @@ class Constants:
         )
 
         # Locks meaningful under CXL/NUMA allocation experiments.
-        # note: CLH allocates per lock() — too slow; peterson very slow.
+        # note: CLH allocates per lock(), which collapses in CXL memory; peterson very slow.
         CXL_SET = (
             [
                 "bakery", "boulangerie", "burns_lamport",

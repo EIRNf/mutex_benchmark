@@ -11,6 +11,7 @@ from scripts.inventory import (
     build_table,
     checks,
     growth,
+    load_behaviour,
     load_catalog,
     load_platforms,
     parse_disassembly,
@@ -40,12 +41,14 @@ class CatalogTests(unittest.TestCase):
         catalog = load_catalog(ROOT / CATALOG)
         platforms = load_platforms(ROOT)
         self.assertTrue(platforms, "no saved facts under inventory/facts")
-        table = build_table(catalog, platforms)
+        source, behaviour = load_behaviour(ROOT)
+        self.assertLessEqual(set(behaviour), set(catalog), "behaviour_groups.csv has a lock the catalog lacks")
+        table = build_table(catalog, platforms, behaviour)
         metas = [meta for meta, _ in platforms]
         keys = [(f"{m['os']}-{m['arch']}", m["arch"]) for m in metas]
         self.assertEqual(checks(table, keys), [])
         unbuilt = sorted(set(catalog) - {row["name"] for row in table})
-        self.assertEqual((ROOT / TABLE).read_text(), render_markdown(table, metas, unbuilt),
+        self.assertEqual((ROOT / TABLE).read_text(), render_markdown(table, metas, unbuilt, source),
                          "inventory/LOCK_INVENTORY.md is stale: run python -m scripts inventory --table-only")
 
 

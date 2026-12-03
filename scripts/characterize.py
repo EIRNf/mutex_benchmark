@@ -1,6 +1,6 @@
 """Characterize every lock of a max-benchmark suite: profiles, groups, champions.
 
-    python -m scripts characterize SUITE_DIR [--out DIR] [--only GLOB] [--clusters N]
+    python -m scripts characterize SUITE_DIR [--out DIR] [--only GLOB] [--clusters N] [--save-groups]
 
 LOCK_PERFORMANCE_PLAN.md Phase 7, for suites like
 experiments/suites/lock_characterization.toml: max throughput runs, one per
@@ -56,6 +56,11 @@ same partition, 0 = no better than chance). A lock whose score is below
 0.1 in some regime has collapsed there; it is set apart as group -1 rather
 than clustered. A lock grouped away from most of its family is listed as a
 finding to explain.
+
+--save-groups also writes the groups to inventory/behaviour_groups.csv, which
+the lock inventory shows beside each lock's family. It then uses only the
+locks in the inventory: a removed lock in an old suite would otherwise count
+as a family of its own and shift every group.
 """
 
 from __future__ import annotations
@@ -76,6 +81,7 @@ from .suite import SUITE_RECORD, run_matches
 
 INVENTORY_CSV = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                              "inventory", "lock_inventory.csv")
+GROUPS_CSV = os.path.join(os.path.dirname(INVENTORY_CSV), "behaviour_groups.csv")
 OUT_DIR = "characterize"
 MIN_NOISE = 0.02
 FAIR_JAIN = 0.9
@@ -671,12 +677,32 @@ def write_summary(result: Characterization, suite_name: str, path: str):
         handle.write("\n".join(lines) + "\n")
 
 
+def write_groups(result: Characterization, source: str, path: str = GROUPS_CSV):
+    """Each lock's measured behaviour, for the inventory (scripts/inventory.py reads it)."""
+    clusters = result.clusters.set_index("lock")["cluster"]
+    with open(path, "w", newline="", encoding="utf-8") as handle:
+        handle.write(f"# source: {source}\n")
+        writer = csv.writer(handle, lineterminator="\n")
+        writer.writerow(["lock", "group", "regimes", "barging_regimes", "lowest_jain", "lowest_slowest_share"])
+        for lock, frame in result.profiles.groupby("lock"):
+            cluster = int(clusters[lock])
+            jain, slowest = frame["jain_cores"].min(), frame["slowest_cores"].min()
+            writer.writerow([lock, "collapsed" if cluster < 0 else cluster, len(frame),
+                             int(frame["barging"].astype(bool).sum()),
+                             "" if np.isnan(jain) else f"{jain:.2f}",
+                             "" if np.isnan(slowest) else f"{slowest:.3f}"])
+
+
 def characterize_suite(suite_dir: str, *, only=(), out_dir: str | None = None,
-                       clusters: int | None = None, inventory_path: str = INVENTORY_CSV) -> Characterization:
+                       clusters: int | None = None, inventory_path: str = INVENTORY_CSV,
+                       save_groups: str | None = None) -> Characterization:
     regimes, points, notes = load_suite(suite_dir, only)
     inventory = read_inventory(inventory_path)
     unknown = sorted(set(points["lock"]) - set(inventory))
-    if unknown:
+    if unknown and save_groups:
+        notes.append(f"left out, not in the inventory: {', '.join(unknown)}")
+        points = points[points["lock"].isin(set(inventory))].reset_index(drop=True)
+    elif unknown:
         notes.append(f"not in the inventory (family unknown): {', '.join(unknown)}")
     med = point_medians(points) if not points.empty else points
     profiles = build_profiles(regimes, med, inventory, shared_state_locks()) \
@@ -708,4 +734,9 @@ def characterize_suite(suite_dir: str, *, only=(), out_dir: str | None = None,
     summary = os.path.join(out_dir, "summary.md")
     write_summary(result, record.get("name", os.path.basename(suite_dir.rstrip("/"))), summary)
     written.append(summary)
+    if save_groups:
+        if result.clusters.empty:
+            raise ConfigError("too few locks to group, so there are no behaviour groups to save")
+        write_groups(result, os.path.basename(os.path.abspath(suite_dir)), save_groups)
+        written.append(save_groups)
     return result

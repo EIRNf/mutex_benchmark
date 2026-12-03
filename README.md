@@ -317,11 +317,15 @@ apart), compared with families, orderings and wait policies by the adjusted
 Rand index. Locks with class-level shared state (unusable as many instances)
 and locks whose releaser mostly retakes the lock ("barging") are flagged.
 
+`--save-groups` also writes the groups to `inventory/behaviour_groups.csv`,
+using only locks still in the inventory; `python -m scripts inventory
+--table-only` then shows them beside each lock's family.
+
 ### Lock inventory (`python -m scripts inventory`)
 
 `inventory/LOCK_INVENTORY.md` says what each registered lock is: the class
-behind the name (so aliases show), its family, design, ordering guarantee and
-wait policy, the atomic read-modify-write instructions its compiled `lock()`
+behind the name (so aliases show), its family, design, ordering guarantee,
+measured behaviour group (from `characterize --save-groups`) and wait policy, the atomic read-modify-write instructions its compiled `lock()`
 and `unlock()` contain, whether it really yields or blocks, its heap use at
 1 / 8 / 64 threads, any state shared by every instance, and known issues.
 

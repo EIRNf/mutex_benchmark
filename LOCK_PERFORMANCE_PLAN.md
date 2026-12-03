@@ -28,7 +28,7 @@ It is updated as the work proceeds; see "Keeping this file current".
 Phases 2–4 were inserted on 2026-11-23 (see the decisions log); the old
 Phases 2–5 are now 5–8.
 
-**Next** (rewritten 2026-12-02; the history it replaced is in the progress log):
+**Next** (rewritten 2026-12-02; the history it replaced is in Findings and the progress log):
 
 1. **Full Stage A on the pruned library**, both environments
    (`experiments/suites/lock_characterization.toml`, 41 locks, ~3.6 h each),
@@ -36,11 +36,12 @@ Phases 2–5 are now 5–8.
    data predates the pruning, which changed the compiled code of 8 of 44 locks
    on GCC 13.3 (progress log), and the DRAM data is a screen. The host needs the
    pruned branch (pushed 2026-12-02): pull it there first.
-2. **Decisions waiting for the user:** the lock-category changes (Findings,
-   "Category review"); a rebuilt `CHAMPIONS_SET`; the native try-lock proposal
+2. **Decisions waiting for the user:** a rebuilt `CHAMPIONS_SET` (after the run
+   above); the native try-lock proposal
    (Claude Doc); Phase 4's two open questions (`park`; RMW in policies).
-3. **Then:** Phase 8's sets and champion tables, Phase 4 stages W0 onward,
-   Stage B/C, TwoPL waiting.
+3. **Then:** regenerate the behaviour groups (`characterize --save-groups`);
+   Phase 8's sets and champion tables, including the TODO on the seven locks in
+   no set; Phase 4 stages W0 onward, Stage B/C, TwoPL waiting.
 4. **Known lock bugs:** hangs in `tree_lamport_elevator` (once, 2 threads),
    `yang_sleeper` (32), `burns_lamport` (72); `hbo` (4 of 15 lock-level runs on arm64); `hclh` starves threads; three sleepers
    (`dijkstra_nonatomic_sleeper`, `lamport_sleeper`, `yang_sleeper`) lose updates
@@ -69,7 +70,7 @@ the run folders in the log and copy them back with `rsync` when asked.
    ./apps/tigon_db_bench/build.sh build/apps/tigon_db_bench
    ```
    `build.sh` must report each `patches/*.patch` as applied or already
-   applied (0001 to 0003).
+   applied (0001 to 0004).
 2. **Record the host** under Findings: `lscpu`; `numactl --hardware` (the
    CXL node has memory and no CPUs; note the distances and free memory per
    node); kernel; CPU governor, turbo and SMT. Which cores are on the socket
@@ -392,7 +393,7 @@ elevators; the network locks.
       load).
 - [x] Network locks: acquire on the non-waker path; balancers rely on their
       locks' fences (two extra full fences per balancer removed).
-- [x] The inventory enforces the rule: `rmw_free = true` on 29 locks; the
+- [x] The inventory enforces the rule: `rmw_free = true` on 29 locks (16 since the 2026-12-02 pruning); the
       Checks fail if any shows an atomic RMW or library synchronisation on
       any platform. x86-64 RMW-free count: 14 → 29 (equal to arm64).
 - [x] **Fence-free sweep after consolidation** (arm64, 2026-11-23, every lock
@@ -657,6 +658,20 @@ uninjected. Each point's run.json entry has the shim's counters per site
 
 - [ ] Rebuild the sets in `constants.py`: series by design, comparison sets by
       measured behaviour.
+- [ ] **TODO: the seven usable locks in no set.** Run and characterize them
+      first, then decide with the user which sets they join (user, 2026-12-02).
+      Not added to any set until then.
+  - [ ] `anderson`: no measurement under this name (`ring_ticket` in the
+        2026-12-02 runs); TODO(fix) shared state.
+  - [ ] `cohortPTicket`, `hmcs`: made-up topology (TODO(topology)).
+  - [ ] `hbo`: hangs (4 of 15 lock-level runs on arm64); made-up topology.
+  - [ ] `knuth_sleeper`: collapsed in both 2026-12-02 runs.
+  - [ ] `yang_sleeper`: loses updates fence-free; hung at 32 threads.
+  - [ ] `umwait`: not in the Stage A suite; needs an Intel host with WAITPKG
+        (the CXL host is AMD) and the compiler define `inc_umwait`
+        (`scripts/builder.py`).
+  The first six run in the full Stage A (`lock_characterization.toml`); then
+  `characterize --save-groups` and `inventory --table-only`.
 - [x] Remove the alias names left by Phase 3 and the Phase 1 aliases (2026-12-02, with the pruning).
 - [ ] Update the champion tables in the two docs.
 
@@ -664,10 +679,10 @@ uninjected. Each point's run.json entry has the shim's counters per site
 
 | Claim | Source | Test | Result |
 |---|---|---|---|
-| RMW-freedom is essentially free | `ELEVATOR_SET_COMPARISON.md` §7.8 point 1 | Pairs differing only in primitive (`linear_bl_elevator` vs `linear_cas_elevator`, `wf_bitonic_bakery` vs `wf_bitonic_cas`), within and across sockets | partly (Stage A, one socket): holds for the elevators (`bl`/`cas` 0.93-1.24 on roof, 0.97-1.22 contended, CXL and DRAM); not for the waiting filter on roof (`wf_bitonic_bakery`/`_cas` 0.71 on CXL and 0.65 in DRAM at 8 threads), about even on contended and light (0.86-1.06) |
+| RMW-freedom is essentially free | `ELEVATOR_SET_COMPARISON.md` §7.8 point 1 | Pairs differing only in primitive (`linear_bl_elevator` vs `linear_cas_elevator`, `wf_bitonic_bakery` vs `wf_bitonic_cas`), within and across sockets | partly (Stage A, one socket): holds for the elevators up to 24 threads (`linear_bl`/`linear_cas` 0.93-1.24 on CXL roof, 0.98-1.48 on DRAM roof, 0.97-1.22 contended; `tree_bl`/`tree_cas` 0.93-1.17 roof, 0.89-1.12 contended); not for the waiting filter on roof (`wf_bitonic_bakery`/`_cas` 0.71 on CXL and 0.65 in DRAM at 8 threads), 0.39 in DRAM at 12 threads; about even on contended and light up to 32 threads (0.86-1.09) |
 | Families separate by regime; the 12–16 thread inversion | §7.8 points 2–3 | Oversubscription regime with wait policy recorded; pairs differing only in wait policy | open |
-| Network-shaped fair locks beat ticket 1.5–1.9× at saturation | `COUNTING_LOCKS.md` §3 point 2 | Saturated FIFO regime, pinned | partly (Stage A, CXL, 8-48 threads): `wf_bitonic_cas` beats `ticket` 1.4-1.8x contended and 1.9-3.2x on roof; `seq_bitonic_cas`, `lw_periodic_cas`, `periodic_cas` and `bitonic_bakery` are 0.8-1.3x contended, so it is the waiting filter, not the network shape |
-| Designs F and G do not separate from B | `COUNTING_LOCKS.md` §3 point 4 | Oversubscription regime | contradicted for G at 8-24 threads (Stage A, CXL): `hb_bitonic_cas`/`seq_bitonic_cas` 0.66-0.95. F (`bo_*`) was removed |
+| Network-shaped fair locks beat ticket 1.5–1.9× at saturation | `COUNTING_LOCKS.md` §3 point 2 | Saturated FIFO regime, pinned | partly (Stage A, CXL, 8-48 threads): `wf_bitonic_cas` beats `ticket` 1.3-1.8x contended and 1.9-3.2x on roof; `seq_bitonic_cas`, `lw_periodic_cas`, `periodic_cas` and `bitonic_bakery` are 0.8-1.3x contended, so it is the waiting filter, not the network shape |
+| Designs F and G do not separate from B | `COUNTING_LOCKS.md` §3 point 4 | Oversubscription regime | contradicted for G at 8-24 threads (Stage A, CXL): `hb_bitonic_cas`/`seq_bitonic_cas` 0.66-0.98. F (`bo_*`) was removed |
 | One champion per series | `CHAMPIONS_SET` comment | Per-series ranks with CIs, per regime | open |
 | Hierarchical locks win across sockets | design intent | After the topology fix, scatter pinning | blocked (topology TODO) |
 | `software_cxl` is RMW-free | `constants.py` | Phase 1 disassembly | arm64: 11/11 yes. x86-64 (Apple clang): 5/11 in November; `lamport`, `peterson`, `knuth`, `linear_lamport_elevator`, `tree_bl_elevator`, `tree_lamport_elevator` compiled seq_cst stores to `xchg`. **Confirmed since Phase 3: 11/11 on arm64, x86-64 macOS and the Linux host's facts (2026-11-30)** |
@@ -781,6 +796,10 @@ uninjected. Each point's run.json entry has the shim's counters per site
   `sweep_max`, which lowers one experiment's sweep `stop` in the named
   environments only (`scripts/suite.py`, README, `tests/test_suite.py`); the
   lock code, shim and Tigon patches are unchanged.
+- **2026-12-02 (user):** apply the category review's changes (Findings,
+  "Category review"); `CHAMPIONS_SET` waits for the full Stage A run.
+- **2026-12-02 (user):** the seven usable locks in no set are not added yet:
+  run and characterize them first (TODO in Phase 8).
 
 ## Findings
 
@@ -1483,10 +1502,12 @@ uninjected. Each point's run.json entry has the shim's counters per site
     (unfair: slowest thread 0.2%) wait for DRAM; `seq_periodic_cas` (0.78),
     `bo_bitonic_cas` (0.74), `hb_*` (0.69-0.71) are the slow-path designs.
 
-- **Category review (2026-12-02, user's request; nothing changed in the sets):**
+- **Category review (2026-12-02, user's request; applied the same day, see the last point):**
   - *The family says what a lock is, not how it behaves.* Stage A's groups
     matched the wait policy (adjusted Rand index 0.77), not the family (0.16) or
-    the ordering (0.16). Kept locks on CXL fall into: handoff (queue, ticket,
+    the ordering (0.16), over all 83 locks of the CXL run. With only the 41 kept
+    locks: CXL wait 0.58-0.70, family 0.09-0.12, depending on the number of
+    groups; DRAM screen wait 0.30-0.58, family about 0. Kept locks on CXL fall into: handoff (queue, ticket,
     elevator, network, counting, `hmcs`, `cohortPTicket`), barging
     test-and-set (`exp_spin`, `hbo`), other test-and-set or yield
     (`hard_spin`, `cxl_fast_exp`, `cpp_std`, `dijkstra`, `lamport`, `yang`,
@@ -1496,7 +1517,7 @@ uninjected. Each point's run.json entry has the shim's counters per site
     `knuth_sleeper`, `clh` on CXL).
   - *One entry contradicts its catalog ordering:* `hclh` is "bounded overtaking"
     but starves threads: at 24 threads on CXL roof the slowest thread made 4,059
-    acquisitions, the median 105,634, the fastest 6.8M; in DRAM at 12 threads one
+    acquisitions, the median 119,268, the fastest 6.8M (over 3 repetitions the slowest made 1,501-4,059); in DRAM at 12 threads one
     group of four made 20k each, another 2.0M. Its high throughput scores come
     with that. `hmcs` is close to fair (Jain 0.89).
   - *Series and comments out of date:* `QUEUE_SERIES` lacks `hopscotch`;
@@ -1507,10 +1528,17 @@ uninjected. Each point's run.json entry has the shim's counters per site
     command uses `TICKET_`, `QUEUE_` or `HIERARCHICAL_SERIES`; 8 comparable locks
     are in no set (`anderson`, `cohortPTicket`, `hbo`, `hmcs`, `yang`,
     `yang_sleeper`, `knuth_sleeper`, and `umwait`, not run here).
-  - *Proposed, for the user to decide:* keep the families; add a measured
-    behaviour group beside them, regenerated by `characterize`; mark `hclh`
-    unfair; fix the series above; rebuild `CHAMPIONS_SET` only after the full
-    run on the pruned library.
+  - *Applied (2026-12-02, user):* families kept; `characterize --save-groups`
+    writes `inventory/behaviour_groups.csv` and the inventory shows the group,
+    barging and worst fairness beside each lock (catalogued locks only, so
+    removed ones do not shift the groups); `hclh` catalogued unfair; `hopscotch`,
+    `cxl_fast_exp` and `yang` added to their series, which changes only the
+    `base` set (27 to 29 locks); stale comments fixed. The saved groups come from
+    the CXL run of the 83-lock library (40 of the kept locks; `anderson` was
+    `ring_ticket` there): regenerate them after the full run. Not changed:
+    `CHAMPIONS_SET` (after that run, with the user), and seven comparable locks
+    still in no set (`anderson`, `cohortPTicket`, `hbo`, `hmcs`,
+    `knuth_sleeper`, `yang_sleeper`, `umwait`): the TODO in Phase 8.
 
 - **Stage A, DRAM screen against the CXL run (2026-12-02,
   `data/20261202T214213121590-lock_characterization-dram`; per-lock table in
@@ -2030,3 +2058,9 @@ uninjected. Each point's run.json entry has the shim's counters per site
   `dijkstra_nonatomic_sleeper` 10/15 (4 and 8 threads), hangs `hbo` 4/15, the
   controls `null` and `unfenced_ticket` 15/15; every other lock passes every
   run. No new `[[checks]]` entry was added to `inventory/fence_check.toml`.
+- **2026-12-02:** pushed the pruning, its audit (`3acd57f`) and the tag. Then
+  applied the category changes (Findings) and corrected figures that audit had
+  published: the elevator and `wf_bitonic_bakery` ranges, the lower end of
+  `wf_bitonic_cas` over `ticket`, the upper end of `hb`/`seq`, `hclh`'s median.
+  No conclusion changes; the adjusted Rand indices are now also given for the
+  kept locks only. Python tests 150/150 on macOS.

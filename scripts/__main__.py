@@ -196,6 +196,11 @@ def _build_parser():
         help="number of behaviour groups (default: the number of families present)",
     )
     characterize.add_argument("--out", metavar="DIR", help="output folder (default: SUITE_DIR/characterize)")
+    characterize.add_argument(
+        "--save-groups", action="store_true",
+        help="also save the behaviour groups to inventory/behaviour_groups.csv, using only locks in "
+             "the inventory, and regenerate nothing else (then run `inventory --table-only`)",
+    )
 
     inventory = commands.add_parser(
         "inventory",
@@ -342,9 +347,10 @@ def _characterize(parser, ns):
     suite_dir = os.path.abspath(ns.suite_dir)
     out_dir = os.path.abspath(ns.out) if ns.out else None
     setup()
-    from .characterize import characterize_suite  # imports the plotting stack
+    from .characterize import GROUPS_CSV, characterize_suite  # imports the plotting stack
     try:
-        result = characterize_suite(suite_dir, only=ns.only, out_dir=out_dir, clusters=ns.clusters)
+        result = characterize_suite(suite_dir, only=ns.only, out_dir=out_dir, clusters=ns.clusters,
+                                    save_groups=GROUPS_CSV if ns.save_groups else None)
     except ConfigError as exc:
         parser.error(str(exc))
     for note in result.notes:
@@ -356,6 +362,8 @@ def _characterize(parser, ns):
             f"{row.family}={row.champion}" for row in result.families.itertuples()))
     for path in result.written:
         print(f"  {path}")
+    if ns.save_groups:
+        print("Next: python -m scripts inventory --table-only (puts the groups in the lock inventory)")
     return 0
 
 

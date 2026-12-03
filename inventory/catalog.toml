@@ -9,7 +9,9 @@
 #                software | elevator | network | counting
 #   design       one or two sentences: what the lock does
 #   ordering     FIFO | bounded overtaking | starvation-free |
-#                deadlock-free only | unfair | none   (what the design guarantees)
+#                deadlock-free only | unfair | none   (what the design guarantees,
+#                unless a measurement contradicts it: then what was measured, and
+#                `issues` says so)
 #   wait         pure spin | spin then yield | yield | backoff | block | poll |
 #                sleep | OS lock | none   (checked against the binary)
 #   wait_detail  how, in a few words
@@ -160,10 +162,10 @@ issues = "TODO(rework) (user, 2026-12-02): kept, but needs modification (real to
 file = "HCLH_lock.cpp"
 family = "hierarchical"
 design = "Hierarchical CLH: per-cohort CLH queues splice into the parent queue; the lock passes within a cohort up to a threshold."
-ordering = "bounded overtaking"
+ordering = "unfair"
 wait = "spin then yield"
 wait_detail = "LockSpinWait"
-issues = "TODO(rework) (user, 2026-12-02): kept, but needs modification (real topology; state through ALLOCATE so CXL placement reaches it). Topology is made up: every thread is placed on the init thread's socket (TODO(topology))."
+issues = "Starves threads, though the design bounds overtaking (catalogued so until 2026-12-02): CXL roof, 24 threads, 3 s, slowest thread 1,501-4,059 acquisitions and fastest 5.7-6.8 million in each of 3 repetitions. TODO(rework) (user, 2026-12-02): kept, but needs modification (real topology; state through ALLOCATE so CXL placement reaches it). Topology is made up: every thread is placed on the init thread's socket (TODO(topology))."
 
 [cohortPTicket]
 file = "cohortPTicket_lock.cpp"

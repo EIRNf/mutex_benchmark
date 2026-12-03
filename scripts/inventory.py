@@ -38,6 +38,7 @@ CATALOG = INVENTORY_DIR / "catalog.toml"
 FACTS_DIR = INVENTORY_DIR / "facts"
 TABLE = INVENTORY_DIR / "LOCK_INVENTORY.md"
 CSV_OUT = INVENTORY_DIR / "lock_inventory.csv"
+BEHAVIOUR = INVENTORY_DIR / "behaviour_groups.csv"  # written by `characterize --save-groups`
 
 PROBE = Path("apps") / "lock_inventory" / "lock_inventory"
 LIBRARY_NAMES = ("libutils.dylib", "libutils.so")
@@ -734,7 +735,18 @@ def aliases(rows: dict[str, dict]) -> dict[str, list[str]]:
     return {cls: sorted(names) for cls, names in by_class.items() if len(names) > 1}
 
 
-def build_table(catalog: dict[str, dict], platforms: list[tuple[dict, dict[str, dict]]]) -> list[dict]:
+def load_behaviour(root: Path = Path(".")) -> tuple[str, dict[str, dict]]:
+    """(source suite, lock -> measured behaviour) as `characterize --save-groups` wrote it; empty if absent."""
+    path = root / BEHAVIOUR
+    if not path.exists():
+        return "", {}
+    with open(path, encoding="utf-8", newline="") as handle:
+        source = handle.readline().removeprefix("# source:").strip()
+        return source, {row["lock"]: row for row in csv.DictReader(handle)}
+
+
+def build_table(catalog: dict[str, dict], platforms: list[tuple[dict, dict[str, dict]]],
+                behaviour: dict[str, dict] | None = None) -> list[dict]:
     if not platforms:
         raise InventoryError(f"no platform facts in {FACTS_DIR}; run with --build first")
     reference_meta, reference = platforms[0]
@@ -757,6 +769,11 @@ def build_table(catalog: dict[str, dict], platforms: list[tuple[dict, dict[str, 
             "reported_name": ref.get("reported_name", ""),
             "design": entry.get("design", ""),
             "ordering": entry["ordering"],
+            "behaviour_group": (behaviour or {}).get(name, {}).get("group", ""),
+            "behaviour_regimes": (behaviour or {}).get(name, {}).get("regimes", ""),
+            "behaviour_barging_regimes": (behaviour or {}).get(name, {}).get("barging_regimes", ""),
+            "behaviour_lowest_jain": (behaviour or {}).get(name, {}).get("lowest_jain", ""),
+            "behaviour_lowest_slowest_share": (behaviour or {}).get(name, {}).get("lowest_slowest_share", ""),
             "wait": entry["wait"],
             "wait_detail": entry.get("wait_detail", ""),
             "file": entry.get("file", ""),
@@ -935,11 +952,42 @@ def summary(table: list[dict], keys: list[tuple[str, str]]) -> list[str]:
     return lines
 
 
+def behaviour_cell(row: dict) -> str:
+    group = row.get("behaviour_group", "")
+    if not group:
+        return "not measured"
+    parts = [group if group == "collapsed" else f"group {group}"]
+    if row["behaviour_barging_regimes"] not in ("", "0"):
+        parts.append(f"barges in {row['behaviour_barging_regimes']} of {row['behaviour_regimes']} regimes")
+    if row["behaviour_lowest_jain"]:
+        parts.append(f"lowest Jain {row['behaviour_lowest_jain']}, "
+                     f"slowest thread {row['behaviour_lowest_slowest_share']} of the mean")
+    return "; ".join(parts)
+
+
+def behaviour_section(table: list[dict], source: str) -> list[str]:
+    groups: dict[str, list[str]] = {}
+    for row in table:
+        if row.get("behaviour_group"):
+            groups.setdefault(row["behaviour_group"], []).append(row["name"])
+    if not groups:
+        return []
+    order = sorted(groups, key=lambda g: (g == "collapsed", int(g) if g.isdigit() else 0))
+    lines = ["## Measured behaviour groups", "",
+             f"From `{source}`, by `python -m scripts characterize --save-groups` (see "
+             "`scripts/characterize.py` for the method). The families below say what a lock is; these "
+             "say how it performed. Group numbers mean nothing across runs.", ""]
+    lines += [f"- **{'Collapsed' if g == 'collapsed' else 'Group ' + g}:** " +
+              ", ".join(f"`{n}`" for n in groups[g]) + "." for g in order]
+    return lines + [""]
+
+
 def wait_cell(row: dict) -> str:
     return f"{row['wait']}: {row['wait_detail']}" if row["wait_detail"] else row["wait"]
 
 
-def render_markdown(table: list[dict], platforms: list[dict], unbuilt: list[str] = ()) -> str:
+def render_markdown(table: list[dict], platforms: list[dict], unbuilt: list[str] = (),
+                    behaviour_source: str = "") -> str:
     keys = [(f"{m['os']}-{m['arch']}", platform_label(m)) for m in platforms]
     lines = [
         "# Lock inventory",
@@ -964,6 +1012,10 @@ def render_markdown(table: list[dict], platforms: list[dict], unbuilt: list[str]
         "- **Ordering** (what the design guarantees): FIFO; bounded overtaking (a waiter can be passed",
         "  a bounded number of times); starvation-free (every waiter gets in, no bound); deadlock-free",
         "  only (a waiter can starve); unfair (no ordering at all).",
+        "- **Behaviour, measured**: the group the lock's throughput puts it in (next section), whether the",
+        "  releasing thread mostly retakes the lock (\"barges\"), and the fairness at all cores, worst over",
+        "  the regimes. Ordering above is what the catalog records; where a measurement contradicts the",
+        "  design, the catalog records the measurement and the known issues say why.",
         "- **Wait, designed**: from the source. **Wait, built**: what `lock()` reaches in the first",
         "  platform's binary: a spin hint (`pause`/`yield` instruction), `sched_yield`, a sleep, or an",
         "  OS wait. The two are checked against each other (see Checks).",
@@ -978,7 +1030,8 @@ def render_markdown(table: list[dict], platforms: list[dict], unbuilt: list[str]
         "- **Shared by every instance**: static or `thread_local` data that `lock()`/`unlock()` use.",
         "",
     ]
-    columns = ["Name", "Runs as", "Design", "Ordering", "Wait, designed", "Wait, built"] + \
+    lines += behaviour_section(table, behaviour_source)
+    columns = ["Name", "Runs as", "Design", "Ordering", "Behaviour, measured", "Wait, designed", "Wait, built"] + \
               [f"Atomic RMW, lock / unlock: {label}" for _, label in keys] + \
               ["Heap (1 / 8 / 64 threads)", "Shared by every instance", "Known issues", "Notes"]
     for family, heading in FAMILIES.items():
@@ -999,7 +1052,7 @@ def render_markdown(table: list[dict], platforms: list[dict], unbuilt: list[str]
             alloc = row["allocations_per_acquisition"]
             if alloc not in ("", "0", "0.0") and float(alloc) > 0:
                 issues = (issues + " " if issues else "") + f"{float(alloc):g} heap allocation per acquisition."
-            cells = [f"`{row['name']}`", runs_as, row["design"], row["ordering"], wait_cell(row),
+            cells = [f"`{row['name']}`", runs_as, row["design"], row["ordering"], behaviour_cell(row), wait_cell(row),
                      wait_as_built(row, keys[0][0])]
             cells += [rmw_cell(row, key) for key, _ in keys]
             cells += [f"{memory_cell(row)} ({growth(row)})", type_wide_state(row), issues, row["notes"]]
@@ -1018,10 +1071,10 @@ def _cell(text) -> str:
 
 
 def write_table(table: list[dict], platforms: list[dict], root: Path = Path("."),
-                unbuilt: list[str] = ()) -> list[Path]:
+                unbuilt: list[str] = (), behaviour_source: str = "") -> list[Path]:
     md = root / TABLE
     md.parent.mkdir(parents=True, exist_ok=True)
-    md.write_text(render_markdown(table, platforms, unbuilt), encoding="utf-8")
+    md.write_text(render_markdown(table, platforms, unbuilt, behaviour_source), encoding="utf-8")
     out = root / CSV_OUT
     with open(out, "w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(table[0]))
@@ -1048,6 +1101,7 @@ def inventory(build_dirs: list[Path], *, build: bool, root: Path = Path(".")) ->
         write_facts(meta, rows, path)
         written.append(path)
     platforms = load_platforms(root)
-    table = build_table(catalog, platforms)
+    source, behaviour = load_behaviour(root)
+    table = build_table(catalog, platforms, behaviour)
     unbuilt = sorted(set(catalog) - {row["name"] for row in table})
-    return written + write_table(table, [meta for meta, _ in platforms], root, unbuilt)
+    return written + write_table(table, [meta for meta, _ in platforms], root, unbuilt, source)
