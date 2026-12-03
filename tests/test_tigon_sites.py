@@ -5,6 +5,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from scripts import shim, tigon_stats
 from scripts.config import ConfigError, RunPaths, load_config, with_run_defaults
@@ -26,6 +27,14 @@ def tigon_run(*overrides, reuse=False, run_dir=None):
     else:
         paths = RunPaths.for_new_run(cfg.name, run_dir=run_dir)
     return resolve_run(cfg, paths, skip_build=False)
+
+
+# No registered lock shares state between instances any more (clh and anderson did, until
+# 2026-12-03), so the refusal is tested with facts like the ones those two had.
+shared_state = mock.patch.object(shim, "_instance_state", lambda: {
+    "clh": {"static": ["CLHMutex::tail"], "thread_local": ["CLHMutex::node"]},
+    "anderson": {"static": [], "thread_local": ["AndersonMutex::my_ticket_"]},
+})
 
 
 def flag(command, name):
@@ -163,6 +172,7 @@ class SitePathTests(unittest.TestCase):
         # Each entry is its own lock in the results.
         self.assertIn("exp_spin@wrapper-tigon_ycsb", get_data_file_name(run, "exp_spin@wrapper", 0, threads=4))
 
+    @shared_state
     def test_a_lock_that_cannot_be_injected_is_refused_on_every_path(self):
         run = tigon_run("locks.include=ticket@direct,clh@wrapper", "tigon.sites=latch")
         self.assertEqual(run.mutex_names, ["ticket@direct"])
@@ -170,6 +180,13 @@ class SitePathTests(unittest.TestCase):
 
 
 class InstanceTests(unittest.TestCase):
+    def test_no_registered_lock_shares_state_between_instances(self):
+        self.assertEqual(shim._instance_state(), {})
+        run = tigon_run("locks.include=ticket,clh,anderson,hclh,ttas", "tigon.sites=latch,btree")
+        self.assertEqual(run.mutex_names, ["ticket", "clh", "anderson", "hclh", "ttas"])
+        self.assertEqual(run.refused_locks, {})
+
+    @shared_state
     def test_locks_whose_instances_share_state_are_left_out(self):
         for sites in ("latch", "btree", "latch,btree"):
             run = tigon_run("locks.include=ticket,clh,anderson", f"tigon.sites={sites}")
@@ -186,6 +203,7 @@ class InstanceTests(unittest.TestCase):
     def test_a_function_local_static_does_not_make_one_lock(self):
         self.assertIsNone(shim.tigon_unusable("exp_spin", ["latch", "btree"]))
 
+    @shared_state
     def test_nothing_left_is_an_error(self):
         with self.assertRaisesRegex(ConfigError, "no lock in the selection"):
             tigon_run("locks.include=clh", "tigon.sites=latch")
@@ -207,6 +225,7 @@ class StatsTests(unittest.TestCase):
         self.assertEqual(stats["sites"]["latch"], {"claimed": 5, "found_held": 9115})
         self.assertEqual(stats["sites"]["btree"]["claimed"], 973)
 
+    @shared_state
     def test_run_json_records_the_injection_and_every_points_counters(self):
         with tempfile.TemporaryDirectory() as tmp:
             run_dir = os.path.join(tmp, "run")

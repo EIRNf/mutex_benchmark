@@ -10,7 +10,9 @@
 #include <thread>
 #include <vector>
 #include <memory>
+#include <cassert>
 #include <cstdint>
+#include <set>
 
 
 namespace hmcs {

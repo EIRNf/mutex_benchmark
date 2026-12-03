@@ -52,6 +52,7 @@
 #include "../lock/yang_lock.cpp"
 #include "../lock/yang_sleeper_lock.cpp"
 #include "../lock/hardspin_lock.hpp"
+#include "../lock/ttas_lock.cpp"
 #include "../lock/hbo_lock.cpp"
 #include "../lock/cohortPTicket_lock.cpp"
 #include "../lock/HCLH_lock.cpp"
@@ -249,6 +250,7 @@ static const std::unordered_map<std::string, MutexKind> kMutexTable = {
     {"dijkstra", MK(DijkstraMutex)},
     {"dijkstra_nonatomic_sleeper", MK(DijkstraNonatomicSleeperMutex)},
     {"hard_spin", MK(HardSpinLock)},
+    {"ttas", MK(TTASLock)},
     {"exp_spin", MK(ExponentialSpinLock)},
     {"cxl_fast_exp", MK(CXLFastExpLock)},
     {"wait_spin", MK(WaitSpinLock)},

@@ -11,6 +11,7 @@ from scripts.inventory import (
     build_table,
     checks,
     growth,
+    is_rmw_free,
     load_behaviour,
     load_catalog,
     load_platforms,
@@ -192,6 +193,19 @@ class TableTests(unittest.TestCase):
         self.assertEqual(len(found), 2)
         self.assertIn("designed to wait by *pure spin*, but its `lock()` reaches yield", found[0])
         self.assertIn("shared by every instance", found[1])
+
+    def test_a_lock_newer_than_the_first_platforms_facts_is_described_from_another(self):
+        catalog = {name: {"family": "ticket", "ordering": "FIFO", "wait": "spin then yield", "design": "d"}
+                   for name in ("old", "new")}
+        fact = lambda name, waits: {"name": name, "class": name.title(), "waits": waits, "static_data": "",
+                                    "thread_local": "", "rmw_lock": "exchange"}
+        linux, mac = {"old": fact("old", "yield")}, {n: fact(n, "yield") for n in ("old", "new")}
+        table = build_table(catalog, [({"os": "linux", "arch": "x86_64"}, linux),
+                                      ({"os": "darwin", "arch": "arm64"}, mac)])
+        row = next(r for r in table if r["name"] == "new")
+        self.assertEqual(row["class"], "New")
+        self.assertFalse(is_rmw_free(row, "linux-x86_64"))     # unknown there, not free of them
+        self.assertEqual(checks(table, [("linux-x86_64", "x86-64"), ("darwin-arm64", "arm64")]), [])
 
     def test_memory_growth(self):
         row = lambda b1, b8, b64: {"bytes_1": b1, "bytes_8": b8, "bytes_64": b64}

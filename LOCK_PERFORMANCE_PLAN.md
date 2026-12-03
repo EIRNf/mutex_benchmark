@@ -16,7 +16,7 @@ It is updated as the work proceeds; see "Keeping this file current".
 | Phase | What | Status |
 |---|---|---|
 | 0 | Fix the max benchmark | done; pinning, warmup and the fence-free check confirmed on the CXL host by Stage A's data (audit 2026-12-02). Open: the pinned old/new roof check |
-| 1 | Inventory of what each lock is | done; rerun 2026-12-02 after the pruning (46 locks). The Linux facts are the host's from 2026-11-30, not rerun |
+| 1 | Inventory of what each lock is | done; rerun 2026-12-02 after the pruning (46 locks) and 2026-12-03 for `ttas` and the rewritten `clh`, `hclh`, `anderson` (47 locks, macOS). The Linux facts are the host's from 2026-11-30, not rerun: they have no row for those four |
 | 2 | Fence correctness | arm64 sweep done 2026-11-23 and repeated on the pruned library 2026-12-02 (same verdicts: 3 sleepers fail, `hbo` hangs, the rest pass); the sleepers' missing fences added the same day, they pass now, and `hbo`'s hang fixed, so every lock built on this Mac but the controls passes; x86 attempt on the host inconclusive (the control passes there), kept informational. No benchmark fences its critical section any more (2026-12-02; max keeps the opt-in `--cs-fence` diagnostic). Open: the static review |
 | 3 | Consolidate the software locks, and the Phase 1 fixes | done but for three open items: fence points in the catalog, the fence trims on the host, the sleepers (Phase 4) |
 | 4 | Wait policies | planned 2026-12-02 (user), not started; the interface and spinning policies exist (Phase 3) |
@@ -31,7 +31,7 @@ Phases 2–5 are now 5–8.
 **Next** (rewritten 2026-12-02; the history it replaced is in Findings and the progress log):
 
 1. **Full Stage A on the pruned library**, both environments
-   (`experiments/suites/lock_characterization.toml`, 41 locks, ~3.6 h each),
+   (`experiments/suites/lock_characterization.toml`, 42 locks, ~3.7 h each),
    on a quiet machine with the clock fixed (see its header). The existing CXL
    data predates the pruning, which changed the compiled code of 8 of 44 locks
    on GCC 13.3 (progress log), and the DRAM data is a screen. The host needs the
@@ -44,7 +44,8 @@ Phases 2–5 are now 5–8.
    no set; Phase 4 stages W0 onward, Stage B/C, TwoPL waiting.
 4. **Known lock bugs:** hangs in `tree_lamport_elevator` (once, 2 threads),
    `yang_sleeper` (32, before its fences were added: not retested on the host),
-   `burns_lamport` (72); `hclh` starves threads. Fixed 2026-12-02: `hbo`'s
+   `burns_lamport` (72). Fixed 2026-12-03 by rewriting it: `hclh` starved
+   threads. Fixed 2026-12-02: `hbo`'s
    hang and the three sleepers that lost updates fence-free.
 
 Rules: ask the user before changing lock code, the shim or the Tigon patches,
@@ -483,8 +484,8 @@ lock is fixed, renamed or removed, delete its tag and update this table.
 
 | Tag | Meaning | Where |
 |---|---|---|
-| `TODO(rework)` | kept, but needs modification before its results mean what its name says (user, 2026-12-02) | `clh` (a node allocated per acquisition, static tail), `hclh`, `hmcs`, `hbo`, `cohortPTicket` (topology made up; state outside ALLOCATE) |
-| `TODO(fix)` | known defect | `anderson` (was `ring_ticket`): the holder's ticket is a static thread_local shared by every instance; `yang_sleeper`: semaphores never constructed, slots not zeroed, `release()` past the maximum, leaks in `destroy()` (left for Phase 4's replacement, user 2026-12-02) |
+| `TODO(rework)` | kept, but needs modification before its results mean what its name says (user, 2026-12-02) | `hmcs`, `hbo`, `cohortPTicket` (topology made up; state outside ALLOCATE). `clh` and `hclh` were rewritten 2026-12-03 |
+| `TODO(fix)` | known defect | `yang_sleeper`: semaphores never constructed, slots not zeroed, `release()` past the maximum, leaks in `destroy()` (left for Phase 4's replacement, user 2026-12-02) |
 | `TODO(topology)` | hierarchical lock with a made-up topology | `cohortPTicket`, `hbo`, `HMCS`, `HCLH`, and `HIERARCHICAL_SERIES` in `constants.py` |
 
 
@@ -505,7 +506,7 @@ dynamics, and use it to replace the sleeper locks. Earlier (user,
 | `Wait` template, calls `Wait::notify` | `bakery`, `boulangerie`, `burns_lamport`, `dijkstra`, `knuth`, `lamport`, `peterson`, `szymanski`, the linear and tree elevators |
 | `Wait` template, no `notify` yet | `yang` |
 | fixed spin-then-yield macro (`LockSpinWait` or the network and counting macros) | `mcs`, `clh`, `hopscotch`, `ticket`, `anderson`, `hclh`, `hmcs`, `cohortPTicket`, the network and counting locks |
-| own retry loop on an atomic | `exp_spin`, `hard_spin`, `cxl_fast_exp`, `hbo` |
+| own retry loop on an atomic | `exp_spin`, `hard_spin`, `ttas`, `cxl_fast_exp`, `hbo` |
 | own sleeping code: the locks to replace | `wait_spin`, `lamport_sleeper`, `dijkstra_nonatomic_sleeper` (one `SleepSlot` semaphore per lock), `knuth_sleeper` (a semaphore per thread, 50 us timed waits), `yang_sleeper` (a semaphore per thread) |
 
 Each sleeper is a separate copy of an algorithm, so it misses fixes made to
@@ -665,7 +666,8 @@ uninjected. Each point's run.json entry has the shim's counters per site
       first, then decide with the user which sets they join (user, 2026-12-02).
       Not added to any set until then.
   - [ ] `anderson`: no measurement under this name (`ring_ticket` in the
-        2026-12-02 runs); TODO(fix) shared state.
+        2026-12-02 runs); its shared state is fixed (2026-12-03).
+  - [ ] `ttas` (the eighth, added 2026-12-03): in the Stage A suite, in no set.
   - [ ] `cohortPTicket`, `hmcs`: made-up topology (TODO(topology)).
   - [ ] `hbo`: hang fixed 2026-12-02, so its earlier data is from the old code; made-up topology.
   - [ ] `knuth_sleeper`: collapsed in both 2026-12-02 runs.
@@ -812,9 +814,29 @@ uninjected. Each point's run.json entry has the shim's counters per site
   than leave them failing until Phase 4; investigate `hbo`'s hang.
 - **2026-12-02 (user):** apply the `hbo` fix. Leave `yang_sleeper`'s remaining
   defects for Phase 4, which replaces it; describe the fix in a TODO in its file.
+- **2026-12-03 (user):** fix `clh`, `hclh` and `anderson` from the reference
+  implementations in `LOCK_LIBRARY_COMPARISON.md`, and add a test-and-test-and-set
+  spin lock. (My choices: LiTL's plain TTAS, with no back-off and no yield, under the
+  name `ttas`; it joins no set until it is characterized, as decided for the other
+  locks on 2026-12-02; `hclh`'s cluster is the thread id / 8, with the topology still TODO.)
 
 ## Findings
 
+- **2026-12-02, `hclh` is not the HCLH lock, and its threshold is never
+  reached** (found by reading, while comparing with libslock; nothing run).
+  Each waiter spins on its own node behind a `next` pointer, level by level:
+  the HMCS shape with HCLH field names. libslock's `src/hclh.c` is the real
+  algorithm (local queue spliced into a global one, spinning on the
+  predecessor). The hand-off test compares `cluster_id` with the level's
+  threshold (`HCLH_lock.cpp:165`), but `cluster_id` is the level number
+  (`init(L->level)`) and is never incremented: 1 < 4 at a core, 2 < 8 at a
+  socket. So a queue that always has a successor keeps the lock. That fits the
+  starvation in Stage A; not tested as its cause (the rewrite does not starve
+  threads on macOS, where the old code did at 16 threads). The catalog's `design` text
+  ("per-cohort CLH queues splice into the parent queue") described HCLH, not
+  this code. **Rewritten 2026-12-03** from libslock's (progress log); line numbers
+  here are the old file's. The other divergences are in
+  `LOCK_LIBRARY_COMPARISON.md`.
 - **`hbo` hung because it waited for the lock's value to change while the lock is
   free (2026-12-02, macOS arm64; fixed the same day, user).**
   - *Bug:* `hbo_lock.cpp`'s slow path, when the holder is on another node, waits
@@ -2161,3 +2183,55 @@ uninjected. Each point's run.json entry has the shim's counters per site
   the suite ends: it builds once at the start, but each child run starts fresh
   Python and records the commit checked out at that moment, so run.json would
   name the new commit for the old binary.
+- **2026-12-02:** the library compared with three others by reading their
+  sources (user's request): concurrent-locking (`cd94a79`), LiTL (`916469c`) and
+  libslock (`3d81d2e`). Result in `LOCK_LIBRARY_COMPARISON.md`: which of their
+  files match each of our 46 locks (19 same, 9 variants, 7 related, 1 by name
+  only, 10 none), with divergences; the locks we lack, by our families; the
+  categories they would add. No lock code, catalog entry or set changed
+  (committed with the next entry).
+- **2026-12-03:** `clh`, `hclh` and `anderson` rewritten from the reference
+  implementations, `ttas` added (user's request; committed and pushed with this entry).
+  47 registered names.
+  - *`clh`* (libslock, LiTL `clh.c`): a thread takes over its predecessor's node at
+    unlock; nodes, tail and per-thread entries in one `ALLOCATE` region. No
+    allocation per acquisition, no static state.
+  - *`hclh`* (libslock `hclh.c`): the real algorithm, see the Findings entry. All
+    state in one `ALLOCATE` region. The cluster is thread id / 8
+    (`HCLH_THREADS_PER_CLUSTER`), still `TODO(topology)`; it must not change for a
+    thread, or the lock can deadlock.
+  - *`anderson`* (libslock `alock.c`, LiTL `alockepfl.c`): slot kept per thread and
+    per lock, flag cleared at unlock, acquire/release instead of three full fences.
+  - *`ttas`* (LiTL `ttas.c`): no back-off, spin hint, never yields. In the Stage A
+    suite (42 locks), in no set.
+  - *Checks.* HCLH's protocol model-checked exhaustively (sequential consistency,
+    every split tried of up to 4 threads into up to 3 clusters): mutual exclusion, no
+    deadlock, every thread can always still get in; three broken variants (no
+    cluster test, batch tail not marked, a thread changing cluster) are caught.
+    macOS arm64: ThreadSanitizer, address and undefined-behaviour sanitizers clean
+    with two instances held at once, cluster sizes 1, 2, 3, 8 (a `clh` with a relaxed
+    grant read is reported); fence-free check clean, lock-level and thread-level,
+    2/4/8/16 threads, 5 runs of 0.3 s (`unfenced_ticket` fails 15 of 15 lock-level):
+    `[[checks]]` entry added. Meson 37 of 37 in a fresh build folder, with 6 new
+    registered-site tests; the 4 for `clh` and `anderson` fail or hang on the old
+    code. Linux x86-64 in a container (GCC 13.3, emulated): builds, with
+    `-Dhardware_cxl` too; smoke runs pass in the DRAM build. **Not run: CXL memory,
+    the host.**
+  - *Throughput, old -> new, macOS arm64, unpinned, busy machine (load 5-16), thread-level,
+    median of 7 interleaved runs of 0.5 s; at 1-4 threads the unchanged locks move by at
+    most 5%:* `clh` x1.31, 1.64, 1.53 at 1, 2, 4 threads; `hclh` x1.25, 1.37, 1.32;
+    `anderson` x0.96, 1.14, 1.15. At 8 and 16 threads unchanged locks move by up to
+    38%, so only `hclh`'s fall stands out (x0.51 and 0.36; x0.69 and 0.95 in an
+    earlier run): the old one was fast there by starving threads. Its Jain index at 16
+    threads goes from 0.25 to 1.00, slowest/fastest thread from 0.000 to 0.999.
+    `ttas` against `hard_spin`: 21.4 and 15.6 M/s at 2 threads, 17.3 and 7.7 at 4, 6.3 and
+    2.5 at 8; it is less fair than `hard_spin` at 2, 4 and 8 (Jain 0.87, 0.50, 0.68).
+  - *Consequences.* Earlier `clh`, `hclh` and `anderson` (`ring_ticket`) numbers,
+    Stage A included, are the old code's; `behaviour_groups.csv` still holds them.
+    No registered lock shares state between instances now, so the Tigon harness
+    accepts `clh` and `anderson` (never run in Tigon yet). Memory at 64 threads:
+    `anderson` 8.2 -> 12.4 KB, `hclh` 3.7 -> 8.9 KB, `clh` 8.4 KB.
+  - *Also changed.* `HMCS_lock.cpp` includes `<cassert>` and `<set>` itself (it got them
+    through the old `HCLH_lock.cpp`). The inventory describes a lock the host's facts
+    lack from another platform; the host's stale rows of the three rewritten locks were
+    removed from `facts/linux-x86_64.csv`: rerun `python -m scripts inventory` there.

@@ -1,12 +1,12 @@
 # os=darwin arch=x86_64 compiler="Apple LLVM 17.0.0 (clang-1700.6.4.2)"
 name,class,reported_name,lock_entry,unlock_entry,rmw_lock,rmw_unlock,fences_lock,fences_unlock,hints,waits,wakes,heap_calls,allocations_per_acquisition,throws,static_data,thread_local,indirect_calls,followed,other_calls,bytes_1,bytes_2,bytes_4,bytes_8,bytes_16,bytes_32,bytes_64
-anderson,AndersonMutex,anderson,AndersonMutex::lock(unsigned long),AndersonMutex::unlock(unsigned long),fetch-add,,1,2,pause,yield,,,0.0,,,AndersonMutex::my_ticket_,0,,,176,304,560,1072,2096,4144,8240
+anderson,AndersonMutex,anderson,AndersonMutex::lock(unsigned long),AndersonMutex::unlock(unsigned long),fetch-add,,0,0,pause,yield,,,0.0,,,,0,,,328,520,904,1672,3208,6280,12424
 bakery,BasicBakery<lockwait::Spin>,bakery,BasicBakery<lockwait::Spin>::lock(unsigned long),BasicBakery<lockwait::Spin>::unlock(unsigned long),,,2,0,,,,,0.0,,,,0,,,96,160,288,544,1056,2080,4128
 bitonic_bakery,BitonicCountingLock<BnBakerySync>,bitonic_bakery,BitonicCountingLock<BnBakerySync>::lock(unsigned long),BitonicCountingLock<BnBakerySync>::unlock(unsigned long),,,7,3,pause,yield,,,0.0,,,,0,,,498,627,885,4713,8305,54753,105985
 boulangerie,BasicBoulangerie<lockwait::Spin>,boulangerie,BasicBoulangerie<lockwait::Spin>::lock(unsigned long),BasicBoulangerie<lockwait::Spin>::unlock(unsigned long),,,2,0,,,,,0.0,,,,0,,,96,160,288,544,1056,2080,4128
 broken,BrokenLock,broken,BrokenLock::lock(unsigned long),BrokenLock::unlock(unsigned long),exchange,,0,0,,sleep,,,0.0,,,,0,,,16,16,16,16,16,16,16
 burns_lamport,BasicBurnsLamport<lockwait::Spin>,burns_lamport,BasicBurnsLamport<lockwait::Spin>::lock(unsigned long),BasicBurnsLamport<lockwait::Spin>::unlock(unsigned long),,,1,0,,,,,0.0,,,,1,BasicBurnsLamport<lockwait::Spin>::trylock(unsigned long),,50,51,53,57,65,81,113
-clh,CLHMutex,clh,CLHMutex::lock(unsigned long),CLHMutex::unlock(unsigned long),exchange,exchange,0,0,pause,yield,,"free, malloc",1.0,,CLHMutex::tail,CLHMutex::node,0,,,9,9,9,9,9,9,9
+clh,CLHMutex,clh,CLHMutex::lock(unsigned long),CLHMutex::unlock(unsigned long),exchange,,0,0,pause,yield,,,0.0,,,,0,,,304,432,688,1200,2224,4272,8368
 cohortPTicket,CohortPTicketLock,cohortPTicket,CohortPTicketLock::lock(unsigned long),CohortPTicketLock::unlock(unsigned long),fetch-add,fetch-add,0,0,pause,yield,,,0.0,,,,0,,,336,336,336,336,336,336,336
 cpp_std,CPPMutex,cpp_std,CPPMutex::lock(unsigned long),CPPMutex::unlock(unsigned long),,,0,0,,OS wait,wake,,0.0,,,,0,,,72,72,72,72,72,72,72
 cxl_fast_exp,CXLFastExpLock,cxl_fast_exp,CXLFastExpLock::lock(unsigned long),CXLFastExpLock::unlock(unsigned long),exchange,,0,0,pause,yield,,,0.0,,,,0,,,41,41,41,41,41,41,41
@@ -16,7 +16,7 @@ exp_spin,ExponentialSpinLock,exp_spin,ExponentialSpinLock::lock(unsigned long),E
 hard_spin,HardSpinLock,hard_spin,HardSpinLock::lock(unsigned long),HardSpinLock::unlock(unsigned long),exchange,,0,0,,,,,0.0,,,,0,,,32,32,32,32,32,32,32
 hb_bitonic_cas,HbBitonicLock<BnCASSync>,hb_bitonic_cas,"HeartbeatOvertakingCountingLock<BnCASSync, BitonicNetwork>::lock(unsigned long)","HeartbeatOvertakingCountingLock<BnCASSync, BitonicNetwork>::unlock(unsigned long)",fetch-add,,3,10,pause,yield,,,0.0,,,,0,,,616,880,1408,2960,5072,10928,19376
 hbo,hbo_lock,hbo,hbo_lock::lock(unsigned long),hbo_lock::unlock(unsigned long),CAS,,0,0,,yield,,,0.0,,,,0,,"__cxa_begin_catch, std::terminate()",104,112,128,160,224,352,608
-hclh,hclh::HCLHMutex,hclh,hclh::HCLHMutex::lock(unsigned long),hclh::HCLHMutex::unlock(unsigned long),exchange,CAS,0,0,pause,yield,,,0.0,yes,,,0,,,1168,1208,1288,1448,1768,2408,3688
+hclh,hclh::HCLHMutex,hclh,hclh::HCLHMutex::lock(unsigned long),hclh::HCLHMutex::unlock(unsigned long),exchange,,0,0,pause,yield,,,0.0,,,,0,,,384,512,768,1280,2368,4544,8896
 hmcs,hmcs::HMCSLock,hmcs,hmcs::HMCSLock::lock(unsigned long),hmcs::HMCSLock::unlock(unsigned long),exchange,CAS,0,0,pause,yield,,,0.0,yes,,,0,,,384,416,480,608,1000,1784,3352
 hopscotch,HopscotchMutex,hopscotch,HopscotchMutex::lock(unsigned long),HopscotchMutex::unlock(unsigned long),exchange,,0,0,pause,yield,,,0.0,,,,0,,,112,176,304,560,1072,2096,4144
 knuth,BasicKnuth<lockwait::Spin>,knuth,BasicKnuth<lockwait::Spin>::lock(unsigned long),BasicKnuth<lockwait::Spin>::unlock(unsigned long),,,2,0,,,,,0.0,,,,0,,,56,60,68,84,116,180,308
@@ -38,6 +38,7 @@ ticket,TicketMutex,ticket,TicketMutex::lock(unsigned long),TicketMutex::unlock(u
 tree_bl_elevator,"BasicTreeElevator<BasicBurnsLamport<lockwait::Spin>, 64ul, lockwait::YieldEvery<1024u>>",tree_bl_elevator,"BasicTreeElevator<BasicBurnsLamport<lockwait::Spin>, 64ul, lockwait::YieldEvery<1024u>>::lock(unsigned long)","BasicTreeElevator<BasicBurnsLamport<lockwait::Spin>, 64ul, lockwait::YieldEvery<1024u>>::unlock(unsigned long)",,,2,0,pause,yield,,,0.0,,,,0,,,306,395,573,929,1641,3065,5913
 tree_cas_elevator,"BasicTreeElevator<SpinLock, 64ul, lockwait::YieldEvery<1024u>>",tree_cas_elevator,"BasicTreeElevator<SpinLock, 64ul, lockwait::YieldEvery<1024u>>::lock(unsigned long)","BasicTreeElevator<SpinLock, 64ul, lockwait::YieldEvery<1024u>>::unlock(unsigned long)",exchange,,1,0,pause,yield,,,0.0,,,,0,,,272,360,536,888,1592,3000,5816
 tree_lamport_elevator,"BasicTreeElevator<BasicLamport<lockwait::Spin>, 64ul, lockwait::YieldEvery<1024u>>",tree_lamport_elevator,"BasicTreeElevator<BasicLamport<lockwait::Spin>, 64ul, lockwait::YieldEvery<1024u>>::lock(unsigned long)","BasicTreeElevator<BasicLamport<lockwait::Spin>, 64ul, lockwait::YieldEvery<1024u>>::unlock(unsigned long)",,,3,0,pause,yield,,,0.0,,,,0,,,456,608,912,1520,2736,5168,10032
+ttas,TTASLock,ttas,TTASLock::lock(unsigned long),TTASLock::unlock(unsigned long),exchange,,0,0,pause,,,,0.0,,,,0,,,16,16,16,16,16,16,16
 unfenced_ticket,UnfencedTicketControl,unfenced_ticket,UnfencedTicketControl::lock(unsigned long),UnfencedTicketControl::unlock(unsigned long),fetch-add,,0,0,pause,,,,0.0,,,,0,,,128,128,128,128,128,128,128
 wait_spin,WaitSpinLock,wait_spin,WaitSpinLock::lock(unsigned long),WaitSpinLock::unlock(unsigned long),"CAS, exchange","CAS, fetch-add",0,0,,OS wait,wake,,0.0,,,,0,,,32,32,32,32,32,32,32
 wf_bitonic_bakery,WFBitonicLock<BnBakerySync>,wf_bitonic_bakery,"WaitingFilterCountingLock<BnBakerySync, BitonicNetwork>::lock(unsigned long)","WaitingFilterCountingLock<BnBakerySync, BitonicNetwork>::unlock(unsigned long)",,,2,0,pause,yield,,,0.0,,,,0,,,448,640,1024,5104,9200,56656,109904

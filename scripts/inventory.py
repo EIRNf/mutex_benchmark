@@ -760,7 +760,10 @@ def build_table(catalog: dict[str, dict], platforms: list[tuple[dict, dict[str, 
             alias_of[name] = [n for n in group if n != name]
     table = []
     for name in names:
-        entry, ref = catalog[name], reference.get(name, {})
+        entry = catalog[name]
+        # A lock added or rewritten since the first platform's facts were taken has no row there
+        # (remove a rewritten lock's old row): describe it from the first platform that has one.
+        ref = next((rows[name] for _, rows in platforms if name in rows), {})
         row = {
             "name": name,
             "family": entry["family"],
@@ -789,6 +792,7 @@ def build_table(catalog: dict[str, dict], platforms: list[tuple[dict, dict[str, 
         for meta, rows in platforms:
             key = f"{meta['os']}-{meta['arch']}"
             facts = rows.get(name, {})
+            row[f"facts@{key}"] = "yes" if facts else ""
             for column in ("rmw_lock", "rmw_unlock", "fences_lock", "fences_unlock", "hints", "waits",
                            "wakes", "heap_calls", "indirect_calls", "followed", "throws", "other_calls"):
                 row[f"{column}@{key}"] = facts.get(column, "")
@@ -819,6 +823,8 @@ def calls_library_sync(row: dict, key: str) -> bool:
 
 
 def rmw_cell(row: dict, key: str) -> str:
+    if not has_facts(row, key):
+        return "not rerun here"
     lock = row.get(f"rmw_lock@{key}", "") or "none"
     unlock = row.get(f"rmw_unlock@{key}", "") or "none"
     cell = f"{lock} / {unlock}"
@@ -874,8 +880,13 @@ def built_waits(row: dict, key: str) -> set[str]:
     return {w for w in row.get(f"waits@{key}", "").split(", ") if w}
 
 
+def has_facts(row: dict, key: str) -> bool:
+    """Whether this platform's saved facts cover the lock (older facts lack newer locks)."""
+    return row.get(f"facts@{key}", "yes") != ""
+
+
 def is_rmw_free(row: dict, key: str) -> bool:
-    return not row.get(f"rmw_lock@{key}") and not row.get(f"rmw_unlock@{key}")
+    return has_facts(row, key) and not row.get(f"rmw_lock@{key}") and not row.get(f"rmw_unlock@{key}")
 
 
 def mentions_shared_state(row: dict) -> bool:
@@ -892,6 +903,8 @@ def checks(table: list[dict], keys: list[tuple[str, str]]) -> list[str]:
             found.append(f"{name}: the probe could not exercise it ({row['reported_name']}).")
             continue
         for key, label in keys:
+            if not has_facts(row, key):
+                continue
             built = built_waits(row, key)
             if f"waits@{key}" in row and not WAITS[row["wait"]](built):
                 found.append(f"{name}: designed to wait by *{row['wait']}*, but its `lock()` reaches "
@@ -1017,7 +1030,7 @@ def render_markdown(table: list[dict], platforms: list[dict], unbuilt: list[str]
         "  the regimes. Ordering above is what the catalog records; where a measurement contradicts the",
         "  design, the catalog records the measurement and the known issues say why.",
         "- **Wait, designed**: from the source. **Wait, built**: what `lock()` reaches in the first",
-        "  platform's binary: a spin hint (`pause`/`yield` instruction), `sched_yield`, a sleep, or an",
+        "  platform's binary (the first with facts for the lock): a spin hint (`pause`/`yield` instruction), `sched_yield`, a sleep, or an",
         "  OS wait. The two are checked against each other (see Checks).",
         "- **Atomic RMW, lock / unlock**: read-modify-write instructions reachable from `lock()` and",
         "  from `unlock()`, per platform, following direct calls. On x86-64 every sequentially consistent",
@@ -1053,7 +1066,7 @@ def render_markdown(table: list[dict], platforms: list[dict], unbuilt: list[str]
             if alloc not in ("", "0", "0.0") and float(alloc) > 0:
                 issues = (issues + " " if issues else "") + f"{float(alloc):g} heap allocation per acquisition."
             cells = [f"`{row['name']}`", runs_as, row["design"], row["ordering"], behaviour_cell(row), wait_cell(row),
-                     wait_as_built(row, keys[0][0])]
+                     wait_as_built(row, next((key for key, _ in keys if has_facts(row, key)), keys[0][0]))]
             cells += [rmw_cell(row, key) for key, _ in keys]
             cells += [f"{memory_cell(row)} ({growth(row)})", type_wide_state(row), issues, row["notes"]]
             lines.append("| " + " | ".join(_cell(c) for c in cells) + " |")

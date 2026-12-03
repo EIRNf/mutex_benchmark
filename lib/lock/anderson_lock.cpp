@@ -1,68 +1,86 @@
 #include "lock.hpp"
 #include "../utils/cxl_utils.hpp"
-#include <stdexcept>
+#include "../utils/region_layout.hpp"
 #include <atomic>
 #include <new>
 
 // Anderson's array-based queue lock (T. Anderson, IEEE TPDS 1990). Registered
 // as "ring_ticket" until 2026-12-02, when it was renamed after its origin.
 //
-// TODO(fix): the holder's ticket (my_ticket_) is a static thread_local, shared
-// by every instance, so a thread that holds two of these locks at once
-// releases the wrong slot, and the harness refuses it in Tigon. Keep the
-// ticket in the lock instead (written by the holder, read at unlock).
+//   lock():   slot = tail.fetch_add(1) % size; spin until flags[slot] is set.
+//   unlock(): clear flags[slot], then set flags[(slot + 1) % size].
 //
-// Rewritten 2026-07-12. The previous implementation (see git history)
-// combined a ring queue with a designated-waker protocol and a racy
-// `empty` flag; its own header comment said "This mutex is bad and
-// deadlocks", and it failed ~1 in 5 breach-detected runs. The intended
-// structure — a ticket counter indexing a ring of per-slot grant flags —
-// is exactly Anderson's array-based queue lock (T. Anderson, IEEE TPDS
-// 1990), which needs no waker machinery:
+// Each waiter spins on its own cache line (like MCS, without pointers). FIFO.
 //
-//   lock():   my = tail.fetch_add(1); spin until ring[my % size] is set;
-//             clear it (consume for the next generation).
-//   unlock(): set ring[(my + 1) % size].
+// Changed 2026-12-03 to the shape of the reference implementations (libslock
+// src/alock.c, LiTL src/alockepfl.c):
+//   - The holder's slot is kept per thread and per lock (their my_index). It
+//     was a static thread_local shared by every instance, so a thread that
+//     held two of these locks at once released the wrong slot.
+//   - The holder clears its own flag at unlock, not on entering, so taking
+//     the lock writes nothing but the tail and the thread's own entry.
+//   - Acquire and release on the flags replace the three full fences (the
+//     references use plain stores, which have the same order on x86).
+//   - The tail is in the allocated region, on its own line.
 //
-// Each waiter spins on its own cache line (like MCS, without per-node
-// pointers). FIFO. Correctness needs size >= num_threads so tickets in
-// flight (<= 1 per thread) never alias a slot; init rounds up to a power
-// of two >= num_threads + 1.
+// Rewritten 2026-07-12 from a ring queue with a designated waker (see git
+// history), which deadlocked.
+//
+// The array needs at least num_threads slots, so that no two threads in the
+// queue share one. It has one more, so that a thread alone does not clear and
+// set the same flag (1 thread, macOS arm64, 2026-12-03: 22.4 against 25.8
+// million acquisitions per second), and is rounded up to a power of two so
+// that the slot stays right when the counter wraps.
 class AndersonMutex : public virtual SoftwareMutex {
 public:
+    struct Flag {
+        std::atomic<bool> may_enter;
+    };
+
+    // Read and written by its own thread only.
+    struct PerThread {
+        size_t slot;
+    };
+
     void init(size_t num_threads) override {
         size_t size = 1;
         while (size < num_threads + 1) size *= 2;
-        ring_size_ = size;
-        modulo_mask_ = size - 1;
+        slot_mask_ = size - 1;
 
-        region_size_ = size * CL;
-        region_ = (volatile char*)ALLOCATE(region_size_);
+        RegionLayout layout;
+        auto tail_handle = layout.reserve_strided_array<std::atomic<size_t>>(1);
+        flags_handle_ = layout.reserve_strided_array<Flag>(size);
+        threads_handle_ = layout.reserve_strided_array<PerThread>(num_threads);
+
+        region_size_ = layout.total_size();
+        region_ = (volatile char *)ALLOCATE(region_size_);
+
+        tail_ = RegionLayout::resolve_strided(tail_handle, region_, 0);
+        new (tail_) std::atomic<size_t>{0};
         for (size_t i = 0; i < size; i++) {
-            *get_slot(i) = false;
+            new (flag(i)) Flag{i == 0};   // the lock starts free: slot 0 may enter
         }
-        *get_slot(0) = true;   // lock starts free: ticket 0 may enter
-        next_ticket_.store(0, std::memory_order_relaxed);
+        for (size_t i = 0; i < num_threads; i++) {
+            new (per_thread(i)) PerThread{0};
+        }
     }
 
     void lock(size_t thread_id) override {
-        (void)thread_id;
-        size_t my = next_ticket_.fetch_add(1, std::memory_order_relaxed);
-        volatile bool* slot = get_slot(my & modulo_mask_);
+        size_t slot = tail_->fetch_add(1, std::memory_order_relaxed) & slot_mask_;
+        per_thread(thread_id)->slot = slot;
+        Flag *mine = flag(slot);
         unsigned spins = 0;
-        while (!*slot) {
+        while (!mine->may_enter.load(std::memory_order_acquire)) {
             LockSpinWait(spins);
         }
-        Fence();
-        *slot = false;             // consume for the slot's next generation
-        my_ticket_ = my;
     }
 
     void unlock(size_t thread_id) override {
-        (void)thread_id;
-        Fence();
-        *get_slot((my_ticket_ + 1) & modulo_mask_) = true;
-        Fence();
+        size_t slot = per_thread(thread_id)->slot;
+        // Cleared before the next slot is set: the thread that reuses this
+        // slot got there through that hand-off, so it cannot see the old flag.
+        flag(slot)->may_enter.store(false, std::memory_order_relaxed);
+        flag((slot + 1) & slot_mask_)->may_enter.store(true, std::memory_order_release);
     }
 
     void destroy() override {
@@ -74,20 +92,17 @@ public:
     }
 
 private:
-    static constexpr size_t CL = std::hardware_destructive_interference_size;
-
-    volatile bool* get_slot(size_t idx) const {
-        return (volatile bool*)&region_[idx * CL];
+    Flag *flag(size_t slot) {
+        return RegionLayout::resolve_strided(flags_handle_, region_, slot);
+    }
+    PerThread *per_thread(size_t thread_id) {
+        return RegionLayout::resolve_strided(threads_handle_, region_, thread_id);
     }
 
-    std::atomic<size_t> next_ticket_{0};
-    volatile char* region_ = nullptr;
+    volatile char *region_ = nullptr;
     size_t region_size_ = 0;
-    size_t ring_size_ = 0;
-    size_t modulo_mask_ = 0;
-    // The holder's ticket, written under the lock and read at unlock by
-    // the same thread. Shared by all instances: see TODO(fix) above.
-    static thread_local size_t my_ticket_;
+    size_t slot_mask_ = 0;
+    std::atomic<size_t> *tail_ = nullptr;
+    RegionLayout::StridedHandle<Flag> flags_handle_{};
+    RegionLayout::StridedHandle<PerThread> threads_handle_{};
 };
-
-thread_local size_t AndersonMutex::my_ticket_ = 0;

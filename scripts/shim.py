@@ -183,9 +183,10 @@ def tigon_unusable(lock: str, sites) -> str | None:
     Tigon needs many independent instances: one latch per record, one per
     B+-tree node, and the B+-tree holds two node latches at once. Any state
     shared by all instances rules a lock out. Per-thread state would be
-    enough for some locks used one at a time (anderson), but
-    not for others (hopscotch_local, retired since, hung at the latch site,
-    which is never nested), and the facts cannot tell them apart.
+    enough for some locks used one at a time (anderson before 2026-12-03),
+    but not for others (hopscotch_local, retired since, hung at the latch
+    site, which is never nested), and the facts cannot tell them apart. No
+    registered lock has any since 2026-12-03; the check stays for new ones.
     """
     if not sites or list(sites) == ["none"]:
         return None

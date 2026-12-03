@@ -92,3 +92,13 @@ the lock was free): lock-level and thread-level, 2/4/8 threads, 5 repetitions of
 control."""
 passed = ["hbo"]
 controls = ["unfenced_ticket"]
+
+[[checks]]
+platform = "darwin-arm64"
+date = "2026-12-03"
+what = """clh, hclh and anderson after their rewrite from the reference \
+implementations, and the new ttas: lock-level and thread-level, 2/4/8/16 threads, \
+5 repetitions of 0.3 s, no failure or hang. unfenced_ticket failed 15 of 15 \
+lock-level runs (2/4/8 threads) as the control."""
+passed = ["anderson", "clh", "hclh", "ttas"]
+controls = ["unfenced_ticket"]

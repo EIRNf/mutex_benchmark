@@ -1,12 +1,10 @@
 # os=linux arch=x86_64 compiler="15.2.0"
 name,class,reported_name,lock_entry,unlock_entry,rmw_lock,rmw_unlock,fences_lock,fences_unlock,hints,waits,wakes,heap_calls,allocations_per_acquisition,throws,static_data,thread_local,indirect_calls,followed,other_calls,bytes_1,bytes_2,bytes_4,bytes_8,bytes_16,bytes_32,bytes_64
-anderson,AndersonMutex,anderson,AndersonMutex::lock(unsigned long),AndersonMutex::unlock(unsigned long),fetch-add,,1,2,pause,yield,,,0.0,,,,0,,,176,304,560,1072,2096,4144,8240
 bakery,BasicBakery<lockwait::Spin>,bakery,BasicBakery<lockwait::Spin>::lock(unsigned long),BasicBakery<lockwait::Spin>::unlock(unsigned long),,,2,0,,,,,0.0,,,,0,,,96,160,288,544,1056,2080,4128
 bitonic_bakery,BitonicCountingLock<BnBakerySync>,bitonic_bakery,BitonicCountingLock<BnBakerySync>::lock(unsigned long),BitonicCountingLock<BnBakerySync>::unlock(unsigned long),,,7,3,pause,yield,,,0.0,,,,0,,__stack_chk_fail,498,627,885,4713,8305,54753,105985
 boulangerie,BasicBoulangerie<lockwait::Spin>,boulangerie,BasicBoulangerie<lockwait::Spin>::lock(unsigned long),BasicBoulangerie<lockwait::Spin>::unlock(unsigned long),,,2,0,,,,,0.0,,,,0,,,96,160,288,544,1056,2080,4128
 broken,BrokenLock,broken,BrokenLock::lock(unsigned long),BrokenLock::unlock(unsigned long),exchange,,0,0,,sleep,,,0.0,,,,0,,__stack_chk_fail,16,16,16,16,16,16,16
 burns_lamport,BasicBurnsLamport<lockwait::Spin>,burns_lamport,BasicBurnsLamport<lockwait::Spin>::lock(unsigned long),BasicBurnsLamport<lockwait::Spin>::unlock(unsigned long),,,2,0,,,,,0.0,,,,1,BasicBurnsLamport<lockwait::Spin>::trylock(unsigned long),,50,51,53,57,65,81,113
-clh,CLHMutex,clh,CLHMutex::lock(unsigned long),CLHMutex::unlock(unsigned long),exchange,exchange,0,0,pause,yield,,"free, malloc",1.0,,,,0,,,9,9,9,9,9,9,9
 cohortPTicket,CohortPTicketLock,cohortPTicket,CohortPTicketLock::lock(unsigned long),CohortPTicketLock::unlock(unsigned long),fetch-add,fetch-add,0,0,pause,yield,,,0.0,,,,0,,,336,336,336,336,336,336,336
 cpp_std,CPPMutex,cpp_std,CPPMutex::lock(unsigned long),CPPMutex::unlock(unsigned long),,,0,0,,OS wait,wake,,0.0,yes,,,0,,,48,48,48,48,48,48,48
 cxl_fast_exp,CXLFastExpLock,cxl_fast_exp,CXLFastExpLock::lock(unsigned long),CXLFastExpLock::unlock(unsigned long),exchange,,0,0,pause,yield,,,0.0,,,,0,,,41,41,41,41,41,41,41
@@ -16,7 +14,6 @@ exp_spin,ExponentialSpinLock,exp_spin,ExponentialSpinLock::lock(unsigned long),E
 hard_spin,HardSpinLock,hard_spin,HardSpinLock::lock(unsigned long),HardSpinLock::unlock(unsigned long),exchange,,0,0,,,,,0.0,,,,0,,,32,32,32,32,32,32,32
 hb_bitonic_cas,HbBitonicLock<BnCASSync>,hb_bitonic_cas,"HeartbeatOvertakingCountingLock<BnCASSync, BitonicNetwork>::lock(unsigned long)","HeartbeatOvertakingCountingLock<BnCASSync, BitonicNetwork>::unlock(unsigned long)",fetch-add,,2,8,pause,yield,,,0.0,,,,0,,,616,880,1408,2960,5072,10928,19376
 hbo,hbo_lock,hbo,hbo_lock::lock(unsigned long),hbo_lock::unlock(unsigned long),CAS,,0,0,,yield,,,0.0,,,,0,,,104,112,128,160,224,352,608
-hclh,hclh::HCLHMutex,hclh,hclh::HCLHMutex::lock(unsigned long),hclh::HCLHMutex::unlock(unsigned long),exchange,CAS,0,0,pause,yield,,,0.0,yes,,,0,,"std::__glibcxx_assert_fail(char const*, int, char const*, char const*)",2144,2184,2264,2424,2744,3384,4664
 hmcs,hmcs::HMCSLock,hmcs,hmcs::HMCSLock::lock(unsigned long),hmcs::HMCSLock::unlock(unsigned long),exchange,CAS,0,0,pause,yield,,,0.0,yes,,,0,,"std::__glibcxx_assert_fail(char const*, int, char const*, char const*)",384,416,480,608,1000,1784,3352
 hopscotch,HopscotchMutex,hopscotch,HopscotchMutex::lock(unsigned long),HopscotchMutex::unlock(unsigned long),exchange,,0,0,pause,yield,,,0.0,,,,0,,,112,176,304,560,1072,2096,4144
 knuth,BasicKnuth<lockwait::Spin>,knuth,BasicKnuth<lockwait::Spin>::lock(unsigned long),BasicKnuth<lockwait::Spin>::unlock(unsigned long),,,2,0,,,,,0.0,,,,0,,,56,60,68,84,116,180,308

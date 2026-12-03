@@ -524,7 +524,7 @@ and `uninjected` with the run's sites on (a glibc mutex there). Listed with the 
 interleaved with them, in the same environment; `plot.speedup = "tigon_baseline"` gives every lock's ratio to the
 baseline. On Linux `cpp_std` (std::mutex) is the same glibc mutex through the shim, so `cpp_std` against `uninjected` is the cost
 of injection itself. A lock whose instances share state (class-level `static` or `thread_local` members in the
-inventory facts: `clh`, `anderson`) is left
+inventory facts; none since `clh` and `anderson` were fixed on 2026-12-03) is left
 out of a Tigon run with a warning, recorded in run.json: Tigon needs one independent lock per record and per
 B+-tree node. So are the counting-network locks (`bitonic_*`, `periodic_*`) at the `btree` site, where they
 hang intermittently (LOCK_PERFORMANCE_PLAN.md, Findings).
@@ -851,11 +851,10 @@ acquisitions; the target counts its own (Tigon's `site_stats`).
   pass through untouched. Statically linked targets cannot be intercepted.
 - **Unsupported locks**: anything with *type-level* `static`/`thread_local`
   state (the `static_data` and `thread_local` columns of the inventory facts)
-  shares it between instances and breaks with many mutexes per process:
-  `clh` (static tail: every instance is one lock; hangs once a thread holds
-  two) and `anderson` (thread_local: a thread must not hold two). The Tigon
-  harness leaves these out. (The others that shared state were retired on
-  2026-11-29 and 2026-12-02.) On
+  shares it between instances and breaks with many mutexes per process. The
+  Tigon harness leaves such locks out. None is left: `clh` and `anderson`
+  keep their state per instance since 2026-12-03, and the others were retired
+  on 2026-11-29 and 2026-12-02. On
   2026-11-28 every other lock passed a stress test of Tigon's latch and
   B+-tree code under the shim (arm64, 8 threads, ~1000 instances, two held
   at once in the tree, no shim fences for fence-verified locks), the linear

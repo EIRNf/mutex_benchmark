@@ -22,20 +22,21 @@ class Constants:
             "exp_spin",
             "hard_spin",
             "cxl_fast_exp",
+            # "ttas",       # new 2026-12-03; in no set until it is characterized (Stage A)
             # "wait_spin",  # sleep-based variant; excluded from defaults
         ]
 
         # -- Ticket locks (FIFO via a serving counter) ------------------------
         TICKET_SERIES = [
             "ticket",
-            "anderson",  # array queue lock (was ring_ticket); TODO(fix): shared state
+            "anderson",  # array queue lock (was ring_ticket); per-instance since 2026-12-03
         ]
 
         # -- Queue locks (FIFO via per-thread nodes; hardware RMW) ------------
         QUEUE_SERIES = [
             "mcs",
-            "clh",                  # allocates on every lock(): collapses in CXL memory, not in
-                                    # DRAM (Stage A, 2026-12-02)
+            "clh",                  # recycles its nodes since 2026-12-03; the Stage A data (2026-12-02)
+                                    # is the old code's, which allocated on every lock()
             "hopscotch",
         ]
 
@@ -104,8 +105,8 @@ class Constants:
         # champion of each classical series (champions per
         # ELEVATOR_SET_COMPARISON.md §7.8-7.10: old Mac data, not the CXL host). To be rebuilt
         # after the full Stage A run on the pruned library, when the user agrees. Stage A
-        # already contradicts the hclh line (it starves threads) and the tree one (the
-        # linear elevators are faster):
+        # already contradicts the hclh line (the code before its 2026-12-03 rewrite starved
+        # threads) and the tree one (the linear elevators are faster):
         #   unfair spin ..... exp_spin           (absolute throughput ceiling)
         #   ticket .......... ticket             (robustness-per-line champion)
         #   queue ........... mcs                (best strict FIFO at 2-8T)
@@ -207,7 +208,8 @@ class Constants:
         )
 
         # Locks meaningful under CXL/NUMA allocation experiments.
-        # note: CLH allocates per lock(), which collapses in CXL memory; peterson very slow.
+        # note: peterson very slow. CLH was left out because it allocated per lock(), which
+        # collapsed in CXL memory; fixed 2026-12-03, to be reconsidered after Stage A.
         CXL_SET = (
             [
                 "bakery", "boulangerie", "burns_lamport",

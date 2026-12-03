@@ -1,218 +1,190 @@
-// TODO(rework) (2026-12-02): kept in the library, but needs modification before its results
-// mean what its name says: its topology is made up (TODO(topology)) and its state is
-// allocated with new/vector, so lock placement on CXL misses it.
-// See LOCK_PERFORMANCE_PLAN.md (decisions log, 2026-12-02).
-
-// HCLH NUMA aware queue lock
-// Threads spin locally in per-core queues
-// They only escalate to parent queues if
-// they're the first in the cohort 
-
 #include "lock.hpp"
+#include "../utils/cxl_utils.hpp"
+#include "../utils/region_layout.hpp"
+
 #include <atomic>
-#include <thread>
-#include <vector>
 #include <cstdint>
-#include <cassert>
-#include <set>
-#include <unistd.h>
-#ifdef __linux__
-#include <numa.h>
-#else
-static inline int numa_available() { return -1; }
-static inline int numa_max_node() { return 0; }
-#endif
+#include <new>
 
-//syscall only on linux
-#ifdef __linux__
-#include <sys/syscall.h>
+// HCLH: the hierarchical CLH lock (Luchangco, Nussbaum and Shavit, Euro-Par
+// 2006), after libslock's src/hclh.c.
+//
+// One CLH queue per cluster and one global CLH queue. A thread swaps its node
+// onto its cluster's queue and spins on its predecessor there. Either the
+// predecessor hands it the lock, or the predecessor turns out to be the last
+// node of a batch already moved to the global queue (or the queue was empty):
+// then this thread is the cluster master. It moves everything from its own
+// node to the cluster's tail to the global queue in one swap, marks that last
+// node, and spins on the batch before its own. Within a batch the lock
+// passes between threads of one cluster, and the batches take turns in FIFO
+// order. A thread is in a batch at most once, so nobody starves.
+//
+// Rewritten 2026-12-03. The code under this name until then had `next`
+// pointers and waiters spinning on their own nodes, level by level (the HMCS
+// shape), with a threshold its test never reached, and it starved threads.
+// Results named hclh from before that are that lock's.
+//
+// The three fields a local waiter looks at are in one word, so it never sees
+// half of a change. That matters when the node is recycled: the waiter is
+// still looking at a node that a thread of another cluster has taken over,
+// and must see either the old node (spliced) or the new one (other cluster).
+//
+// Every store to a word is by the only thread that may write it at that
+// moment: the owner before it enqueues the node, the master that splices it
+// (before that master waits, so before the owner can get the lock), the owner
+// at release, and then the thread that recycles it. So no store needs a
+// compare-and-swap; libslock recycles with one.
+//
+// A thread must stay in its cluster: a waiter takes a recycled node for its
+// predecessor's if the new owner has moved to the waiter's cluster. The
+// cluster is therefore fixed by the thread id, not read from the CPU.
+//
+// TODO(topology): the cluster is thread_id / HCLH_THREADS_PER_CLUSTER, not the
+// thread's real NUMA node. It matches the machine only if threads are pinned
+// in order (pin = compact) and this is the number of threads per node.
+// The benchmark can now pin threads and knows each thread's CPU
+// (scripts/topology.py, --cpus); map threads from that instead.
+// Deferred until there is a multi-socket machine to test on. See
+// LOCK_PERFORMANCE_PLAN.md.
+#ifndef HCLH_THREADS_PER_CLUSTER
+#define HCLH_THREADS_PER_CLUSTER 8
 #endif
-
-// static inline int numa_available() { return -1; }
-// static inline int numa_max_node() { return 0; }
 
 namespace hclh {
 
-
-// status values from the HCLH paper
-enum StatusValues : uint64_t {
-    WAIT           = UINT64_MAX,
-    COHORT_START   = 0x1,
-    ACQUIRE_PARENT = UINT64_MAX - 1
-};
-
-// Per-thread CLH node
-struct QNode {
-    std::atomic<QNode*> next;
-    std::atomic<bool>   successor_must_wait;
-    std::atomic<bool>   tail_when_spliced;
-    std::atomic<size_t> cluster_id;
-
-    QNode() : next(nullptr), successor_must_wait(false), tail_when_spliced(false), cluster_id(0) {}
-
-    void init(size_t cid) {
-        next.store(nullptr, std::memory_order_relaxed);
-        successor_must_wait.store(true, std::memory_order_relaxed);
-        tail_when_spliced.store(false, std::memory_order_relaxed);
-        cluster_id.store(cid, std::memory_order_relaxed);
-    }
-};
-
-// Represents a hierarchical node at each level (core, socket, root)
-struct HNode {
-    std::atomic<QNode*> tail;  
-    HNode*              parent;    
-    QNode               node;      
-    uint64_t            threshold; 
-    int                 level;     
-
-    HNode(int lvl = 1, uint64_t thresh = 4)
-      : tail(nullptr), parent(nullptr), threshold(thresh), level(lvl) {}
-    uint64_t GetThreshold() const { return threshold; }
-};
-
-class HCLHMutex : public SoftwareMutex {
-private:
-    static constexpr int THREADS_PER_CORE_DEFAULT = 4;
-    static constexpr int CORES_PER_SOCKET_DEFAULT = 8;
-
-    std::vector<std::vector<std::vector<HNode*>>> hierarchy;
-    HNode* root;
-
-    std::vector<QNode*> local_nodes;
-    std::vector<HNode*> thread_to_leaf;
-    size_t num_threads;
-
-    // this doesn't really do anything on a non-NUMA system
-    inline size_t detect_numa_node() const {
-#ifdef __linux__
-        unsigned cpu, node;
-        if (syscall(__NR_getcpu, &cpu, &node, nullptr)==0) return static_cast<size_t>(node);
-#endif
-        return 0;
-    }
-
-    // construct a 3-level NUMA aware hierarchy, same as HMCS
-    // this is will be different on a real NUMA system
-    void buildHierarchy() {
-        int numa_nodes = (numa_available()!=-1 ? numa_max_node()+1 : 1);
-        int cores = CORES_PER_SOCKET_DEFAULT;
-        int threads_per_core = THREADS_PER_CORE_DEFAULT;
-
-        root = new HNode(3, numa_nodes);
-
-        hierarchy.assign(numa_nodes, {});
-        for (int s=0; s<numa_nodes; ++s) {
-            hierarchy[s].assign(cores, {});
-            HNode* sock = new HNode(2, cores);
-            sock->parent = root;
-
-            for (int c=0; c<cores; ++c) {
-                HNode* core = new HNode(1, threads_per_core);
-                core->parent = sock;
-                hierarchy[s][c].assign(threads_per_core, core);
-            }
-        }
-    }
-
-    // TODO(topology): detect_numa_node() runs on the thread calling init(), once per
-    // thread id, so every thread is mapped to the init thread's socket.
-    // The benchmark can now pin threads and knows each thread's CPU
-    // (scripts/topology.py, --cpus); map threads from that instead.
-    // Deferred until there is a multi-socket machine to test on; until
-    // then this lock is measured as a flat lock. See LOCK_PERFORMANCE_PLAN.md.
-    void mapThreadsToLeaves() {
-        thread_to_leaf.resize(num_threads);
-        int numa_nodes = hierarchy.size();
-        int cores = numa_nodes>0 ? hierarchy[0].size() : 1;
-        int tpc = cores>0 ? hierarchy[0][0].size() : 1;
-        for(size_t i=0;i<num_threads;++i) {
-            int s = detect_numa_node() % numa_nodes;
-            int c = (i/threads_per_core()) % cores;
-            int t = i % tpc;
-            thread_to_leaf[i] = hierarchy[s][c][t];
-        }
-    }
-
-    int threads_per_core() const {
-        return hierarchy.empty()||hierarchy[0].empty()?1:int(hierarchy[0][0].size());
-    }
-
-    void acquire(HNode* L, QNode* I) {
-        I->init(L->level);
-        QNode* pred = L->tail.exchange(I, std::memory_order_acq_rel);
-
-        // if first in queue --> acquire the parent
-        if (!pred) {
-            I->tail_when_spliced.store(false, std::memory_order_relaxed);
-            if (L->parent) acquire(L->parent, &L->node);
-            return;
-        }
-
-        pred->next.store(I, std::memory_order_release);
-        { unsigned spins = 0; while (I->successor_must_wait.load(std::memory_order_acquire)) LockSpinWait(spins); }
-
-        //acquire the parent if we were told to do so
-        if (I->tail_when_spliced.load(std::memory_order_acquire) && L->parent) {
-            acquire(L->parent, &L->node);
-        }
-    }
-
-    void release(HNode* L, QNode* I) {
-        QNode* succ = I->next.load(std::memory_order_acquire);
-
-        // pass within the cohort if we haven't hit the threshold
-        if (succ && I->cluster_id.load(std::memory_order_acquire) < L->GetThreshold()) {
-            succ->successor_must_wait.store(false, std::memory_order_release);
-            return;
-        }
-
-        // escalate to the parent level
-        if (L->parent) release(L->parent, &L->node);
-
-        // wakes up the successor and flag, otherwise cleans up tail
-        succ = I->next.load(std::memory_order_acquire);
-        if (succ) {
-            succ->tail_when_spliced.store(true, std::memory_order_release);
-            succ->successor_must_wait.store(false, std::memory_order_release);
-        } else {
-            QNode* expected = I;
-            if (L->tail.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel)) return;
-            { unsigned spins = 0; do { succ = I->next.load(std::memory_order_acquire); if (succ) break; LockSpinWait(spins); } while (true); }
-            succ->tail_when_spliced.store(true, std::memory_order_release);
-            succ->successor_must_wait.store(false, std::memory_order_release);
-        }
-    }
-
+class HCLHMutex : public virtual SoftwareMutex {
 public:
-    std::string name() override { return "hclh"; }
+    struct Node {
+        std::atomic<uint32_t> word;   // cluster id, kSpliced, kMustWait
+    };
 
-    void init(size_t n) override {
-        num_threads = n;
-        local_nodes.resize(n);
-        for (size_t i=0;i<n;++i) local_nodes[i] = new QNode();
-        buildHierarchy();
-        mapThreadsToLeaves();
+    // Read and written by its own thread only.
+    struct PerThread {
+        Node *mine;         // enqueued by the next (or current) acquisition
+        Node *predecessor;  // whose release let this thread in; its next node
+        uint32_t cluster;
+    };
+
+    void init(size_t num_threads) override {
+        size_t clusters = (num_threads + HCLH_THREADS_PER_CLUSTER - 1) / HCLH_THREADS_PER_CLUSTER;
+
+        RegionLayout layout;
+        auto global_handle = layout.reserve_strided_array<std::atomic<Node*>>(1);
+        locals_handle_ = layout.reserve_strided_array<std::atomic<Node*>>(clusters);
+        auto nodes_handle = layout.reserve_strided_array<Node>(num_threads + 1);
+        threads_handle_ = layout.reserve_strided_array<PerThread>(num_threads);
+
+        region_size_ = layout.total_size();
+        region_ = (volatile char *)ALLOCATE(region_size_);
+
+        for (size_t i = 0; i < clusters; i++) {
+            new (local_tail(i)) std::atomic<Node*>{nullptr};
+        }
+        for (size_t i = 0; i < num_threads; i++) {
+            uint32_t cluster = static_cast<uint32_t>(i / HCLH_THREADS_PER_CLUSTER);
+            Node *node = RegionLayout::resolve_strided(nodes_handle, region_, i);
+            new (node) Node{enqueued(cluster)};
+            new (per_thread(i)) PerThread{node, nullptr, cluster};
+        }
+        // The extra node starts as the global tail, already released and in no
+        // thread's cluster, so the lock starts free and the global tail is
+        // never null.
+        Node *first = RegionLayout::resolve_strided(nodes_handle, region_, num_threads);
+        new (first) Node{static_cast<uint32_t>(clusters) << kClusterShift};
+        global_tail_ = RegionLayout::resolve_strided(global_handle, region_, 0);
+        new (global_tail_) std::atomic<Node*>{first};
     }
 
-    void lock(size_t tid) override {
-        assert(tid < num_threads);
-        acquire(thread_to_leaf[tid], local_nodes[tid]);
+    void lock(size_t thread_id) override {
+        PerThread *self = per_thread(thread_id);
+        std::atomic<Node*> *local = local_tail(self->cluster);
+
+        // libslock spells both swaps as compare-and-swap loops. The release
+        // half publishes our node's word, the acquire half shows us the
+        // predecessor's.
+        Node *predecessor = local->exchange(self->mine, std::memory_order_acq_rel);
+        if (predecessor != nullptr && granted_by(predecessor, self->cluster)) {
+            self->predecessor = predecessor;
+            return;
+        }
+
+        // Cluster master. The short pause (libslock's) lets others of the
+        // cluster join the batch.
+        LockSpinHint();
+        LockSpinHint();
+        Node *batch_tail = local->load(std::memory_order_acquire);
+        predecessor = global_tail_->exchange(batch_tail, std::memory_order_acq_rel);
+        // The batch's last thread cannot get the lock before we do, so its
+        // node is as it was enqueued. Whoever waits on it is the next master.
+        batch_tail->word.store(enqueued(self->cluster) | kSpliced, std::memory_order_release);
+
+        unsigned spins = 0;
+        while (predecessor->word.load(std::memory_order_acquire) & kMustWait) {
+            LockSpinWait(spins);
+        }
+        self->predecessor = predecessor;
     }
 
-    void unlock(size_t tid) override {
-        assert(tid < num_threads);
-        release(thread_to_leaf[tid], local_nodes[tid]);
+    void unlock(size_t thread_id) override {
+        PerThread *self = per_thread(thread_id);
+        Node *released = self->mine;
+        Node *recycled = self->predecessor;
+
+        released->word.store(released->word.load(std::memory_order_relaxed) & ~kMustWait,
+                             std::memory_order_release);
+
+        // The predecessor's node is ours now. A thread of its old cluster may
+        // still be looking at it, and sees another cluster's node.
+        recycled->word.store(enqueued(self->cluster), std::memory_order_release);
+        self->mine = recycled;
     }
 
     void destroy() override {
-        for (auto q: local_nodes) delete q;
-        local_nodes.clear(); thread_to_leaf.clear();
-        std::set<HNode*> uniq;
-        for (auto& sock: hierarchy) for (auto& core: sock) for (auto* node: core) uniq.insert(node);
-        for (auto* n: uniq) delete n;
-        delete root; hierarchy.clear();
+        FREE((void*)region_, region_size_);
     }
+
+    std::string name() override {
+        return "hclh";
+    }
+
+private:
+    static constexpr uint32_t kMustWait = 1;       // the successor must wait
+    static constexpr uint32_t kSpliced = 2;        // last node of a batch in the global queue
+    static constexpr uint32_t kClusterShift = 2;
+
+    // The word of a node that is, or is about to be, in its cluster's queue.
+    static constexpr uint32_t enqueued(uint32_t cluster) {
+        return (cluster << kClusterShift) | kMustWait;
+    }
+
+    // Wait on the local predecessor: true if it hands us the lock, false if
+    // its batch has left and we are the cluster master.
+    static bool granted_by(Node *predecessor, uint32_t cluster) {
+        unsigned spins = 0;
+        while (true) {
+            uint32_t word = predecessor->word.load(std::memory_order_acquire);
+            if ((word >> kClusterShift) != cluster || (word & kSpliced)) {
+                return false;
+            }
+            if (!(word & kMustWait)) {
+                return true;
+            }
+            LockSpinWait(spins);
+        }
+    }
+
+    std::atomic<Node*> *local_tail(size_t cluster) {
+        return RegionLayout::resolve_strided(locals_handle_, region_, cluster);
+    }
+    PerThread *per_thread(size_t thread_id) {
+        return RegionLayout::resolve_strided(threads_handle_, region_, thread_id);
+    }
+
+    volatile char *region_ = nullptr;
+    size_t region_size_ = 0;
+    std::atomic<Node*> *global_tail_ = nullptr;
+    RegionLayout::StridedHandle<std::atomic<Node*>> locals_handle_{};
+    RegionLayout::StridedHandle<PerThread> threads_handle_{};
 };
 
-} 
+}  // namespace hclh

@@ -73,6 +73,15 @@ ordering = "unfair"
 wait = "pure spin"
 wait_detail = "retries test-and-set with no hint and no yield"
 
+[ttas]
+file = "ttas_lock.cpp"
+family = "spin"
+design = "Test-and-test-and-set lock (Rudolph and Segall 1984; Anderson 1990): read until the lock looks free, then exchange."
+ordering = "unfair"
+wait = "pure spin"
+wait_detail = "re-reads with a spin hint, no back-off and no yield"
+notes = "Added 2026-12-03 after LiTL's src/ttas.c."
+
 [exp_spin]
 file = "exp_spin_lock.cpp"
 family = "spin"
@@ -111,12 +120,11 @@ wait_detail = "LockSpinWait: spin hint, sched_yield every 1024 spins"
 [anderson]
 file = "anderson_lock.cpp"
 family = "ticket"
-design = "Anderson array lock: fetch-add a ticket, spin on your own padded ring slot; unlock sets the next slot."
+design = "Anderson array lock: fetch-add a ticket, spin on your own padded slot; unlock clears it and sets the next slot."
 ordering = "FIFO"
 wait = "spin then yield"
 wait_detail = "LockSpinWait"
-issues = "TODO(fix) (user, 2026-12-02): move the holder's ticket into the lock. Named ring_ticket until 2026-12-02. The holder's ticket is a static thread_local: a thread holding two of these locks at once releases the wrong slot."
-notes = "Rewritten 2026-07-12 (the old ring/waker design deadlocked)."
+notes = "Changed 2026-12-03 after libslock's alock.c and LiTL's alockepfl.c: the holder's slot is kept per thread and per lock (it was a static thread_local shared by every instance), the holder clears its own flag at unlock, and acquire/release flags replace the full fences. Named ring_ticket until 2026-12-02. Rewritten 2026-07-12 (the old ring/waker design deadlocked)."
 
 # ── Queue locks ──────────────────────────────────────────────────────────────
 
@@ -132,11 +140,11 @@ notes = "Per-instance, cache-line-strided nodes. Release/acquire handoff since 2
 [clh]
 file = "clh_lock.cpp"
 family = "queue"
-design = "CLH: exchange a fresh node onto the tail, spin on the predecessor's node, then free it."
+design = "CLH: exchange your node onto the tail, spin on the predecessor's node, and keep that node for the next acquisition."
 ordering = "FIFO"
 wait = "spin then yield"
 wait_detail = "LockSpinWait"
-issues = "TODO(rework) (user, 2026-12-02): allocates and frees a node per acquisition instead of recycling nodes. Static tail and thread_local node: single instance only."
+notes = "Rewritten 2026-12-03 after libslock's and LiTL's clh.c: nodes are recycled inside the lock's own region and all state is per instance. Until then it allocated and freed a node per acquisition, with a static tail and thread_local node, so every instance was one lock; the measured behaviour here is that code's (2026-12-02)."
 
 [hopscotch]
 file = "hopscotch_lock.cpp"
@@ -161,11 +169,12 @@ issues = "TODO(rework) (user, 2026-12-02): kept, but needs modification (real to
 [hclh]
 file = "HCLH_lock.cpp"
 family = "hierarchical"
-design = "Hierarchical CLH: per-cohort CLH queues splice into the parent queue; the lock passes within a cohort up to a threshold."
-ordering = "unfair"
+design = "HCLH (Luchangco, Nussbaum and Shavit 2006): a CLH queue per cluster whose first thread splices the whole batch into a global CLH queue; threads spin on their predecessor's node."
+ordering = "bounded overtaking"
 wait = "spin then yield"
 wait_detail = "LockSpinWait"
-issues = "Starves threads, though the design bounds overtaking (catalogued so until 2026-12-02): CXL roof, 24 threads, 3 s, slowest thread 1,501-4,059 acquisitions and fastest 5.7-6.8 million in each of 3 repetitions. TODO(rework) (user, 2026-12-02): kept, but needs modification (real topology; state through ALLOCATE so CXL placement reaches it). Topology is made up: every thread is placed on the init thread's socket (TODO(topology))."
+issues = "TODO(topology): the cluster is thread_id / 8 (HCLH_THREADS_PER_CLUSTER), not the thread's real NUMA node."
+notes = "Rewritten 2026-12-03 after libslock's hclh.c; all state is in one ALLOCATE region. The code under this name until then was another algorithm (HMCS-shaped, with a threshold its test never reached) and starved threads: CXL roof, 24 threads, 3 s, slowest thread 1,501-4,059 acquisitions and fastest 5.7-6.8 million in each of 3 repetitions. The measured behaviour here is that code's."
 
 [cohortPTicket]
 file = "cohortPTicket_lock.cpp"

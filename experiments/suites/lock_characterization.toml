@@ -5,8 +5,8 @@
 #
 #   python -m scripts suite experiments/suites/lock_characterization.toml --list
 #   python -m scripts suite experiments/suites/lock_characterization.toml -o seconds=1 -o repetitions=1 -o sweep.stop=24   # screen, ~45 min
-#   python -m scripts suite experiments/suites/lock_characterization.toml --only dram                                    # ~3.6 h
-#   python -m scripts suite experiments/suites/lock_characterization.toml --only cxl                                     # ~3.6 h
+#   python -m scripts suite experiments/suites/lock_characterization.toml --only dram                                    # ~3.7 h
+#   python -m scripts suite experiments/suites/lock_characterization.toml --only cxl                                     # ~3.7 h
 #   python -m scripts suite --resume data/suites/<timestamp>-lock_characterization
 #   python -m scripts characterize data/suites/<timestamp>-lock_characterization
 #
@@ -81,7 +81,7 @@ locks       = { include = [
     # system
     "cpp_std",
     # spin
-    "hard_spin", "exp_spin", "cxl_fast_exp", "wait_spin",
+    "hard_spin", "ttas", "exp_spin", "cxl_fast_exp", "wait_spin",
     # ticket
     "ticket", "anderson",
     # queue
