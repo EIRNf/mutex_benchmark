@@ -102,27 +102,30 @@ class Constants:
         # =====================================================================
 
         # THE headline comparison: every new design against the measured
-        # champion of each classical series (champions per
-        # ELEVATOR_SET_COMPARISON.md §7.8-7.10: old Mac data, not the CXL host). To be rebuilt
-        # after the full Stage A run on the pruned library, when the user agrees. Stage A
-        # already contradicts the hclh line (the code before its 2026-12-03 rewrite starved
-        # threads) and the tree one (the linear elevators are faster):
-        #   unfair spin ..... exp_spin           (absolute throughput ceiling)
-        #   ticket .......... ticket             (robustness-per-line champion)
-        #   queue ........... mcs                (best strict FIFO at 2-8T)
-        #   hierarchical .... hclh               (best ordered at 12T+)
-        #   elevator ........ tree_lamport_elevator (best RMW-free elevator in that old data)
-        #   elevator ........ linear_bl_elevator (RMW-free, best at 8T)
-        #   network base .... periodic_cas       (best base CAS network)
-        #   network base .... bitonic_bakery     (RMW-free network champion)
+        # champion of each classical series. Rebuilt 2026-12-03 (user) from the
+        # second full Stage A run on the CXL host (lock_characterization, commit
+        # 1422c81; LOCK_PERFORMANCE_PLAN.md, Findings). Score: throughput over the
+        # median lock's, geometric mean over 1-24 threads, both environments and
+        # all three workloads (1 = typical):
+        #   spin ............ exp_spin            1.65 (the lead is the no-work workload, where
+        #                                              it barges; contended/light: spin locks 1.01-1.27)
+        #   ticket .......... anderson            1.22 (ahead of ticket, 0.97, in all six regimes)
+        #   queue ........... mcs                 1.19 (clh 1.21 is within noise: the incumbent stays)
+        #   hierarchical .... hmcs                1.17 (one socket, made-up clusters: flat on this host)
+        #   elevator ........ linear_bl_elevator  1.37 (RMW-free; linear elevators beat the tree
+        #                                              ones, 0.96-1.02, in every regime)
+        #   software ........ yang                1.07 (bakery 0.99)
+        #   network base .... periodic_cas        0.91 (best base CAS network)
+        #   network base .... bitonic_bakery      0.86 (RMW-free; within noise of periodic_cas)
+        # Dropped 2026-12-03: hclh (1.05), tree_lamport_elevator (1.00).
         CHAMPIONS_SET = [
             # classical champions
             "exp_spin",
-            # "ticket",
+            "anderson",
             "mcs",
-            "hclh",
-            "tree_lamport_elevator",
+            "hmcs",
             "linear_bl_elevator",
+            "yang",
             "periodic_cas",
             "bitonic_bakery",
             # new designs (one representative per design; add variants as needed)

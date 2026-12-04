@@ -21,28 +21,30 @@ It is updated as the work proceeds; see "Keeping this file current".
 | 3 | Consolidate the software locks, and the Phase 1 fixes | done but for three open items: fence points in the catalog, the fence trims on the host, the sleepers (Phase 4) |
 | 4 | Wait policies | planned 2026-12-02 (user), not started; the interface and spinning policies exist (Phase 3) |
 | 5 | Correctness check on the target host | partly: Stage A found no lost update in 8,660 fence-free thread-level runs on the host (pre-pruning library), 55 hangs. Open: lock-level repeated runs on the pruned library |
-| 6 | Measurements (stages A, B, C, D) | A: CXL complete (3 repetitions, 1-72 threads), DRAM only a 1 s, 1-repetition, 1-12 thread screen, both on the pre-pruning library. B, C: not started. D: `tigon_cxl` full matrix complete (36/36 runs, 2026-11-30) and analysed; D2 `shim_paths` and D3 `shim_colocated` screened and analysed |
+| 6 | Measurements (stages A, B, C, D) | A: CXL complete (3 repetitions, 1-72 threads), DRAM only a 1 s, 1-repetition, 1-12 thread screen, both on the pre-pruning library; on the pruned library, the first full run (2026-12-03) was disturbed (CPUs 8 and 10 taken by other work); the second, on `1422c81` (2026-12-03 10:05-17:42Z), is usable at 1-32 threads in both environments (Findings). B, C: not started. D: `tigon_cxl` full matrix complete (36/36 runs, 2026-11-30) and analysed; D2 `shim_paths` and D3 `shim_colocated` screened and analysed |
 | 7 | Analysis | `characterize` (first version) applied to the CXL data; DRAM compared with it (Findings). Open: bootstrap intervals, latency, hardware counters, the pruned library's data |
-| 8 | Act on the results | the alias names are gone (pruning, 2026-12-02). Open: rebuild the sets, the champion tables |
+| 8 | Act on the results | the alias names are gone (pruning, 2026-12-02); `CHAMPIONS_SET` rebuilt from Stage A (2026-12-03, user). Open: the other sets, the champion tables in the docs |
 
 Phases 2–4 were inserted on 2026-11-23 (see the decisions log); the old
 Phases 2–5 are now 5–8.
 
 **Next** (rewritten 2026-12-02; the history it replaced is in Findings and the progress log):
 
-1. **Full Stage A on the pruned library**, both environments
-   (`experiments/suites/lock_characterization.toml`, 42 locks, ~3.7 h each),
-   on a quiet machine with the clock fixed (see its header). The existing CXL
-   data predates the pruning, which changed the compiled code of 8 of 44 locks
-   on GCC 13.3 (progress log), and the DRAM data is a screen. The host needs the
-   pruned branch (pushed 2026-12-02): pull it there first.
-2. **Decisions waiting for the user:** a rebuilt `CHAMPIONS_SET` (after the run
-   above); the native try-lock proposal
-   (Claude Doc); Phase 4's two open questions (`park`; RMW in policies).
+1. **Full Stage A on the pruned library: done** (second run, 2026-12-03, `1422c81`,
+   `data/20261203T100503573411-lock_characterization`; Findings). Its medians at 1-32
+   threads are the reference for the current locks; 48 and 72 threads are not a ranking.
+2. **Decisions waiting for the user:** the native try-lock proposal
+   (Claude Doc); Phase 4's two open questions (`park`; RMW in policies); whether to build
+   the separate new locks (`LOCK_ALIGNMENT_PLAN.md`, section 7, question 5).
+   **On the host, ready to run:** `experiments/suites/lock_variants.toml` (smoke first, then
+   about 11.3 h; its header says how), the one run that decides which variants of
+   `LOCK_ALIGNMENT_PLAN.md` are adopted. Its analysis is `python -m scripts variants`.
 3. **Then:** regenerate the behaviour groups (`characterize --save-groups`);
    Phase 8's sets and champion tables, including the TODO on the seven locks in
    no set; Phase 4 stages W0 onward, Stage B/C, TwoPL waiting.
-4. **Known lock bugs:** hangs in `tree_lamport_elevator` (once, 2 threads),
+4. **Known lock bugs:** hangs in `tree_lamport_elevator` and `tree_bl_elevator`
+   (once each at 2 threads, CXL roof; none in the second full run), `lw_periodic_cas`
+   (12-16, each time on a disturbed host, once more in the second full run),
    `yang_sleeper` (32, before its fences were added: not retested on the host),
    `burns_lamport` (72). Fixed 2026-12-03 by rewriting it: `hclh` starved
    threads. Fixed 2026-12-02: `hbo`'s
@@ -491,6 +493,13 @@ lock is fixed, renamed or removed, delete its tag and update this table.
 
 ## Phase 4: wait policies
 
+`LOCK_ALIGNMENT_PLAN.md` (2026-12-03) covers the test-and-set part of W3: one spin lock
+template (`lib/lock/variants/tas_family.hpp`, built), whose policies need two calls, `busy()`
+and `lost()`. Waiting choices for `ticket` and `mcs` are variants there too, and its Mac screen
+is the first data for this phase: `LockSpinWait`'s yield after 1024 hints costs FIFO locks
+30-45% at 6-7 threads on 8 cores, never yielding collapses when threads outnumber cores, and
+yielding after a fixed time did neither job on macOS (Findings, 2026-12-03).
+
 **Planned, not started** (user, 2026-12-02): make waiting and sleeping a
 generalized policy, so every lock can be compared under different waiting
 dynamics, and use it to replace the sleeper locks. Earlier (user,
@@ -624,7 +633,7 @@ reference; medians with bootstrap 95% confidence intervals.
 
 | Stage | Locks | Grid | Time | Status |
 |---|---|---|---|---|
-| A: screen | all eligible: 41 since the pruning (83 in the data so far; `lock_characterization.toml` header lists the ones left out) | 3 workloads (roof; 200 ns CS with 1 µs or 10 µs between) × threads 1, 2, 4, 8, 12, 16, 24, 32, 48, 72 × compact × 3 reps of 3 s, × lock memory in DRAM or on CXL (placement = locks) | ~3.6 h per environment | CXL half run on the pre-pruning 83 locks (analysed); DRAM only a 1 s, 1-12 thread screen; to rerun on the pruned library |
+| A: screen | all eligible: 41 since the pruning (83 in the data so far; `lock_characterization.toml` header lists the ones left out) | 3 workloads (roof; 200 ns CS with 1 µs or 10 µs between) × threads 1, 2, 4, 8, 12, 16, 24, 32, 48, 72 × compact × 3 reps of 3 s, × lock memory in DRAM or on CXL (placement = locks) | ~3.6 h per environment | done on the pruned library (42 locks, both environments): second full run 2026-12-03, usable at 1-32 threads (Findings); the first full run and the pre-pruning CXL run are superseded |
 | B: focus | ~25: one per group from A, outliers, disputed | 6 contention points × 10 thread counts × 2 pinnings × 5 reps | ~15 h | not started |
 | C: CXL | ~10 | 2 contention levels × 8 thread counts × DRAM / CXL process at 3 latencies / CXL locks only × 5 reps | ~4 h | not started |
 | D: Tigon sites | the `tigon` set + `uninjected` | `experiments/suites/tigon_sites.toml`: YCSB (uniform, Zipf 0.99) and TPC-C (1 and 1/4 partition per worker) × lock at the latch site, the B+-tree site, both, none × 4–32 threads × 3 reps | ~4.7 h | superseded by `tigon_cxl.toml`, complete 2026-11-30 (36/36 runs) and analysed (Findings); `tigon_sites.toml` itself not run on the host |
@@ -665,10 +674,12 @@ uninjected. Each point's run.json entry has the shim's counters per site
 - [ ] **TODO: the seven usable locks in no set.** Run and characterize them
       first, then decide with the user which sets they join (user, 2026-12-02).
       Not added to any set until then.
-  - [ ] `anderson`: no measurement under this name (`ring_ticket` in the
-        2026-12-02 runs); its shared state is fixed (2026-12-03).
+  - [x] `anderson`: in `CHAMPIONS_SET` since 2026-12-03 (user; ticket champion of the
+        second full Stage A run).
   - [ ] `ttas` (the eighth, added 2026-12-03): in the Stage A suite, in no set.
-  - [ ] `cohortPTicket`, `hmcs`: made-up topology (TODO(topology)).
+  - [x] `hmcs`: in `CHAMPIONS_SET` since 2026-12-03 (user), made-up topology still
+        (TODO(topology)).
+  - [ ] `cohortPTicket`: made-up topology (TODO(topology)).
   - [ ] `hbo`: hang fixed 2026-12-02, so its earlier data is from the old code; made-up topology.
   - [ ] `knuth_sleeper`: collapsed in both 2026-12-02 runs.
   - [ ] `yang_sleeper`: fences fixed 2026-12-02; hung at 32 threads before that;
@@ -689,7 +700,7 @@ uninjected. Each point's run.json entry has the shim's counters per site
 | Families separate by regime; the 12–16 thread inversion | §7.8 points 2–3 | Oversubscription regime with wait policy recorded; pairs differing only in wait policy | open |
 | Network-shaped fair locks beat ticket 1.5–1.9× at saturation | `COUNTING_LOCKS.md` §3 point 2 | Saturated FIFO regime, pinned | partly (Stage A, CXL, 8-48 threads): `wf_bitonic_cas` beats `ticket` 1.3-1.8x contended and 1.9-3.2x on roof; `seq_bitonic_cas`, `lw_periodic_cas`, `periodic_cas` and `bitonic_bakery` are 0.8-1.3x contended, so it is the waiting filter, not the network shape |
 | Designs F and G do not separate from B | `COUNTING_LOCKS.md` §3 point 4 | Oversubscription regime | contradicted for G at 8-24 threads (Stage A, CXL): `hb_bitonic_cas`/`seq_bitonic_cas` 0.66-0.98. F (`bo_*`) was removed |
-| One champion per series | `CHAMPIONS_SET` comment | Per-series ranks with CIs, per regime | open |
+| One champion per series | `CHAMPIONS_SET` comment | Per-series ranks with CIs, per regime | partly: rebuilt 2026-12-03 from Stage A (one host, one socket), ties judged by repetition spread, not intervals |
 | Hierarchical locks win across sockets | design intent | After the topology fix, scatter pinning | blocked (topology TODO) |
 | `software_cxl` is RMW-free | `constants.py` | Phase 1 disassembly | arm64: 11/11 yes. x86-64 (Apple clang): 5/11 in November; `lamport`, `peterson`, `knuth`, `linear_lamport_elevator`, `tree_bl_elevator`, `tree_lamport_elevator` compiled seq_cst stores to `xchg`. **Confirmed since Phase 3: 11/11 on arm64, x86-64 macOS and the Linux host's facts (2026-11-30)** |
 
@@ -819,6 +830,19 @@ uninjected. Each point's run.json entry has the shim's counters per site
   spin lock. (My choices: LiTL's plain TTAS, with no back-off and no yield, under the
   name `ttas`; it joins no set until it is characterized, as decided for the other
   locks on 2026-12-02; `hclh`'s cluster is the thread id / 8, with the topology still TODO.)
+- **2026-12-03 (user):** the adoption rule of `LOCK_ALIGNMENT_PLAN.md` stands (its section 2; a tie
+  keeps our code). Build the preparation, the reference ports and the variants; iterate on the Mac;
+  **one** large DRAM and CXL suite on the host at the end as the double check. Build
+  `mcs+localnodes` and document it well. Try L3 caches as the clusters of the hierarchical locks. Write
+  concurrent-locking's variants from the papers. (My reading: the separate new locks, section 7
+  question 5, were not answered and are not built. My choices: 2 s instead of 3 s per execution, `roof`
+  left out of the host suite, 72 threads added, and the time-based yield variants.)
+- **2026-12-03 (user):** `CHAMPIONS_SET` rebuilt from the second full Stage A run (Findings):
+  `exp_spin`, `anderson`, `mcs`, `hmcs`, `linear_bl_elevator`, `yang`, `periodic_cas`,
+  `bitonic_bakery`, and the three new designs as before. `hclh` and `tree_lamport_elevator`
+  dropped. (My choices within the user's "I like those selected champions": `mcs`
+  stays over `clh`, a tie; `bitonic_bakery` stays as the RMW-free network; `yang` added, which
+  the proposal left to the user.)
 
 ## Findings
 
@@ -1653,6 +1677,153 @@ uninjected. Each point's run.json entry has the shim's counters per site
     `burns_lamport` collapses by 2 threads on roof, 4 on contended and light,
     in both environments.
 
+- **Full Stage A on the pruned library, first run (2026-12-03,
+  `data/20261203T015739701249-lock_characterization`, commit `3b8fccd` dirty): the
+  CXL contended and light runs are unusable from 12 threads up. CPUs 8 and 10 were
+  being taken by something else; it is not a CXL effect.**
+  - *What it is:* 41 locks, both environments, 3 s, 3 repetitions, 1-72 threads, 01:57Z
+    to after 09:24Z. cxl/light was still running when copied (1,124 of 1,230 points).
+    Code from before the `hbo` fix, the sleeper fences and the `clh`/`hclh`/`anderson`
+    rewrites. Times below are estimated (3.6 s per point; the log has no timestamps).
+  - *The contradiction:* cxl/contended, median over the common locks, against the
+    2026-12-02 CXL run: 0.95-1.01 at 1-8 threads, then 0.16, 0.08, 0.06, 0.06, 0.04, 0.18
+    at 12, 16, 24, 32, 48, 72.
+  - *Two CPUs, always the same.* For locks whose threads progress independently
+    (`exp_spin`, `cpp_std`, `yang`, `wait_spin`, ...), the threads pinned to CPUs 8 and
+    10 get 0.05-0.28 of their usual share in every cxl/contended and cxl/light block of
+    12-48 threads that could be measured, except the first (below); the others get
+    about 1. Their SMT siblings, 32 and 34, get 0.97-1.01 at 48 threads, so the
+    cores were not throttled. No thread left its pinned CPU.
+  - *Why it looks like a 10-50x collapse:* a lock that hands over in order waits for
+    the thread on CPU 8 or 10 at every turn. Barging, yielding and sleeping locks let
+    the others go on: at 12 threads `exp_spin`, `cpp_std`, `hbo`, `wait_spin`, `yang`,
+    the sleepers keep 0.9-1.1 of the old run while `mcs`, `ticket`, `bakery` and every
+    elevator and counting lock fall to 0.01-0.3.
+  - *Why 1-8 threads look fine:* compact pinning uses CPUs 0-7 there, so those points
+    would be clean whatever happened on 8 and 10.
+  - *The onset is inside one block.* cxl/contended, repetition 0, 12 threads: the first
+    18 locks run (17 comparable) match the old run (0.96-1.02), then `lamport` is at 0.77, and from `knuth`
+    on the handoff locks are at 0.03-0.4. That is about 07:08:45Z, with the same
+    binary, memory and CPUs. It lasts to the end of the data. The same two CPUs were
+    already starved in cxl/roof repetition 2 at 48 threads (about 06:53Z).
+  - *Not the code:* between `8c7dda6` and `3b8fccd` the max benchmark's source, its
+    harness and `cxl_utils.hpp` are unchanged (only a build dependency and the lock
+    registry), and cxl/roof repetitions 0-1 reproduce the old run.
+  - *What took the CPUs: unknown.* Work bound to those CPUs (another tenant's pinned
+    process, or interrupt handling) fits: an unbound process would have moved to the
+    idle CPUs. The host's task count was about 1,600-1,640 in the first four runs'
+    `run.json`, 1,873 and 1,890 in the last two. Nothing recorded names a process.
+  - *Other disturbed stretches:* dram/roof repetition 2, 24 threads and parts of 32 and
+    72 (about 03:04-03:14Z; CPUs 19-21 at 0.13-0.15 in the 24-thread block);
+    dram/contended repetition 0, 16 threads (7 locks, under a minute, about 03:26Z);
+    dram/light 48 and 72 threads, repetitions 1-2 (some locks); cxl/roof repetition 2,
+    24-72 threads (about 06:48Z on).
+  - *Usable:* dram, all three workloads, as the median of 3 repetitions up to 32
+    threads (one disturbed repetition does not move a median); cxl/roof repetitions
+    0-1 up to 32 threads; cxl/contended and cxl/light at 1-8 threads. Do not use:
+    cxl/contended and cxl/light from 12 threads up, and the 72-thread points as a
+    ranking. `characterize` does not know this: do not regenerate the behaviour groups
+    or the champions from this suite.
+  - *What the usable part says.* DRAM reproduces the 2026-12-02 screen (0.98-1.02).
+    CXL/DRAM on roof, median lock: 0.99, 0.99, 0.95, 0.91, 0.88, 0.87, 0.83, 0.81 at 1, 2, 4,
+    8, 12, 16, 24, 32 threads (repetitions 0-1 of both).
+  - *Past 24 threads, the "handoff locks are bimodal" entry:* in DRAM they are not, up to
+    48 threads: the median handoff lock keeps 0.91-0.92 of its 24-thread throughput at
+    32 threads (roof, contended) and 0.80-0.84 at 48 (light: 0.89 and 0.57, with
+    disturbed 48-thread repetitions); 0.11-0.23 at 72. In cxl/roof at 48 threads it is
+    0.128, 0.806 and 0.013 M/s by repetition, against 2.0-2.2 in DRAM. No starved CPU
+    shows in repetitions 0-1, so open: a CXL effect, or brief preemptions, which a
+    run using all 48 CPUs cannot avoid. The old CXL run spreads as widely there.
+  - *Faster on CXL than in DRAM:* `hard_spin` and `cxl_fast_exp` again (1.26 and 1.23,
+    contended, 8 threads), now with 3 DRAM repetitions, so it is not noise. Not
+    explained. On roof both, and `exp_spin`, are 98-100% reacquisitions by the last
+    holder, so their throughput there is mostly one thread running alone. A confound in every
+    CXL/DRAM ratio so far: the DRAM build takes a lock's memory from `new`/`malloc`,
+    the CXL build from an `mmap` of its own per allocation (page-aligned), so the two
+    differ in layout as well as node. The control is the CXL build with
+    `placement = "locks", node = 0`: not run.
+  - *Hangs (50 s timeouts), `burns_lamport` at 72 aside:* `lw_periodic_cas` 4 times (12 and 16
+    threads), `hbo` once (16, old code) and `tree_bl_elevator` once (32), all in the
+    disturbed runs. Not explained by it: `tree_bl_elevator` at **2 threads**, cxl/roof
+    repetition 1 (about 06:11Z, quiet); `tree_lamport_elevator` hung at 2 threads on
+    cxl/roof in the old run, so the tree elevators likely share a rare deadlock (2 of 81
+    CXL executions at 2 threads, 0 of 45 in DRAM: too few to say it needs CXL).
+    `yang_sleeper` once at 72 threads (cxl/roof repetition 1), a known-defective lock.
+
+- **Full Stage A on the pruned library, second run (2026-12-03 10:05-17:42Z,
+  `data/20261203T100503573411-lock_characterization`, commit `1422c81`, recorded as
+  dirty though the suite file matches the commit; what was dirty is not recorded):
+  usable at 1-32 threads in both environments, and it agrees with the 2026-12-02 CXL
+  run, so the first run's contradiction was the host.**
+  - *What it is:* the suite's 42 locks, 3 workloads x threads 1-72 compact x 3
+    repetitions of 3 s, DRAM and CXL (placement = locks); 7,550 of 7,560 points.
+    Governor `powersave`, boost on (the header's clock steps were not applied); load
+    average 1.5 at the start. Analysed with `python -m scripts characterize --out`
+    (output kept outside the run folder).
+  - *Disturbances: five short stretches, each in one repetition, on changing CPUs* (the
+    first run: always 8 and 10). dram/light repetition 0 at 12-32 threads (about
+    12:44-12:54Z) and repetition 1 at 8-12 (13:07-13:12Z; CPUs 2-3); cxl/roof
+    repetition 1 at 24-32 (a few locks) and repetition 2 from 24 threads (14:57Z on;
+    CPUs 7-9); cxl/contended repetition 0 at 12 threads (15:17-15:19Z; handoff locks at
+    0.01-0.6 of the other repetitions, no single CPU starved); cxl/light repetition 2 from
+    12 threads (17:26Z on; CPU 2, then 19-21). Only 8 of 1,680 points at 2-32 threads have a
+    median under 0.6 of their best repetition: `knuth` and `szymanski` cxl/roof 24,
+    `szymanski` dram/light 12, `cohortPTicket`, `hmcs`, `ticket` cxl/roof 32, and
+    `lamport_sleeper` at 2 (a noisy sleeper). Usable: medians at 1-32 threads. Not as a
+    ranking: 48 threads (next) and 72 (oversubscribed).
+  - *Reproduces.* Unchanged locks against the first run, median over locks: DRAM
+    0.92-1.01 at 1-32 threads (light 0.86-0.99); CXL 0.92-1.01 at 1-8. Against the
+    2026-12-02 CXL run (commit `8c7dda6`): 0.93-1.02 at 1-32 threads in all three
+    workloads, where the first run fell to 0.05-0.13 (contended, 12-32 threads).
+  - *48 threads is not a CXL effect.* With every CPU in use, the median handoff lock
+    keeps 0.12-0.51 of its 24-thread throughput in DRAM and 0.07-0.49 on CXL
+    (undisturbed repetitions), against 0.87-1.06 at 32 threads in both: a preempted
+    waiter stalls every handoff lock. This settles the question left open by the first
+    run's entry.
+  - *CXL against DRAM, lock memory only on CXL: small for most locks.* Geometric mean
+    over 2-24 threads: contended 0.84-1.14, light 0.89-1.11, roof 0.57-1.20, leaving out
+    `burns_lamport` and `yang_sleeper` (1.27-1.33). On roof, the locks that scan
+    per-thread arrays lose most (`bakery`, `szymanski` 0.77, `boulangerie`, `peterson`
+    0.81, `knuth` 0.57 with the two bad points above), then the tree elevators, the
+    networks and the `seq_`, `hb_`, `wf_bitonic_cas` counting locks (0.82-0.88). Not
+    slowed: the linear elevators, `hmcs`, `cohortPTicket`, `hopscotch`, `anderson`
+    (0.97-1.11). `hard_spin` and `cxl_fast_exp` are faster on CXL again (1.12-1.20,
+    contended and roof). On roof the last holder retakes every acquisition in both
+    environments. Still not explained; the previous entry's layout confound still applies.
+  - *The rewritten locks, first host data.* `clh`: 1.5-290x the old code on CXL at
+    1-8 threads (the old one allocated a node per acquisition), up to 1.5x on DRAM roof;
+    level with `mcs` (score 1.21 against 1.19, within noise in 5 of 6 regimes). `hclh`: fair
+    now (Jain 1.0 on roof at 8-24 threads, the old 0.41-0.64), at 0.3-0.9x of the old
+    roof throughput; an uncontended acquisition takes 47 ns (21.5 M/s; the old 37 M/s,
+    most locks 43). `anderson`: 0.7-1.5x the old `ring_ticket`, ahead of `ticket` in all six
+    regimes (1.22 against 0.97). `ttas` (new): 1.12, with `hard_spin` 1.15 and
+    `cxl_fast_exp` 1.16; third in dram/contended (1.27). `hbo` after its fix: barging (on
+    roof the last holder retakes every acquisition), unfair at 24 threads (Jain 0.68,
+    slowest thread 0.09 of its share), 0.25-0.6 of the old roof throughput at 12-32
+    threads, and among the slowest on contended and light (0.58-0.66, with `peterson`
+    and the sleepers): its back-off is long for a 200 ns critical section. The sleepers
+    after their fences: within noise of before.
+  - *Hangs, lost updates.* No lost update in 7,550 executions. Hangs: `burns_lamport` in
+    all 9 CXL executions at 72 threads (in DRAM it finishes, at about 13 acquisitions in
+    3 s; at 8-24 threads its Jain is 2/N: two threads take every acquisition);
+    `lw_periodic_cas` once (12 threads, cxl/light repetition 2, inside a disturbed
+    stretch, like its 4 hangs in the first run). No tree-elevator hang (one each at
+    2 threads in the two earlier CXL runs).
+  - *Champions proposed by `characterize`* (scores over 1-24 threads, all regimes):
+    spin `exp_spin` 1.65 (its lead is roof, where it barges; on contended and light
+    the spin locks are at 1.01-1.27); elevator `linear_bl_elevator` 1.37
+    (`linear_lamport_elevator` 1.35, within noise in every regime); ticket `anderson`
+    1.22; counting `wf_bitonic_cas` 1.22; queue `clh` 1.21 (`mcs` 1.19); hierarchical
+    `hmcs` 1.17 (`hbo` 1.13, `hclh` 1.05, `cohortPTicket` 1.03; one socket and made-up
+    clusters, so none is hierarchical here); software `yang` 1.07 (`bakery` 0.99);
+    network `periodic_cas` 0.91 (`bitonic_bakery` 0.86, within noise in 5 of 6). Against
+    `CHAMPIONS_SET`: `hclh` and `tree_lamport_elevator` no longer lead (the linear
+    elevators, 1.26-1.37, beat the tree ones, 0.96-1.02, in every regime). Not applied:
+    the user decides.
+  - *Behaviour groups:* adjusted Rand index with the inventory: wait policy 0.65,
+    ordering 0.22, family 0.10 (the 2026-12-02 CXL run: 0.77, 0.16, 0.16). Not saved
+    (`--save-groups` not run).
+
 - **Pruning proposal (2026-12-02, from the Stage A CXL data, the inventory
   and the source; the user asked which locks are redundant or do not run as
   described). Applied 2026-12-02 as the user decided (decisions log), which
@@ -1836,6 +2007,25 @@ uninjected. Each point's run.json entry has the shim's counters per site
   on every ISA. Two fence macros exist (`Fence()` in `lock.hpp`, `FENCE()` in
   `cxl_utils.hpp`); they emit the same instructions, but only `Fence()` has
   the ThreadSanitizer variant.
+
+### Lock variants on the Mac: the wait is the largest difference to the references (2026-12-03)
+
+Apple M1, unpinned, noisy; a screen, not a decision. Details and tables: `LOCK_ALIGNMENT_PLAN.md`,
+section 8.
+
+- **Up to 4 threads** no variant or port of the FIFO and hierarchical locks is clearly faster than ours,
+  though `mcs+relaxed` does 1 `xchg` in a contended `lock()` where ours does 3 and `ticket+store` releases without a locked
+  add. arm64 does not show what those instructions cost on x86.
+- **At 6 and 7 threads (8 cores)** FIFO locks that yield after 1024 hints (`mcs`, `ticket`, `clh`,
+  `anderson`, `hmcs`) lose 30-45% to versions that never yield, and 2-4x at 8. At 12 and 16 threads
+  the never-yielding ones fall to about 1,000 acquisitions per second or fewer; ours keep 100,000-300,000.
+- 1024 hints is a count: about 1 us on an M1, longer where `pause` is slow. `+yield20us` and `+yield100us`
+  set it in time. They help at 6 threads and are worse at 8 to 16 here.
+- **The elevator's exit fence is needed.** An exhaustive store-buffer model strands a waiter without it
+  (`tests/models/tso_models.py`). concurrent-locking's elevators leave it out. `yang` needs one full fence
+  per level on entry and one on exit, not five and two.
+- **Noise:** unchanged copies of our locks read 0.69 to 1.36 against the originals at 8 threads, so the
+  Mac cannot resolve small effects there.
 
 ## Progress log
 
@@ -2235,3 +2425,32 @@ uninjected. Each point's run.json entry has the shim's counters per site
     through the old `HCLH_lock.cpp`). The inventory describes a lock the host's facts
     lack from another platform; the host's stale rows of the three rewritten locks were
     removed from `facts/linux-x86_64.csv`: rerun `python -m scripts inventory` there.
+- **2026-12-03:** read the first full Stage A run on the pruned library
+  (`data/20261203T015739701249-lock_characterization`; Findings). CXL contended and
+  light contradict the 2026-12-02 run from 12 threads up because CPUs 8 and 10 were
+  taken by something else from about 07:08Z; DRAM and CXL roof (repetitions 0-1, up to
+  32 threads) reproduce. No code changed. The user reruns on the current locks.
+- **2026-12-03:** plan for matching our locks to the reference implementations where the
+  algorithm is the same, `LOCK_ALIGNMENT_PLAN.md` (user's request; a plan only, no lock
+  code changed, nothing measured for speed). Seen while writing it (GCC 13.3, x86-64,
+  `-O3`, in a container): `mcs` runs 3 `xchg` in a contended `lock()` where 1 is needed,
+  because its `next` accesses are seq_cst; `ticket` releases with a locked add;
+  `cohortPTicket` runs 2 locked instructions in `lock()` and 1 in `unlock()`; `hmcs`
+  queue nodes are 32 B apart in the heap, two to a cache line; in the DRAM build
+  `ticket`'s counters share a line with the lock object's pointers. Steps R0 to R7, about
+  12.5 h of host time; waiting for the user's decisions (its section 7).
+- **2026-12-03:** lock variants built (R0 to R6 of `LOCK_ALIGNMENT_PLAN.md`; user: "please begin preparation
+  and reference ports"): `lib/lock/variants/` behind `-Dinc_variants` (13 ports of LiTL and libslock, and
+  variants of our own locks, with L3 caches as clusters and `mcs+localnodes`, the CXL question), `scripts/variants.py`
+  (the adoption rule), `tests/models/tso_models.py`, `apps/host_facts`, and two suites. No existing lock
+  changed; the normal build registers the same 45 locks. 162 unit tests and the meson tests pass on both builds. The
+  Mac screen is in Findings. Not run anywhere: the `mbind` of `mcs+localnodes`, real L3 clusters. The
+  container lacks `pkg-config`, so `-Dhardware_cxl` links there only with a stand-in (the committed code fails the same way).
+- **2026-12-03:** read the second full Stage A run on the pruned library
+  (`data/20261203T100503573411-lock_characterization`, `1422c81`; Findings). Usable at 1-32
+  threads in both environments: five short disturbances, each in one repetition. It matches
+  the 2026-12-02 CXL run (0.93-1.02), so the first run's CXL collapse was the host. First host
+  data for the rewritten `clh` (fixed on CXL), `hclh` (fair now), `anderson` and `ttas`. Champion
+  proposal in Findings, not applied. No code changed.
+- **2026-12-03:** `CHAMPIONS_SET` rebuilt as the user decided (decisions log): `anderson`, `hmcs` and
+  `yang` in, `hclh` and `tree_lamport_elevator` out (`scripts/constants.py`).
