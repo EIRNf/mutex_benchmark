@@ -1,0 +1,208 @@
+# Quick check of a new host before its full suites: builds, memory placement
+# on every node, pinning across NUMA nodes, every lock at high thread counts,
+# and each planned Tigon scenario once. One repetition of short runs: the
+# numbers are a first look, not results.
+#
+#   python -m scripts suite experiments/suites/xeon6_smoke.toml --list
+#   MUTEX_BENCH_PLACEMENT=1 python -m scripts suite experiments/suites/xeon6_smoke.toml
+#   python -m scripts suite --resume data/suites/<timestamp>-xeon6_smoke
+#
+# The host (2026-12-03, from the user's `lscpu` and `numactl --hardware`): one
+# Intel Xeon 6787P, 86 cores / 172 CPUs, sub-NUMA clustering on, so the one
+# socket shows as two NUMA nodes:
+#   node 0: CPUs 0-42 and their SMT siblings 86-128, 128 GB DRAM
+#   node 1: CPUs 43-85 and 129-171, 125 GB DRAM
+#   node 2: no CPUs, 8 GB CXL memory (distance 14 from both nodes)
+# compact pinning fills node 0's cores first (1-43 threads stay in node 0);
+# scatter alternates the two nodes from the second thread on. Above 86
+# threads both use every core and differ only in which SMT siblings come
+# first, so scatter runs only where it differs.
+#
+# BEFORE RUNNING
+#   - Pull the branch; build Tigon once (README, "Tigon setup"):
+#     ./apps/tigon_db_bench/build.sh build/apps/tigon_db_bench
+#   - Record the machine: `lscpu`, `numactl --hardware`, and `host_facts`
+#     (build/apps/host_facts/host_facts). If Intel MLC is installed,
+#     `mlc --latency_matrix` and `mlc --c2c_latency` give the real latency from
+#     each node to each memory node and between cores.
+#   - Clock: `sudo cpupower frequency-set -g performance`, turbo off with
+#     `echo 1 | sudo tee /sys/devices/system/cpu/intel_pstate/no_turbo`;
+#     restore both afterwards. run.json records the governor and no_turbo.
+#   - Run in tmux. Set MUTEX_BENCH_PLACEMENT=1 (above) so every lock
+#     allocation reports the node its pages landed on (PLACEMENT lines in each
+#     run's logs/0.log). It adds page faults at allocation, before the
+#     measured window, which is why it is for this check only.
+#   - Tigon on node 2 is last. Node 2 has 8 GB, and a process bound to a
+#     full node is OOM-killed, which on some hosts takes the tmux pane with it.
+#     Watch it in a second pane: `watch -n 2 numastat -m -z`.
+#
+# WHAT TO CHECK AFTERWARDS (or send the suite folder back)
+#   1. suite.json: every run complete; missing points list their reason.
+#   2. Placement: in node0/, node1/, node2/ runs, every PLACEMENT line has
+#      other_pages=0 and node_counts on the requested node:
+#        grep -h PLACEMENT data/suites/<folder>/node2/*/logs/0.log | grep -v other_pages=0
+#      prints nothing when all is well.
+#   3. Pinning: each raw CSV row has cpu_end == cpu_pinned, and node_end
+#      shows both nodes for scatter at 2 threads, node 0 only for compact.
+#   4. Tigon: commits > 0 for every lock, tigon_stats.csv filled; node 2's
+#      used memory at 8 and 40 workers (from the watch above) sizes the full
+#      Tigon run; ycsb-cross shows latch_contended_share above ycsb-uniform's.
+#
+# About 31 minutes of benchmark time (`--list`), plus the builds and Tigon's
+# database load before each of its 108 points.
+
+name = "xeon6_smoke"
+
+[defaults]
+bench       = "max"
+capture     = "throughput"
+seconds     = 1
+repetitions = 1
+plot        = { layout = "faceted" }
+# The champions and paper sets, cpp_std as the OS reference, and the other
+# hierarchical locks. Their clusters are still made up from the thread id
+# (TODO(topology)): here they check that the locks run, not that they are
+# hierarchical.
+locks       = { sets = ["champions", "paper"], include = ["cpp_std", "cohortPTicket", "hclh", "hbo"] }
+
+# Max and min: only each lock's own memory on the node (placement = locks),
+# one build (-Dhardware_cxl) for all three, so they differ only in the node.
+[[environments]]
+name   = "node0"
+memory = { placement = "locks", node = 0 }
+
+[[environments]]
+name   = "node1"
+memory = { placement = "locks", node = 1 }
+
+[[environments]]
+name   = "node2"
+memory = { placement = "locks", node = 2 }
+
+# Tigon: the whole process on the node, Tigon's data and its own latches
+# included, so the baseline and the injected locks compare on equal terms.
+[[environments]]
+name   = "node0-process"
+memory = { placement = "process", node = 0 }
+
+[[environments]]
+name   = "node2-process"
+memory = { placement = "process", node = 2 }
+
+# ── Max: handoffs with no work, and a 200 ns critical section ────────────────
+# 168 threads, not 172: leave a few CPUs to the harness and the OS (at every
+# CPU, one preempted waiter stalls a lock that hands over in order).
+
+[[experiments]]
+name        = "roof"
+workload    = { warmup = 0.2, pin = "compact", cs_fence = false }
+sweep       = { var = "threads", values = [1, 2, 43, 86, 168] }
+environments = ["node0", "node1", "node2"]
+
+[[experiments]]
+name        = "roof"
+workload    = { warmup = 0.2, pin = "scatter", cs_fence = false }
+sweep       = { var = "threads", values = [2, 42] }
+environments = ["node0", "node1", "node2"]
+
+[[experiments]]
+name        = "contended"
+workload    = { warmup = 0.2, pin = "compact", cs_fence = false, critical_ns = 200, noncritical_ns = 1000 }
+sweep       = { var = "threads", values = [1, 2, 43, 86, 168] }
+environments = ["node0", "node1", "node2"]
+
+[[experiments]]
+name        = "contended"
+workload    = { warmup = 0.2, pin = "scatter", cs_fence = false, critical_ns = 200, noncritical_ns = 1000 }
+sweep       = { var = "threads", values = [2, 42] }
+environments = ["node0", "node1", "node2"]
+
+# ── Min: one thread on a lock sized for N threads (not pinned) ───────────────
+
+[[experiments]]
+name        = "min"
+bench       = "min"
+sweep       = { var = "threads", values = [1, 172] }
+environments = ["node0", "node2"]
+
+# ── Tigon: each planned scenario once ────────────────────────────────────────
+# Tigon pins its own threads to CPUs 0, 1, 2, ... (dispatcher first): up to 42
+# workers stay in node 0, 84 workers use both nodes. Small locks only, so
+# node 2 holds the database: the per-thread locks (mcs, bakery, the
+# elevators) need about 64 B per thread for every record.
+
+[[experiments]]
+name     = "ycsb-uniform"
+bench    = "tigon_ycsb"
+seconds  = 3
+tigon    = { query = "rmw", zipf = 0.0, partition_ratio = "threads", keys = 50000, sites = ["latch"] }
+locks    = { sets = [], include = ["tigon_baseline", "uninjected", "exp_spin", "ticket"] }
+sweep    = { var = "threads", values = [8, 40, 84] }
+sweep_max = { "node2-process" = 40 }
+environments = ["node0-process", "node2-process"]
+
+[[experiments]]
+name     = "ycsb-hot"
+bench    = "tigon_ycsb"
+seconds  = 3
+tigon    = { query = "rmw", zipf = 0.99, read_write_ratio = 50, partition_ratio = "quarter", sites = ["latch"] }
+locks    = { sets = [], include = ["tigon_baseline", "uninjected", "exp_spin", "ticket"] }
+sweep    = { var = "threads", values = [8, 40, 84] }
+sweep_max = { "node2-process" = 40 }
+environments = ["node0-process", "node2-process"]
+
+[[experiments]]
+name     = "ycsb-index"
+bench    = "tigon_ycsb"
+seconds  = 3
+tigon    = { query = "mixed", partition_ratio = "quarter", sites = ["btree"] }
+locks    = { sets = [], include = ["tigon_baseline", "uninjected", "exp_spin", "ticket"] }
+sweep    = { var = "threads", values = [8, 40, 84] }
+sweep_max = { "node2-process" = 40 }
+environments = ["node0-process", "node2-process"]
+
+# New: transactions that span two partitions, so workers share records and
+# latches; at 84 workers, across both nodes.
+[[experiments]]
+name     = "ycsb-cross"
+bench    = "tigon_ycsb"
+seconds  = 3
+tigon    = { query = "rmw", zipf = 0.8, read_write_ratio = 50, cross_ratio = 50, partition_ratio = "threads", keys = 50000, sites = ["latch"] }
+locks    = { sets = [], include = ["tigon_baseline", "uninjected", "exp_spin", "ticket"] }
+sweep    = { var = "threads", values = [8, 40, 84] }
+sweep_max = { "node2-process" = 40 }
+environments = ["node0-process", "node2-process"]
+
+[[experiments]]
+name     = "tpcc-payment"
+bench    = "tigon_tpcc"
+seconds  = 3
+tigon    = { query = "payment", partition_ratio = "quarter", sites = ["latch"] }
+locks    = { sets = [], include = ["tigon_baseline", "uninjected", "exp_spin", "ticket"] }
+sweep    = { var = "threads", values = [8, 40, 84] }
+sweep_max = { "node2-process" = 40 }
+environments = ["node0-process", "node2-process"]
+
+# The standard mix inserts rows (each with a lock), so it grows with run time.
+[[experiments]]
+name     = "tpcc-mixed"
+bench    = "tigon_tpcc"
+seconds  = 3
+tigon    = { query = "mixed", partition_ratio = "quarter", sites = ["latch"] }
+locks    = { sets = [], include = ["tigon_baseline", "uninjected", "exp_spin", "ticket"] }
+sweep    = { var = "threads", values = [8, 40, 84] }
+sweep_max = { "node2-process" = 24 }
+environments = ["node0-process", "node2-process"]
+
+# The per-thread locks at Tigon's largest size, in DRAM only (node 0 has
+# 128 GB): do they run at 84 workers, and how much memory do they take (watch
+# node 0 in numastat)? That decides which of them the full run can put on
+# node 2.
+[[experiments]]
+name     = "ycsb-uniform-large-locks"
+bench    = "tigon_ycsb"
+seconds  = 3
+tigon    = { query = "rmw", zipf = 0.0, partition_ratio = "threads", keys = 50000, sites = ["latch"] }
+locks    = { sets = [], include = ["mcs", "bakery", "linear_bl_elevator"] }
+sweep    = { var = "threads", values = [8, 84] }
+environments = ["node0-process"]

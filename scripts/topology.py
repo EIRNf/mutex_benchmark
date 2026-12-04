@@ -3,12 +3,14 @@
 Thread i of a pinned run is pinned to the i-th CPU of an order (wrapping around
 when there are more threads than CPUs, which is oversubscription):
 
-  compact  one thread per physical core, filling socket 0's cores, then
-           socket 1's, and so on; SMT siblings (hyperthreads) only after every
-           physical core has a thread. Thread counts up to one socket's core
-           count stay inside one socket.
-  scatter  one thread per physical core, alternating sockets (core 0 of each
-           socket, then core 1 of each, ...); SMT siblings last.
+  compact  one thread per physical core, filling one NUMA node's cores
+           before the next (socket by socket); SMT siblings (hyperthreads)
+           only after every physical core has a thread. Thread counts up to
+           one node's core count stay inside one node.
+  scatter  one thread per physical core, alternating NUMA nodes: consecutive
+           threads go to different sockets first, then to each socket's other
+           nodes (sub-NUMA clusters); SMT siblings last. Without NUMA
+           information in sysfs, it alternates sockets.
 
 Only CPUs this process may run on (its affinity mask, e.g. from taskset or a
 cpuset cgroup) are used.
@@ -111,20 +113,29 @@ def read_topology(root: str = SYSFS, allowed: set[int] | None = None) -> list[Cp
 
 def cpu_order(mode: str, cpus: list[Cpu]) -> list[int]:
     """The CPUs in the order threads are pinned to them (see the module docstring)."""
+    node = lambda c: -1 if c.node is None else c.node  # noqa: E731
     if mode == "compact":
-        key = lambda c: (c.smt, c.package, c.core, c.cpu)  # noqa: E731
+        key = lambda c: (c.smt, c.package, node(c), c.core, c.cpu)  # noqa: E731
     elif mode == "scatter":
-        packages: dict[int, list[int]] = {}
+        # A domain is one NUMA node of one socket (the socket alone without
+        # NUMA information). Domains are visited socket-first: the first node
+        # of every socket, then the second node of every socket, ...
+        domains: dict[tuple[int, int], set[int]] = {}
         for c in cpus:
-            cores = packages.setdefault(c.package, [])
-            if c.core not in cores:
-                cores.append(c.core)
-        rank = {
-            (package, core): index
-            for package, cores in packages.items()
+            domains.setdefault((c.package, node(c)), set()).add(c.core)
+        per_package: dict[int, list[int]] = {}
+        for package, n in sorted(domains):
+            per_package.setdefault(package, []).append(n)
+        visit = sorted(domains, key=lambda d: (per_package[d[0]].index(d[1]), d[0]))
+        domain_rank = {d: i for i, d in enumerate(visit)}
+        core_rank = {
+            (d, core): index
+            for d, cores in domains.items()
             for index, core in enumerate(sorted(cores))
         }
-        key = lambda c: (c.smt, rank[(c.package, c.core)], c.package, c.cpu)  # noqa: E731
+        def key(c):
+            d = (c.package, node(c))
+            return (c.smt, core_rank[(d, c.core)], domain_rank[d], c.cpu)
     else:
         raise ValueError(f"unknown pin order {mode!r}; choose from {', '.join(PIN_ORDERS)}")
     return [c.cpu for c in sorted(cpus, key=key)]

@@ -33,6 +33,10 @@ Phases 2–5 are now 5–8.
 1. **Full Stage A on the pruned library: done** (second run, 2026-12-03, `1422c81`,
    `data/20261203T100503573411-lock_characterization`; Findings). Its medians at 1-32
    threads are the reference for the current locks; 48 and 72 threads are not a ranking.
+   **Second host (2026-12-03):** one Intel Xeon 6787P, 86 cores / 172 CPUs, sub-NUMA
+   clustering on (nodes 0 and 1 are the two halves of one socket), node 2 = 8 GB of CXL
+   memory. First `experiments/suites/xeon6_smoke.toml` (about 31 min plus Tigon loads),
+   then the full suites (to be written once the smoke is back).
 2. **Decisions waiting for the user:** the native try-lock proposal
    (Claude Doc); Phase 4's two open questions (`park`; RMW in policies); whether to build
    the separate new locks (`LOCK_ALIGNMENT_PLAN.md`, section 7, question 5).
@@ -843,6 +847,11 @@ uninjected. Each point's run.json entry has the shim's counters per site
   dropped. (My choices within the user's "I like those selected champions": `mcs`
   stays over `clh`, a tie; `bitonic_bakery` stays as the RMW-free network; `yang` added, which
   the proposal left to the user.)
+
+- **2026-12-03 (user):** on the second host, leave out the `+l3` variants; test the
+  cohort locks as they were designed, on the machine's real NUMA structure. (Not done:
+  their clusters are still made up from the thread id, TODO(topology), a lock change
+  waiting for the user.)
 
 ## Findings
 
@@ -2454,3 +2463,11 @@ section 8.
   proposal in Findings, not applied. No code changed.
 - **2026-12-03:** `CHAMPIONS_SET` rebuilt as the user decided (decisions log): `anderson`, `hmcs` and
   `yang` in, `hclh` and `tree_lamport_elevator` out (`scripts/constants.py`).
+- **2026-12-03:** second host (Xeon 6787P, one socket with sub-NUMA clustering, CXL node 2
+  of 8 GB). `scatter` pinning alternated sockets, so on one socket it equalled `compact`:
+  it now alternates NUMA nodes (sockets first, then each socket's sub-NUMA clusters), and
+  `compact` fills one node before the next even when core numbers interleave nodes
+  (`scripts/topology.py`, tests, README; unchanged on one-node hosts like the first).
+  `experiments/suites/xeon6_smoke.toml`: every lock of the champions and paper sets on
+  nodes 0, 1 and 2, compact and scatter, and each planned Tigon scenario once.
+  Pushed earlier today: `b78a27a` (lock variants), `ef18632` (champions, behaviour groups).

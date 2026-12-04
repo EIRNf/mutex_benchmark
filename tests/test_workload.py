@@ -159,6 +159,45 @@ class TopologyTests(unittest.TestCase):
         self.assertEqual(cpu_order("scatter", cpus), [0, 2, 1, 3, 4, 6, 5, 7])
         self.assertEqual([c.as_list() for c in cpus[4:5]], [[4, 0, 0, 1, 0]])
 
+    def fake_numa(self, root, packages, nodes, siblings=None):
+        """packages: cpu -> socket; nodes: node -> CPU list; siblings: cpu -> sibling list."""
+        Path(root, "cpu").mkdir()
+        Path(root, "cpu", "online").write_text(f"0-{len(packages) - 1}\n")
+        for cpu, package in packages.items():
+            topo = Path(root, "cpu", f"cpu{cpu}", "topology")
+            topo.mkdir(parents=True)
+            topo.joinpath("physical_package_id").write_text(f"{package}\n")
+            topo.joinpath("thread_siblings_list").write_text((siblings or {}).get(cpu, str(cpu)) + "\n")
+        for node, cpu_list in nodes.items():
+            Path(root, "node", f"node{node}").mkdir(parents=True)
+            Path(root, "node", f"node{node}", "cpulist").write_text(cpu_list + "\n")
+
+    def test_one_socket_with_two_numa_nodes_scatter_alternates_nodes(self):
+        # Sub-NUMA clustering: one socket, cores 0-1 in node 0 and 2-3 in node 1, siblings 4-7.
+        with tempfile.TemporaryDirectory() as root:
+            self.fake_numa(root, {cpu: 0 for cpu in range(8)}, {0: "0-1,4-5", 1: "2-3,6-7"},
+                           {c: f"{c % 4},{c % 4 + 4}" for c in range(8)})
+            cpus = read_topology(root)
+        self.assertEqual(cpu_order("compact", cpus), [0, 1, 2, 3, 4, 5, 6, 7])
+        self.assertEqual(cpu_order("scatter", cpus), [0, 2, 1, 3, 4, 6, 5, 7])
+
+    def test_scatter_visits_sockets_first_then_their_other_nodes(self):
+        # Two sockets, two nodes each, two cores per node, no SMT.
+        with tempfile.TemporaryDirectory() as root:
+            self.fake_numa(root, {cpu: cpu // 4 for cpu in range(8)},
+                           {0: "0-1", 1: "2-3", 2: "4-5", 3: "6-7"})
+            cpus = read_topology(root)
+        self.assertEqual(cpu_order("compact", cpus), [0, 1, 2, 3, 4, 5, 6, 7])
+        self.assertEqual(cpu_order("scatter", cpus), [0, 4, 2, 6, 1, 5, 3, 7])
+
+    def test_compact_fills_a_node_even_when_core_numbers_interleave_nodes(self):
+        # One socket whose node 0 holds the even cores and node 1 the odd ones.
+        with tempfile.TemporaryDirectory() as root:
+            self.fake_numa(root, {cpu: 0 for cpu in range(4)}, {0: "0,2", 1: "1,3"})
+            cpus = read_topology(root)
+        self.assertEqual(cpu_order("compact", cpus), [0, 2, 1, 3])
+        self.assertEqual(cpu_order("scatter", cpus), [0, 1, 2, 3])
+
     def test_only_cpus_the_process_may_use_are_ordered(self):
         with tempfile.TemporaryDirectory() as root:
             self.fake_sysfs(root)

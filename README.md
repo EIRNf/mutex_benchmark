@@ -118,8 +118,10 @@ acquires one shared lock in a loop.
   `capture = rusage`. Run folders from before warmup existed are titled "no
   warmup recorded" when re-plotted.
 - **Pinning** (Linux). `pin = "compact"` gives each thread its own physical
-  core, filling one socket before the next and using SMT siblings only after
-  every core has a thread; `"scatter"` alternates sockets. More threads than
+  core, filling one NUMA node before the next and using SMT siblings only after
+  every core has a thread; `"scatter"` alternates NUMA nodes (sockets first,
+  then each socket's sub-NUMA clusters; sockets alone when sysfs lists no
+  nodes). More threads than
   CPUs wrap around. The order comes from sysfs and the process's CPU
   affinity; run.json records it with the topology, and each data row records
   the thread's assigned CPU and the CPU and NUMA node it actually ran on.
