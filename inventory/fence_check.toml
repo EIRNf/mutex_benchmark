@@ -102,3 +102,14 @@ implementations, and the new ttas: lock-level and thread-level, 2/4/8/16 threads
 lock-level runs (2/4/8 threads) as the control."""
 passed = ["anderson", "clh", "hclh", "ttas"]
 controls = ["unfenced_ticket"]
+
+[[checks]]
+platform = "darwin-arm64"
+date = "2026-12-04"
+what = """hmcs, hclh, cohortPTicket and hbo with NUMA-node clusters and their state in \
+ALLOCATE regions: lock-level and thread-level, 2/4/8 threads, 5 repetitions of \
+0.3 s, with one cluster (this Mac has one node) and with clusters of 2 thread ids \
+(MUTEX_BENCH_CLUSTER_SIZE=2), no failure or hang. unfenced_ticket failed 15 of 15 \
+lock-level runs as the control."""
+passed = ["cohortPTicket", "hbo", "hclh", "hmcs"]
+controls = ["unfenced_ticket"]

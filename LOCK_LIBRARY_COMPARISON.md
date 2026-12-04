@@ -378,7 +378,7 @@ real node on each acquisition (`rdtscp`), where ours use the thread id.
 | `clh_lock.cpp` | `clhepfl.c` | variant | CLH; libslock | as `clh.c`, with prefetching |
 | `HMCS_lock.cpp` | `hmcs.c` | variant | HMCS; Chabbi, Fagan, Mellor-Crummey 2015 | 2 levels (node, global) and 100 local hand-offs; ours has 3 (core, socket, root), from made-up sizes, with a threshold of 8 at a core |
 | `HMCS_lock.cpp` | `hyshmcs.c` | variant | AHMCS; Chabbi and Mellor-Crummey 2016 | adds a fast path to the global lock and moves each thread between levels by how contended it finds them |
-| `cohortPTicket_lock.cpp` | `cptltkt.c` | same | C-PTL-TKT; Dice, Marathe, Shavit 2015 | 100 hand-offs against our 64; the batch counter carries over, ours restarts; unlock uses a recorded `top_home`, so a thread may migrate. Ours takes cohort = thread id mod 2 |
+| `cohortPTicket_lock.cpp` | `cptltkt.c` | same | C-PTL-TKT; Dice, Marathe, Shavit 2015 | 100 hand-offs against our 64; the batch counter carries over, ours restarts; unlock uses a recorded `top_home`, so a thread may migrate. Ours took cohort = thread id mod 2; since 2026-12-04 the NUMA node the thread runs on at its first `lock()`, kept for its later acquisitions |
 | `cohortPTicket_lock.cpp` | `ctkttkt.c` | variant | C-TKT-TKT; same paper | global lock is a plain ticket lock. We had this as `cohortTicket`, removed 2026-12-02 |
 | `cohortPTicket_lock.cpp` | `cbomcs.c` | related | C-BO-MCS; same paper | back-off global lock, local MCS. Closest removed lock: `cohortMCS` (MCS at both levels) |
 | `cohortPTicket_lock.cpp` | `partitioned.c` | related | partitioned ticket lock; Dice 2011 | this is our cohort lock's global half, on its own |
@@ -429,7 +429,7 @@ but were afraid to ask". The files name their authors but mostly cite no papers.
 | `mcs_lock.cpp` | `mcs.c` | same | MCS | `waiting` set after the exchange, like ours; caller passes the node |
 | `clh_lock.cpp` | `clh.c` | same | CLH | the caller keeps its node and the predecessor's, ours keeps them in the lock by thread id. The try-lock always fails |
 | `cohortPTicket_lock.cpp` | `htlock.c` | related | hierarchical ticket lock | also local ticket locks under a global one, but see 5.2 |
-| `HCLH_lock.cpp` | `hclh.c` | same | HCLH (Luchangco, Nussbaum, Shavit 2006†) | ours was written from it. It swaps where theirs loops on CAS, stores where theirs recycles with CAS, and takes the cluster from the thread id (8 threads each, `TODO(topology)`) where theirs pins the thread and uses its socket. In both, a thread must not change cluster: a model of our version deadlocks if it does |
+| `HCLH_lock.cpp` | `hclh.c` | same | HCLH (Luchangco, Nussbaum, Shavit 2006†) | ours was written from it. It swaps where theirs loops on CAS, stores where theirs recycles with CAS, and took the cluster from the thread id (8 threads each) where theirs pins the thread and uses its socket; since 2026-12-04 ours takes the NUMA node the thread runs on at its first `lock()`. In both, a thread must not change cluster: a model of our version deadlocks if it does |
 
 ### 5.2 Locks we do not have
 

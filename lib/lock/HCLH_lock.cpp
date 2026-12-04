@@ -1,4 +1,5 @@
 #include "lock.hpp"
+#include "cluster_map.hpp"
 #include "../utils/cxl_utils.hpp"
 #include "../utils/region_layout.hpp"
 
@@ -37,18 +38,14 @@
 //
 // A thread must stay in its cluster: a waiter takes a recycled node for its
 // predecessor's if the new owner has moved to the waiter's cluster. The
-// cluster is therefore fixed by the thread id, not read from the CPU.
+// cluster is therefore fixed at the thread's first lock(), while its first
+// node is still private, and kept.
 //
-// TODO(topology): the cluster is thread_id / HCLH_THREADS_PER_CLUSTER, not the
-// thread's real NUMA node. It matches the machine only if threads are pinned
-// in order (pin = compact) and this is the number of threads per node.
-// The benchmark can now pin threads and knows each thread's CPU
-// (scripts/topology.py, --cpus); map threads from that instead.
-// Deferred until there is a multi-socket machine to test on. See
-// LOCK_PERFORMANCE_PLAN.md.
-#ifndef HCLH_THREADS_PER_CLUSTER
-#define HCLH_THREADS_PER_CLUSTER 8
-#endif
+// Clusters (2026-12-04, user: test the cohort locks as they were designed):
+// the NUMA nodes that have CPUs (cluster_map.hpp), the node a thread runs on
+// at its first lock(); pin threads. MUTEX_BENCH_CLUSTER_SIZE=K makes clusters
+// of K thread ids instead (tests). Until then the cluster was thread id / 8;
+// results named hclh from before are that code's clusters.
 
 namespace hclh {
 
@@ -66,7 +63,9 @@ public:
     };
 
     void init(size_t num_threads) override {
-        size_t clusters = (num_threads + HCLH_THREADS_PER_CLUSTER - 1) / HCLH_THREADS_PER_CLUSTER;
+        map_ = &lock_clusters::ClusterMap::get(lock_clusters::Kind::Numa);
+        clusters_ = map_->clusters(num_threads);
+        const size_t clusters = clusters_;
 
         RegionLayout layout;
         auto global_handle = layout.reserve_strided_array<std::atomic<Node*>>(1);
@@ -74,17 +73,18 @@ public:
         auto nodes_handle = layout.reserve_strided_array<Node>(num_threads + 1);
         threads_handle_ = layout.reserve_strided_array<PerThread>(num_threads);
 
-        region_size_ = layout.total_size();
-        region_ = (volatile char *)ALLOCATE(region_size_);
+        region_size_ = layout.total_size() + RegionLayout::kAlignSlack;
+        raw_ = (volatile char *)ALLOCATE(region_size_);
+        region_ = RegionLayout::line_aligned(raw_);
 
         for (size_t i = 0; i < clusters; i++) {
             new (local_tail(i)) std::atomic<Node*>{nullptr};
         }
+        // A thread's first node gets its cluster at the thread's first lock().
         for (size_t i = 0; i < num_threads; i++) {
-            uint32_t cluster = static_cast<uint32_t>(i / HCLH_THREADS_PER_CLUSTER);
             Node *node = RegionLayout::resolve_strided(nodes_handle, region_, i);
-            new (node) Node{enqueued(cluster)};
-            new (per_thread(i)) PerThread{node, nullptr, cluster};
+            new (node) Node{0};
+            new (per_thread(i)) PerThread{node, nullptr, lock_clusters::kNoCluster};
         }
         // The extra node starts as the global tail, already released and in no
         // thread's cluster, so the lock starts free and the global tail is
@@ -97,6 +97,10 @@ public:
 
     void lock(size_t thread_id) override {
         PerThread *self = per_thread(thread_id);
+        if (self->cluster == lock_clusters::kNoCluster) {
+            self->cluster = lock_clusters::cluster_of(self->cluster, thread_id, clusters_, *map_);
+            self->mine->word.store(enqueued(self->cluster), std::memory_order_relaxed);
+        }
         std::atomic<Node*> *local = local_tail(self->cluster);
 
         // libslock spells both swaps as compare-and-swap loops. The release
@@ -140,7 +144,8 @@ public:
     }
 
     void destroy() override {
-        FREE((void*)region_, region_size_);
+        FREE((void*)raw_, region_size_);
+        raw_ = nullptr;
     }
 
     std::string name() override {
@@ -180,8 +185,11 @@ private:
         return RegionLayout::resolve_strided(threads_handle_, region_, thread_id);
     }
 
-    volatile char *region_ = nullptr;
+    volatile char *raw_ = nullptr;      // as ALLOCATE returned it, for FREE
+    volatile char *region_ = nullptr;   // raw_ from its first cache line
     size_t region_size_ = 0;
+    uint32_t clusters_ = 1;
+    const lock_clusters::ClusterMap *map_ = nullptr;   // from init(); see cluster_map.hpp
     std::atomic<Node*> *global_tail_ = nullptr;
     RegionLayout::StridedHandle<std::atomic<Node*>> locals_handle_{};
     RegionLayout::StridedHandle<PerThread> threads_handle_{};

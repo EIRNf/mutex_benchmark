@@ -41,14 +41,15 @@
 #   2. Placement: in node0/, node1/, node2/ runs, every PLACEMENT line has
 #      other_pages=0 and node_counts on the requested node:
 #        grep -h PLACEMENT data/suites/<folder>/node2/*/logs/0.log | grep -v other_pages=0
-#      prints nothing when all is well.
+#      prints nothing when all is well. The shared-lines16 runs also report the
+#      shared lines (source=max_contention_bench.cpp).
 #   3. Pinning: each raw CSV row has cpu_end == cpu_pinned, and node_end
 #      shows both nodes for scatter at 2 threads, node 0 only for compact.
 #   4. Tigon: commits > 0 for every lock, tigon_stats.csv filled; node 2's
 #      used memory at 8 and 40 workers (from the watch above) sizes the full
 #      Tigon run; ycsb-cross shows latch_contended_share above ycsb-uniform's.
 #
-# About 31 minutes of benchmark time (`--list`), plus the builds and Tigon's
+# About 34 minutes of benchmark time (`--list`), plus the builds and Tigon's
 # database load before each of its 108 points.
 
 name = "xeon6_smoke"
@@ -60,9 +61,10 @@ seconds     = 1
 repetitions = 1
 plot        = { layout = "faceted" }
 # The champions and paper sets, cpp_std as the OS reference, and the other
-# hierarchical locks. Their clusters are still made up from the thread id
-# (TODO(topology)): here they check that the locks run, not that they are
-# hierarchical.
+# hierarchical locks. Since 2026-12-04 hmcs, hclh, cohortPTicket and hbo take
+# the NUMA node a thread runs on as its cluster (nodes 0 and 1 here; node 2
+# has no CPUs), so with scatter pinning they hand off between the two halves
+# of the socket as designed. host_facts prints the clusters they will see.
 locks       = { sets = ["champions", "paper"], include = ["cpp_std", "cohortPTicket", "hclh", "hbo"] }
 
 # Max and min: only each lock's own memory on the node (placement = locks),
@@ -116,6 +118,16 @@ name        = "contended"
 workload    = { warmup = 0.2, pin = "scatter", cs_fence = false, critical_ns = 200, noncritical_ns = 1000 }
 sweep       = { var = "threads", values = [2, 42] }
 environments = ["node0", "node1", "node2"]
+
+# Shared data: the critical section also writes 16 lines (one word each),
+# which move to the next holder with the lock. Scatter: at 2 threads every
+# hand-off crosses between the nodes; at 42 the hierarchical locks can keep
+# the lock, and the lines, inside one node for a while.
+[[experiments]]
+name        = "shared"
+workload    = { warmup = 0.2, pin = "scatter", cs_fence = false, cs_lines = 16 }
+sweep       = { var = "threads", values = [2, 42, 86] }
+environments = ["node0", "node2"]
 
 # ── Min: one thread on a lock sized for N threads (not pinned) ───────────────
 

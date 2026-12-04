@@ -41,10 +41,11 @@ class Constants:
         ]
 
         # -- Hierarchical / cohort locks (NUMA-structured) ---------------------
-        # TODO(topology): none of these sees the real machine layout yet (cohort
-        # = thread_id % N, hard-coded or init-thread sockets), so they behave as
-        # flat locks; see the TODO(topology) notes in their sources and
-        # LOCK_PERFORMANCE_PLAN.md. Do not read their results as hierarchical.
+        # Since 2026-12-04 (user) their clusters are the machine's NUMA nodes
+        # with CPUs (lib/lock/cluster_map.hpp), taken at a thread's first
+        # lock(), and their state is in ALLOCATE memory. On a host with one
+        # node (the first CXL host, macOS) they have one cluster: flat locks.
+        # Results from before are the made-up clusters' (thread id mod N).
         HIERARCHICAL_SERIES = [
             "hmcs",
             "hclh",
@@ -111,7 +112,8 @@ class Constants:
         #                                              it barges; contended/light: spin locks 1.01-1.27)
         #   ticket .......... anderson            1.22 (ahead of ticket, 0.97, in all six regimes)
         #   queue ........... mcs                 1.19 (clh 1.21 is within noise: the incumbent stays)
-        #   hierarchical .... hmcs                1.17 (one socket, made-up clusters: flat on this host)
+        #   hierarchical .... hmcs                1.17 (one socket, made-up clusters: flat on this host;
+        #                                              NUMA-node clusters since 2026-12-04)
         #   elevator ........ linear_bl_elevator  1.37 (RMW-free; linear elevators beat the tree
         #                                              ones, 0.96-1.02, in every regime)
         #   software ........ yang                1.07 (bakery 0.99)

@@ -25,6 +25,7 @@ struct BenchCliArgs {
     double warmup_sec = 0.0;      // --warmup S: run uncounted for S seconds first
     long long critical_ns = 0;    // --critical-ns N: fixed work inside the critical section
     long long noncritical_ns = 0; // --noncritical-ns N: random work between acquisitions, mean N
+    long long cs_lines = 0;       // --cs-lines K: shared cache lines the critical section writes
     std::vector<int> cpus;        // --cpus A,B,...: pin thread i to cpus[i % size] (Linux)
     bool cs_fence = false;        // --cs-fence: the harness fences the critical section itself
 };
@@ -43,7 +44,7 @@ struct BenchCliOptions {
     bool accept_critical_delay = false;
     bool accept_noncritical_delay = false;
     bool accept_warmup = false;            // --warmup
-    bool accept_work_ns = false;           // --critical-ns, --noncritical-ns
+    bool accept_work_ns = false;           // --critical-ns, --noncritical-ns, --cs-lines
     bool accept_cpus = false;              // --cpus
     bool accept_cs_fence = false;          // --cs-fence
 };

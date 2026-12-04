@@ -160,11 +160,11 @@ notes = "Redesigned 2026-07 (epoch scheme) after the two-slot version let two th
 [hmcs]
 file = "HMCS_lock.cpp"
 family = "hierarchical"
-design = "Hierarchical MCS (Chabbi et al.): MCS queues at each level (thread, core, socket, root); the lock passes within a level up to a threshold."
+design = "Hierarchical MCS (Chabbi et al.), two levels: an MCS queue per NUMA node under a root MCS queue; the lock passes within a node up to 8 times."
 ordering = "bounded overtaking"
 wait = "spin then yield"
 wait_detail = "LockSpinWait"
-issues = "TODO(rework) (user, 2026-12-02): kept, but needs modification (real topology; state through ALLOCATE so CXL placement reaches it). Topology is made up: 8 threads per core, 16 cores per socket, 8 sockets, by thread number (TODO(topology))."
+notes = "2026-12-04 (user: test the cohort locks as designed): clusters are the NUMA nodes with CPUs, taken at a thread's first lock(); all state in one ALLOCATE region, one line per queue node. Until then the hierarchy was made up (8 threads per core, 16 cores per socket, by thread number) and the state came from new, outside CXL placement; the measured behaviour here is that code's."
 
 [hclh]
 file = "HCLH_lock.cpp"
@@ -173,17 +173,16 @@ design = "HCLH (Luchangco, Nussbaum and Shavit 2006): a CLH queue per cluster wh
 ordering = "bounded overtaking"
 wait = "spin then yield"
 wait_detail = "LockSpinWait"
-issues = "TODO(topology): the cluster is thread_id / 8 (HCLH_THREADS_PER_CLUSTER), not the thread's real NUMA node."
-notes = "Rewritten 2026-12-03 after libslock's hclh.c; all state is in one ALLOCATE region. The code under this name until then was another algorithm (HMCS-shaped, with a threshold its test never reached) and starved threads: CXL roof, 24 threads, 3 s, slowest thread 1,501-4,059 acquisitions and fastest 5.7-6.8 million in each of 3 repetitions. The measured behaviour here is that code's."
+notes = "2026-12-04: clusters are the NUMA nodes with CPUs, taken at a thread's first lock() (until then thread id / 8). Rewritten 2026-12-03 after libslock's hclh.c; all state is in one ALLOCATE region. The code under this name until then was another algorithm (HMCS-shaped, with a threshold its test never reached) and starved threads: CXL roof, 24 threads, 3 s, slowest thread 1,501-4,059 acquisitions and fastest 5.7-6.8 million in each of 3 repetitions. The measured behaviour here is that code's."
 
 [cohortPTicket]
 file = "cohortPTicket_lock.cpp"
 family = "hierarchical"
-design = "Cohort lock: per-cohort ticket locks plus a global partitioned ticket lock; up to 64 local handoffs."
+design = "Cohort lock: a ticket lock per NUMA node plus a global partitioned ticket lock; up to 64 local handoffs."
 ordering = "bounded overtaking"
 wait = "spin then yield"
 wait_detail = "LockSpinWait"
-issues = "TODO(rework) (user, 2026-12-02): kept, but needs modification (real topology; state through ALLOCATE so CXL placement reaches it). Cohort = thread id mod 2 (TODO(topology))."
+notes = "2026-12-04 (user: test the cohort locks as designed): a cohort is a NUMA node with CPUs, taken at a thread's first lock(); all state in one ALLOCATE region, a grant slot per cohort at least. Until then the cohort was thread id mod 2 and the state came from posix_memalign, outside CXL placement; the measured behaviour here is that code's."
 
 [hbo]
 file = "hbo_lock.cpp"
@@ -192,8 +191,7 @@ design = "Hierarchical back-off lock (Radović and Hagersten): CAS the holder's 
 ordering = "unfair"
 wait = "backoff"
 wait_detail = "back-off is a loop of sched_yield calls (10 to 5000)"
-notes = "2026-12-02: hang fixed (a waiter on another node waited for the lock value to change even when the lock was free; LOCK_PERFORMANCE_PLAN.md, Findings)."
-issues = "TODO(rework) (user, 2026-12-02): kept, but needs modification (real topology; state through ALLOCATE so CXL placement reaches it). Node = thread id mod N (TODO(topology))."
+notes = "2026-12-04 (user: test the cohort locks as designed): a node is a NUMA node with CPUs, taken at a thread's first lock(); the per-node spinning flags are in an ALLOCATE region, one line each. Until then the node was thread id mod 4 and the flags shared a heap line; the measured behaviour here is that code's. 2026-12-02: hang fixed (a waiter on another node waited for the lock value to change even when the lock was free; LOCK_PERFORMANCE_PLAN.md, Findings)."
 
 # ── Software mutual exclusion (classic) ──────────────────────────────────────
 

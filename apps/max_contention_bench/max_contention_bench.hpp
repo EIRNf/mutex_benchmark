@@ -25,6 +25,11 @@ struct MaxBenchOptions {
     // Added work. All zero = the roof: a thread reacquires as soon as it releases.
     long long critical_ns = 0;     // fixed length, inside the critical section
     long long noncritical_ns = 0;  // uniform random in [0, 2 * mean], after unlocking
+    // Shared data the critical section writes: one word in each of cs_lines
+    // cache lines, so every hand-off also moves cs_lines lines to the next
+    // holder, as the data a real lock protects does. The lines are lock
+    // memory (ALLOCATE), so placement = "locks" puts them on the lock's node.
+    int cs_lines = 0;
     int legacy_critical_delay = 1;     // lock-level only: uniform [0, N) busy-loop iterations
     int legacy_noncritical_delay = 1;  // lock-level only: uniform [0, N) busy-loop iterations
 

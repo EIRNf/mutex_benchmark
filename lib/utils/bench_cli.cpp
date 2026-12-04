@@ -110,6 +110,12 @@ bool parse_bench_cli(int argc, char* argv[], const BenchCliOptions& opts, BenchC
                 return false;
             }
             if (!parse_non_negative_ll(arg, argv[++i], out.noncritical_ns)) return false;
+        } else if (opts.accept_work_ns && strcmp(arg, "--cs-lines") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "%s requires an argument\n", arg);
+                return false;
+            }
+            if (!parse_non_negative_ll(arg, argv[++i], out.cs_lines)) return false;
         } else if (opts.accept_cpus && strcmp(arg, "--cpus") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "%s requires an argument\n", arg);

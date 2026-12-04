@@ -130,6 +130,7 @@ def config_from_args(args) -> ExperimentConfig:
             groups=args.groups,
             critical_ns=args.critical_ns,
             noncritical_ns=args.noncritical_ns,
+            cs_lines=args.cs_lines,
             warmup=args.warmup,
             pin=args.pin,
             cs_fence=True if args.cs_fence else None,
@@ -253,6 +254,9 @@ def build_parser():
                            help="fixed work inside the critical section, ns (max only; default: none, the roof)")
     run_group.add_argument("--noncritical-ns", type=int,
                            help="random work between acquisitions, mean ns, uniform 0-2x (max only; default: none)")
+    run_group.add_argument("--cs-lines", type=int,
+                           help="the critical section writes one word in each of K shared 64-byte lines, "
+                                "in lock memory (max only; default: none)")
     run_group.add_argument("--warmup", type=float,
                            help="seconds to run before measuring (max only; default 0.5)")
     run_group.add_argument("--pin", choices=PIN_MODES,

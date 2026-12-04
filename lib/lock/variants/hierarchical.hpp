@@ -4,26 +4,40 @@
 #pragma once
 
 // Variants of the hierarchical locks (LOCK_ALIGNMENT_PLAN.md, R5): padding,
-// state in ALLOCATE memory, and clusters that are L3 caches (cluster_map.hpp).
+// state in ALLOCATE memory, and clusters that are L3 caches (../cluster_map.hpp).
 // The steps build on each other, so each is compared with the one before it
 // as well as with the registered lock.
+//
+// Since 2026-12-04 the registered hmcs, cohortPTicket, hclh and hbo have
+// NUMA-node clusters and their state in ALLOCATE memory. The `Now` choices
+// below are the registered locks as they were before (made-up clusters, heap
+// memory), so `+pad`, `+region`, `+plain` and `+100` compare with that older
+// code, and the `+l3` variants differ from today's registered locks mainly in
+// the kind of cluster.
 
 #include <vector>
 
-#include "cluster_map.hpp"
+#include "../cluster_map.hpp"
 #include "common.hpp"
 
 namespace variants {
 
+using lock_clusters::ClusterMap;
+using lock_clusters::kNoCluster;
+
 // A thread's cluster, asked for once, at its first lock(). On the thread's
-// own line; `unknown` until then.
-struct alignas(kLine) ThreadCluster {
+// own line; `unknown` until then. L3 caches for the +l3 variants, NUMA nodes
+// for the ports of references that use NUMA nodes.
+template <lock_clusters::Kind kKind>
+struct alignas(kLine) ThreadClusterOf {
     unsigned cluster = kNoCluster;
     unsigned get(std::size_t thread_id, unsigned clusters) {
-        if (cluster == kNoCluster) cluster = ClusterMap::get().cluster_of_this_thread(thread_id) % clusters;
+        if (cluster == kNoCluster) cluster = ClusterMap::get(kKind).cluster_of_this_thread(thread_id) % clusters;
         return cluster;
     }
 };
+using ThreadCluster = ThreadClusterOf<lock_clusters::Kind::L3>;
+using NumaThreadCluster = ThreadClusterOf<lock_clusters::Kind::Numa>;
 
 // ─── HMCS ────────────────────────────────────────────────────────────────────
 struct HmcsNow {

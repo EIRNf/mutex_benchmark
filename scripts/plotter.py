@@ -195,6 +195,8 @@ def describe_workload(run):
         work.append("critical-section work swept (x axis)")
     elif run.critical_ns:
         work.append(f"critical section {format_ns(run.critical_ns)}")
+    if run.cs_lines:
+        work.append(f"critical section writes {run.cs_lines} shared line{'s' if run.cs_lines != 1 else ''}")
     if swept == "noncritical_ns":
         work.append("non-critical work swept (x axis: mean, uniform 0-2x)")
     elif run.noncritical_ns:

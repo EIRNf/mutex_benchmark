@@ -20,7 +20,8 @@
 //   - Memory comes from ALLOCATE (aligned), queue nodes included, so that
 //     placement = "locks" moves them as it moves ours.
 //   - No condition variables, and so none of LiTL's extra pthread mutex.
-//   - A NUMA node becomes a cluster from cluster_map.hpp, asked for once per
+//   - A NUMA node becomes a cluster from ../cluster_map.hpp (NUMA nodes with
+//     CPUs, as the references; L3 caches until 2026-12-04), asked for once per
 //     thread. LiTL reads it with rdtscp on every acquisition.
 //   - libslock's cycle counts for delays are taken as 4 cycles per ns.
 //
@@ -55,7 +56,7 @@
 #include <cstdint>
 #include <vector>
 
-#include "cluster_map.hpp"
+#include "../cluster_map.hpp"
 #include "common.hpp"
 #include "hierarchical.hpp"
 
@@ -428,14 +429,14 @@ class LitlHmcs : public virtual SoftwareMutex {
 
 public:
     void init(size_t num_threads) override {
-        clusters_ = ClusterMap::get().clusters(num_threads);
+        clusters_ = ClusterMap::get(lock_clusters::Kind::Numa).clusters(num_threads);
         char *base = const_cast<char *>(region_.allocate(sizeof(Local) * (clusters_ + 1) + sizeof(QNode) * num_threads));
         locals_ = reinterpret_cast<Local *>(base);      // [0] is the global level
         for (unsigned i = 0; i <= clusters_; i++) new (&locals_[i]) Local;
         for (unsigned i = 1; i <= clusters_; i++) locals_[i].parent = &locals_[0];
         contexts_ = reinterpret_cast<QNode *>(locals_ + clusters_ + 1);
         for (std::size_t i = 0; i < num_threads; i++) new (&contexts_[i]) QNode;
-        cluster_of_ = std::vector<ThreadCluster>(num_threads);
+        cluster_of_ = std::vector<NumaThreadCluster>(num_threads);
     }
     void lock(size_t thread_id) override {
         QNode *me = &contexts_[thread_id];
@@ -495,7 +496,7 @@ private:
     unsigned clusters_ = 0;
     Local *locals_ = nullptr;
     QNode *contexts_ = nullptr;
-    std::vector<ThreadCluster> cluster_of_;
+    std::vector<NumaThreadCluster> cluster_of_;
 };
 
 // LiTL cptltkt.c: C-PTL-TKT, a batch of 100.
@@ -519,7 +520,7 @@ class LitlCptltkt : public virtual SoftwareMutex {
 
 public:
     void init(size_t num_threads) override {
-        clusters_ = ClusterMap::get().clusters(num_threads);
+        clusters_ = ClusterMap::get(lock_clusters::Kind::Numa).clusters(num_threads);
         char *base = const_cast<char *>(region_.allocate(
             sizeof(Top) + sizeof(Home) + (sizeof(Slot) + sizeof(Local)) * clusters_));
         top_ = new (base) Top;
@@ -530,7 +531,7 @@ public:
             new (&slots_[i]) Slot;
             new (&locals_[i]) Local;
         }
-        cluster_of_ = std::vector<ThreadCluster>(num_threads);
+        cluster_of_ = std::vector<NumaThreadCluster>(num_threads);
     }
     void lock(size_t thread_id) override {
         Local *local = &locals_[cluster_of_[thread_id].get(thread_id, clusters_)];
@@ -571,7 +572,7 @@ private:
     Home *home_ = nullptr;
     Slot *slots_ = nullptr;
     Local *locals_ = nullptr;
-    std::vector<ThreadCluster> cluster_of_;
+    std::vector<NumaThreadCluster> cluster_of_;
 };
 
 }  // namespace variants::reference

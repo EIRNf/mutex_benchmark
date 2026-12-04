@@ -16,7 +16,7 @@ It is updated as the work proceeds; see "Keeping this file current".
 | Phase | What | Status |
 |---|---|---|
 | 0 | Fix the max benchmark | done; pinning, warmup and the fence-free check confirmed on the CXL host by Stage A's data (audit 2026-12-02). Open: the pinned old/new roof check |
-| 1 | Inventory of what each lock is | done; rerun 2026-12-02 after the pruning (46 locks) and 2026-12-03 for `ttas` and the rewritten `clh`, `hclh`, `anderson` (47 locks, macOS). The Linux facts are the host's from 2026-11-30, not rerun: they have no row for those four |
+| 1 | Inventory of what each lock is | done; rerun 2026-12-02 after the pruning (46 locks), 2026-12-03 for `ttas` and the rewritten `clh`, `hclh`, `anderson` (47 locks, macOS) and 2026-12-04 for the four hierarchical locks (macOS). The Linux facts are the host's from 2026-11-30, not rerun: stale or missing for those eight |
 | 2 | Fence correctness | arm64 sweep done 2026-11-23 and repeated on the pruned library 2026-12-02 (same verdicts: 3 sleepers fail, `hbo` hangs, the rest pass); the sleepers' missing fences added the same day, they pass now, and `hbo`'s hang fixed, so every lock built on this Mac but the controls passes; x86 attempt on the host inconclusive (the control passes there), kept informational. No benchmark fences its critical section any more (2026-12-02; max keeps the opt-in `--cs-fence` diagnostic). Open: the static review |
 | 3 | Consolidate the software locks, and the Phase 1 fixes | done but for three open items: fence points in the catalog, the fence trims on the host, the sleepers (Phase 4) |
 | 4 | Wait policies | planned 2026-12-02 (user), not started; the interface and spinning policies exist (Phase 3) |
@@ -35,8 +35,10 @@ Phases 2–5 are now 5–8.
    threads are the reference for the current locks; 48 and 72 threads are not a ranking.
    **Second host (2026-12-03):** one Intel Xeon 6787P, 86 cores / 172 CPUs, sub-NUMA
    clustering on (nodes 0 and 1 are the two halves of one socket), node 2 = 8 GB of CXL
-   memory. First `experiments/suites/xeon6_smoke.toml` (about 31 min plus Tigon loads),
-   then the full suites (to be written once the smoke is back).
+   memory. First `experiments/suites/xeon6_smoke.toml` (about 34 min plus Tigon loads),
+   then the full suites (to be written once the smoke is back). Since 2026-12-04 the
+   hierarchical locks use the real NUMA nodes there, and max can write K shared lines
+   inside the critical section (`workload.cs_lines`).
 2. **Decisions waiting for the user:** the native try-lock proposal
    (Claude Doc); Phase 4's two open questions (`park`; RMW in policies); whether to build
    the separate new locks (`LOCK_ALIGNMENT_PLAN.md`, section 7, question 5).
@@ -201,6 +203,9 @@ the roof as before (plus warmup, which every new run gets).
       in yet. `TODO(topology)` comments mark each place: cohortTicket,
       cohortMCS, cohortTAS, cohortPTicket, hbo, HMCS, HCLH. Until fixed, the
       hierarchical locks are measured as flat locks and labelled so.
+      **Done 2026-12-04** for the four kept (`hmcs`, `hclh`, `cohortPTicket`,
+      `hbo`; the cohort TAS/ticket/MCS locks were pruned): clusters are the NUMA
+      nodes with CPUs, taken at a thread's first `lock()`.
 - [x] **Second pass: behaviour is consistent** (macOS, 2026-11-20; see
       Findings for the numbers). Old vs new binary on the roof, interleaved,
       7 reps × 1 s, ticket/mcs/exp_spin/bakery at 1/2/4/8 threads: equal
@@ -490,9 +495,9 @@ lock is fixed, renamed or removed, delete its tag and update this table.
 
 | Tag | Meaning | Where |
 |---|---|---|
-| `TODO(rework)` | kept, but needs modification before its results mean what its name says (user, 2026-12-02) | `hmcs`, `hbo`, `cohortPTicket` (topology made up; state outside ALLOCATE). `clh` and `hclh` were rewritten 2026-12-03 |
+| `TODO(rework)` | kept, but needs modification before its results mean what its name says (user, 2026-12-02) | none left: `hmcs`, `hbo`, `cohortPTicket` got NUMA-node clusters and `ALLOCATE` memory 2026-12-04; `clh` and `hclh` were rewritten 2026-12-03 |
 | `TODO(fix)` | known defect | `yang_sleeper`: semaphores never constructed, slots not zeroed, `release()` past the maximum, leaks in `destroy()` (left for Phase 4's replacement, user 2026-12-02) |
-| `TODO(topology)` | hierarchical lock with a made-up topology | `cohortPTicket`, `hbo`, `HMCS`, `HCLH`, and `HIERARCHICAL_SERIES` in `constants.py` |
+| `TODO(topology)` | hierarchical lock with a made-up topology | none left since 2026-12-04 (the `Now` choices of `lib/lock/variants/hierarchical.hpp` keep the old shape on purpose) |
 
 
 ## Phase 4: wait policies
@@ -681,10 +686,12 @@ uninjected. Each point's run.json entry has the shim's counters per site
   - [x] `anderson`: in `CHAMPIONS_SET` since 2026-12-03 (user; ticket champion of the
         second full Stage A run).
   - [ ] `ttas` (the eighth, added 2026-12-03): in the Stage A suite, in no set.
-  - [x] `hmcs`: in `CHAMPIONS_SET` since 2026-12-03 (user), made-up topology still
-        (TODO(topology)).
-  - [ ] `cohortPTicket`: made-up topology (TODO(topology)).
-  - [ ] `hbo`: hang fixed 2026-12-02, so its earlier data is from the old code; made-up topology.
+  - [x] `hmcs`: in `CHAMPIONS_SET` since 2026-12-03 (user), chosen with made-up clusters;
+        NUMA-node clusters and `ALLOCATE` memory since 2026-12-04, not characterized since.
+  - [ ] `cohortPTicket`: NUMA-node cohorts and `ALLOCATE` memory since 2026-12-04, not
+        characterized since.
+  - [ ] `hbo`: hang fixed 2026-12-02; NUMA-node clusters since 2026-12-04, so all its
+        earlier data is from older code.
   - [ ] `knuth_sleeper`: collapsed in both 2026-12-02 runs.
   - [ ] `yang_sleeper`: fences fixed 2026-12-02; hung at 32 threads before that;
         semaphores never constructed.
@@ -849,9 +856,24 @@ uninjected. Each point's run.json entry has the shim's counters per site
   the proposal left to the user.)
 
 - **2026-12-03 (user):** on the second host, leave out the `+l3` variants; test the
-  cohort locks as they were designed, on the machine's real NUMA structure. (Not done:
-  their clusters are still made up from the thread id, TODO(topology), a lock change
-  waiting for the user.)
+  cohort locks as they were designed, on the machine's real NUMA structure. (Done
+  2026-12-04, next entry.)
+- **2026-12-04 (user: "change the cohort locks to use the real NUMA node"):** `hmcs`,
+  `hclh`, `cohortPTicket` and `hbo` take as cluster the NUMA node (with CPUs) a thread
+  runs on at its first `lock()`, from `lib/lock/cluster_map.hpp` (moved from
+  `variants/`, which gained the NUMA kind). With it (mine, within the same request): their
+  state moved into one `ALLOCATE` region each, the screened `+region` layout, because
+  `placement = "locks"` missed it and the alignment plan exempts that change from the speed
+  rule; `hmcs` became two levels (node, root) with its leaf threshold kept at 8; `cohortPTicket`
+  has a grant slot per cohort at least. Their acquire and release steps are unchanged.
+  The two LiTL ports take NUMA nodes too. Older results under these four names are the
+  made-up clusters'. Checked on this Mac: two instances at once and the fence-free check
+  (lock- and thread-level, 2/4/8 threads, one cluster and clusters of 2 thread ids via
+  `MUTEX_BENCH_CLUSTER_SIZE`), address and undefined-behaviour sanitizers; all pass.
+- **2026-12-04 (user: "Add the cs lines"):** `workload.cs_lines = K` (`--cs-lines`): the max
+  benchmark's critical section writes one word in each of K 64-byte lines, in lock memory,
+  and checks each against the completed critical sections. It is added work, named
+  `linesK`. Pinning for min was not added (my recommendation: little to learn).
 
 ## Findings
 
@@ -2471,3 +2493,9 @@ section 8.
   `experiments/suites/xeon6_smoke.toml`: every lock of the champions and paper sets on
   nodes 0, 1 and 2, compact and scatter, and each planned Tigon scenario once.
   Pushed earlier today: `b78a27a` (lock variants), `ef18632` (champions, behaviour groups).
+- **2026-12-04:** the second host's smoke suite and node-alternating `scatter` pushed as
+  `055fbb3`. Hierarchical locks on real NUMA nodes (`hmcs`, `hclh`, `cohortPTicket`, `hbo`, the
+  two LiTL ports; `lib/lock/cluster_map.hpp`), their state in `ALLOCATE` regions, and
+  `workload.cs_lines` in the max benchmark; macOS inventory rerun for the four locks; smoke
+  suite gained `shared-lines16-pin-scatter` (16 lines, 2/42/86 threads, nodes 0 and 2).
+  Mac checks in the decisions log.

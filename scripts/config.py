@@ -42,6 +42,7 @@ from .constants import Constants
 BENCHES = ("max", "min", "grouped", "tigon", "tigon_ycsb", "tigon_tpcc")
 CAPTURES = ("latency", "throughput", "rusage")
 SWEEP_VARS = ("threads", "critical_ns", "noncritical_ns", "critical_delay", "noncritical_delay")
+MAX_CS_LINES = 1 << 20   # the max benchmark's limit for --cs-lines
 LEGACY_DELAYS = ("critical_delay", "noncritical_delay")   # busy-loop iterations, latency only
 PIN_MODES = ("none", "compact", "scatter")
 DEFAULT_WARMUP_SECONDS = 0.5
@@ -129,10 +130,14 @@ class Memory:
 @dataclass
 class Workload:
     groups: int | None = None             # grouped only (required there)
-    # max only. With no critical_ns/noncritical_ns the run is the roof: each
-    # thread reacquires the lock as soon as it releases it.
+    # max only. With no critical_ns/noncritical_ns/cs_lines the run is the roof:
+    # each thread reacquires the lock as soon as it releases it.
     critical_ns: int | None = None        # fixed work inside the critical section, ns
     noncritical_ns: int | None = None     # random work between acquisitions, mean ns (uniform 0-2x)
+    # Shared data: the critical section writes one word in each of cs_lines
+    # 64-byte lines, which then move to the next holder with the lock. Lock
+    # memory, so placement = "locks" puts them on the lock's node.
+    cs_lines: int | None = None
     warmup: float | None = None           # seconds run before measuring; new runs default to 0.5
     pin: str | None = None                # none | compact | scatter (Linux); new runs default to none
     # The benchmark's own fences around the critical section. New runs default
@@ -672,7 +677,7 @@ def validate(cfg: ExperimentConfig):
 
 def _validate_max_workload(cfg: ExperimentConfig):
     w, sweep = cfg.workload, cfg.sweep
-    for name in ("critical_ns", "noncritical_ns", "warmup", "pin", "cs_fence", *LEGACY_DELAYS):
+    for name in ("critical_ns", "noncritical_ns", "cs_lines", "warmup", "pin", "cs_fence", *LEGACY_DELAYS):
         _require(getattr(w, name) is None or cfg.bench == "max",
                  f"`workload.{name}` only applies to bench max")
     for name in ("critical_ns", "noncritical_ns"):
@@ -681,6 +686,8 @@ def _validate_max_workload(cfg: ExperimentConfig):
     for name in LEGACY_DELAYS:
         value = getattr(w, name)
         _require(value is None or value >= 0, f"`workload.{name}` must be >= 0")
+    _require(w.cs_lines is None or 0 <= w.cs_lines <= MAX_CS_LINES,
+             f"`workload.cs_lines` must be from 0 to {MAX_CS_LINES}")
     _require(w.warmup is None or (math.isfinite(w.warmup) and w.warmup >= 0),
              "`workload.warmup` must be >= 0 seconds")
     if w.pin is not None:
@@ -854,10 +861,11 @@ def with_run_defaults(cfg: ExperimentConfig) -> ExperimentConfig:
 
 
 def work_tag(critical_ns=None, noncritical_ns=None, pin=None, *, swept: dict | None = None,
-             cs_fence=None) -> str:
+             cs_fence=None, cs_lines=None) -> str:
     """Name fragment declaring a max run's added work and pinning ('' for the unpinned roof).
 
     critical_ns=200, noncritical_ns=1000, pin="compact" -> "cs200ns-ncs1000ns-pin-compact".
+    cs_lines=16 (the critical section writes 16 shared lines) adds "lines16" after the work.
     cs_fence=True (the benchmark fences the critical section itself) adds "csfence"; an
     unrecorded value (runs before 2026-11-23) adds nothing, so their file names stay valid.
     swept maps a swept work variable to its (start, stop), e.g. {"critical_ns": (0, 2000)}
@@ -871,6 +879,8 @@ def work_tag(critical_ns=None, noncritical_ns=None, pin=None, *, swept: dict | N
             parts.append(f"{prefix}{start}-{stop}ns")
         elif value:
             parts.append(f"{prefix}{value}ns")
+    if cs_lines:
+        parts.append(f"lines{cs_lines}")
     if pin and pin != "none":
         parts.append(f"pin-{pin}")
     if cs_fence:
@@ -887,7 +897,8 @@ def run_work_tag(cfg: ExperimentConfig, *, with_sweep: bool = True) -> str:
         values = sweep_values(cfg.sweep)
         swept[cfg.sweep.var] = (values[0], values[-1])
     w = cfg.workload
-    return work_tag(w.critical_ns, w.noncritical_ns, w.pin, swept=swept, cs_fence=w.cs_fence)
+    return work_tag(w.critical_ns, w.noncritical_ns, w.pin, swept=swept, cs_fence=w.cs_fence,
+                    cs_lines=w.cs_lines)
 
 
 def run_title(cfg: ExperimentConfig) -> str:

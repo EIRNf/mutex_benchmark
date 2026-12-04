@@ -302,6 +302,8 @@ def get_command(run, mutex_name, *, threads=None, csv=True, thread_level=False,
             cmd += ["--critical-ns", str(critical_ns)]
         if noncritical_ns:
             cmd += ["--noncritical-ns", str(noncritical_ns)]
+        if run.cs_lines:
+            cmd += ["--cs-lines", str(run.cs_lines)]
         if run.warmup_seconds:
             cmd += ["--warmup", f"{run.warmup_seconds:g}"]
         cpus = pinned_cpus_for(run, threads)

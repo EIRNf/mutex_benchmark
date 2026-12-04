@@ -9,7 +9,9 @@
 // workload can put on the lock. Added work is calibrated busy looping:
 // --critical-ns is a fixed length inside the critical section, and
 // --noncritical-ns is drawn per acquisition, uniformly from [0, 2 * N], so its
-// mean is N. The roof's loop is compiled without any delay code.
+// mean is N. --cs-lines K adds shared data: the critical section writes one
+// word in each of K cache lines (before its busy loop), so each hand-off moves
+// K more lines between caches. The roof's loop is compiled without any of it.
 //
 // A run has three phases: the threads start (pinned to --cpus, if given) and
 // wait for each other; they run uncounted for --warmup seconds; then they run
@@ -26,7 +28,8 @@
 //     window (maxrss is the process peak), and no metadata line.
 //
 // Exit status: 0 = ok; 1 = bad arguments or pinning failed; 2 = lost updates
-// (the shared counter disagrees with the completed critical sections).
+// (the shared counter, or a --cs-lines line, disagrees with the completed
+// critical sections).
 
 #include <time.h>
 #include <cinttypes>
@@ -98,6 +101,47 @@ struct alignas(128) SharedState {
     volatile uint64_t counter = 0;   // +1 per critical section
     volatile int last = -1;          // the thread that held the lock last
     BreachCheck breach;
+};
+
+// The --cs-lines data: one word per 64-byte line (the line size of the x86
+// hosts), each +1 per critical section, so each must end equal to the counter.
+// In lock memory (ALLOCATE): placement = "locks" puts it on the lock's node,
+// and MUTEX_BENCH_PLACEMENT=1 reports it.
+struct SharedLines {
+    static constexpr size_t kLineBytes = 64;
+    struct alignas(kLineBytes) Line {
+        volatile uint64_t word;
+    };
+    Line* lines = nullptr;
+    int count = 0;
+    void* raw = nullptr;
+    size_t raw_size = 0;
+
+    explicit SharedLines(int n) : count(n) {
+        if (n <= 0) return;
+        raw_size = kLineBytes * static_cast<size_t>(n + 1);
+        raw = ALLOCATE(raw_size);
+        auto address = reinterpret_cast<uintptr_t>(raw);
+        lines = reinterpret_cast<Line*>(address + (kLineBytes - address % kLineBytes) % kLineBytes);
+        for (int k = 0; k < n; ++k) lines[k].word = 0;
+    }
+    ~SharedLines() {
+        if (raw != nullptr) FREE(raw, raw_size);
+    }
+    SharedLines(const SharedLines&) = delete;
+    SharedLines& operator=(const SharedLines&) = delete;
+
+    // Inside the critical section.
+    void write() const {
+        for (int k = 0; k < count; ++k) lines[k].word = lines[k].word + 1;
+    }
+    // After the run: the first line that disagrees with `expected`, or -1.
+    int first_mismatch(uint64_t expected) const {
+        for (int k = 0; k < count; ++k) {
+            if (lines[k].word != expected) return k;
+        }
+        return -1;
+    }
 };
 
 // One thread's results, on its own cache lines; written once at the end of
@@ -178,7 +222,7 @@ inline void end_warmup(ThreadResult& r, uint64_t iterations, uint64_t reacquires
 template <bool kAddedWork, bool kCsFence>
 void count_acquisitions(int i, SoftwareMutex* lock, SharedState& shared,
                         const std::atomic<int>& phase, const Work& critical,
-                        const Work& noncritical, ThreadResult& r) {
+                        const Work& noncritical, const SharedLines& lines, ThreadResult& r) {
     Rng rng(static_cast<uint64_t>(i) + 1);
     uint64_t iterations = 0, reacquires = 0;
     int seen = kWarmup;
@@ -196,6 +240,7 @@ void count_acquisitions(int i, SoftwareMutex* lock, SharedState& shared,
         shared.last = i;
         ++iterations;
         shared.counter = shared.counter + shared.breach.enter(i, kCsFence, lock);
+        if constexpr (kAddedWork) lines.write();
         if constexpr (kAddedWork) critical.run(rng);
         if constexpr (kCsFence) Fence();  // diagnostic: the release a lock should provide
         lock->unlock(i);
@@ -208,7 +253,8 @@ void count_acquisitions(int i, SoftwareMutex* lock, SharedState& shared,
 // Lock-level loop: times each acquisition (lock, critical section, unlock).
 void time_acquisitions(int i, SoftwareMutex* lock, SharedState& shared,
                        const std::atomic<int>& phase, const Work& critical,
-                       const Work& noncritical, bool cs_fence, ThreadResult& r) {
+                       const Work& noncritical, const SharedLines& lines, bool cs_fence,
+                       ThreadResult& r) {
     Rng rng(static_cast<uint64_t>(i) + 1);
     uint64_t iterations = 0, reacquires = 0;
     int seen = kWarmup;
@@ -227,6 +273,7 @@ void time_acquisitions(int i, SoftwareMutex* lock, SharedState& shared,
         if (shared.last == i) ++reacquires;
         shared.counter = shared.counter + 1;
         shared.last = i;
+        lines.write();
         if (cs_fence) Fence();  // diagnostic: the release a lock should provide
         critical.run(rng);
         lock->unlock(i);
@@ -275,6 +322,7 @@ int max_contention_bench(const MaxBenchOptions& o, SoftwareMutex* lock) {
     const std::string lock_name = lock->name();
 
     auto shared = std::make_unique<SharedState>();
+    SharedLines lines(o.cs_lines);
     std::vector<ThreadResult> results(o.num_threads);
     std::atomic<int> phase{kWaiting};
     std::atomic<int> ready{0};
@@ -292,7 +340,7 @@ int max_contention_bench(const MaxBenchOptions& o, SoftwareMutex* lock) {
     } else if (!o.thread_level && o.legacy_noncritical_delay > 1) {
         noncritical.random_bound = static_cast<uint64_t>(o.legacy_noncritical_delay);
     }
-    const bool added_work = critical.any() || noncritical.any();
+    const bool added_work = critical.any() || noncritical.any() || o.cs_lines > 0;
 
     std::vector<std::thread> threads;
     threads.reserve(o.num_threads);
@@ -310,18 +358,18 @@ int max_contention_bench(const MaxBenchOptions& o, SoftwareMutex* lock) {
                 }
                 while (phase.load(std::memory_order_acquire) == kWaiting) {}
                 if (added_work) {
-                    if (o.cs_fence) count_acquisitions<true, true>(i, lock, *shared, phase, critical, noncritical, r);
-                    else count_acquisitions<true, false>(i, lock, *shared, phase, critical, noncritical, r);
+                    if (o.cs_fence) count_acquisitions<true, true>(i, lock, *shared, phase, critical, noncritical, lines, r);
+                    else count_acquisitions<true, false>(i, lock, *shared, phase, critical, noncritical, lines, r);
                 } else {
-                    if (o.cs_fence) count_acquisitions<false, true>(i, lock, *shared, phase, critical, noncritical, r);
-                    else count_acquisitions<false, false>(i, lock, *shared, phase, critical, noncritical, r);
+                    if (o.cs_fence) count_acquisitions<false, true>(i, lock, *shared, phase, critical, noncritical, lines, r);
+                    else count_acquisitions<false, false>(i, lock, *shared, phase, critical, noncritical, lines, r);
                 }
             } else {
                 while (phase.load(std::memory_order_acquire) == kWaiting) {}
                 if (o.low_contention && o.stagger_ms > 0) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(i * o.stagger_ms));
                 }
-                time_acquisitions(i, lock, *shared, phase, critical, noncritical, o.cs_fence, r);
+                time_acquisitions(i, lock, *shared, phase, critical, noncritical, lines, o.cs_fence, r);
             }
             where_am_i(&r.cpu_end, &r.node_end);
         });
@@ -370,6 +418,7 @@ int max_contention_bench(const MaxBenchOptions& o, SoftwareMutex* lock) {
         measured_reacquires += r.reacquires - r.warmup_reacquires;
     }
     const uint64_t counter = shared->counter;
+    const int bad_line = lines.first_mismatch(completed);
 
     destroy_and_delete_lock(lock);
 
@@ -381,12 +430,12 @@ int max_contention_bench(const MaxBenchOptions& o, SoftwareMutex* lock) {
     if (!o.no_output && !o.rusage) {
         if (o.csv) {
             printf("# max_contention_bench mode=%s lock=%s threads=%d warmup_s=%g measured_s=%.6f "
-                   "critical_ns=%lld noncritical_ns=%lld legacy_critical_delay=%d "
+                   "critical_ns=%lld noncritical_ns=%lld cs_lines=%d legacy_critical_delay=%d "
                    "legacy_noncritical_delay=%d loops_per_us=%.3f pinned=%d cs_fence=%d "
                    "acquisitions=%" PRIu64 " reacquires=%" PRIu64 "\n",
                    o.thread_level ? "thread-level" : "lock-level", lock_name.c_str(),
                    o.num_threads, o.warmup_sec, measured_sec,
-                   o.critical_ns, o.noncritical_ns,
+                   o.critical_ns, o.noncritical_ns, o.cs_lines,
                    o.thread_level ? 0 : o.legacy_critical_delay,
                    o.thread_level ? 0 : o.legacy_noncritical_delay,
                    loops_per_ns * 1000.0, o.cpus.empty() ? 0 : 1, o.cs_fence ? 1 : 0,
@@ -445,6 +494,14 @@ int max_contention_bench(const MaxBenchOptions& o, SoftwareMutex* lock) {
             lock_name.c_str(), counter, completed);
         return kExitLostUpdates;
     }
+    if (bad_line >= 0) {
+        fflush(stdout);
+        fprintf(stderr,
+            "LOST UPDATES: %s: shared line %d of %d is %" PRIu64 " but %" PRIu64
+            " critical sections completed; the lock let threads in together\n",
+            lock_name.c_str(), bad_line, o.cs_lines, lines.lines[bad_line].word, completed);
+        return kExitLostUpdates;
+    }
     return 0;
 }
 
@@ -467,7 +524,7 @@ int main(int argc, char* argv[]) {
             "Usage: %s <mutex_name> <num_threads> <run_time_s> "
             "[--csv] [--thread-level] [--rusage] [--no-output] [--low-contention] "
             "[--stagger-ms ms] [--warmup s] [--critical-ns N] [--noncritical-ns N] "
-            "[--cpus A,B,...] [--cs-fence] [--critical-delay N] [--noncritical-delay N]\n",
+            "[--cpus A,B,...] [--cs-fence] [--cs-lines K] [--critical-delay N] [--noncritical-delay N]\n",
             argv[0]
         );
         return 1;
@@ -506,6 +563,11 @@ int main(int argc, char* argv[]) {
     options.stagger_ms = args.stagger_ms;
     options.critical_ns = args.critical_ns;
     options.noncritical_ns = args.noncritical_ns;
+    if (args.cs_lines > 1 << 20) {
+        fprintf(stderr, "--cs-lines must be at most %d\n", 1 << 20);
+        return 1;
+    }
+    options.cs_lines = static_cast<int>(args.cs_lines);
     // 1 means none: the bound is exclusive (uniform [0, N)).
     options.legacy_critical_delay = args.critical_delay > 0 ? args.critical_delay : 1;
     options.legacy_noncritical_delay = args.noncritical_delay > 0 ? args.noncritical_delay : 1;

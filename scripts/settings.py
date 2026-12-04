@@ -66,6 +66,7 @@ class RunSettings:
     noncritical_delay: int          # legacy, latency only; -1 = not set
     critical_ns: int                # added work; 0 = none
     noncritical_ns: int             # added work (mean); 0 = none
+    cs_lines: int                   # shared lines the critical section writes; 0 = none
     warmup_seconds: float | None    # None = not recorded (a run from before warmup existed)
     pin: str                        # none | compact | scatter
     cs_fence: bool | None           # benchmark fences the critical section; None = old run (it did)
@@ -200,6 +201,7 @@ def resolve_run(cfg: ExperimentConfig, paths: RunPaths | None = None, *,
         noncritical_delay=w.noncritical_delay if w.noncritical_delay is not None else -1,
         critical_ns=w.critical_ns or 0,
         noncritical_ns=w.noncritical_ns or 0,
+        cs_lines=w.cs_lines or 0,
         warmup_seconds=w.warmup,
         pin=w.pin or "none",
         cs_fence=w.cs_fence,

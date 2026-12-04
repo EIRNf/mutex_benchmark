@@ -165,7 +165,9 @@ def workload_record(run) -> dict | None:
         "critical_ns": "swept" if swept == "critical_ns" else run.critical_ns,
         "noncritical_ns": "swept" if swept == "noncritical_ns" else run.noncritical_ns,
         "noncritical_distribution": "uniform from 0 to twice the mean",
-        "roof": not (run.critical_ns or run.noncritical_ns or swept),
+        # 64-byte lines the critical section writes (one word each), in lock memory
+        "cs_lines": run.cs_lines,
+        "roof": not (run.critical_ns or run.noncritical_ns or run.cs_lines or swept),
         "warmup_s": run.warmup_seconds,
         "pin": run.pin,
         # true: the benchmark fenced the critical section itself, which hides a lock's

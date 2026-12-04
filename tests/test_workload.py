@@ -22,6 +22,7 @@ from scripts.config import (
 from scripts.dataloader import read_metadata, read_thread_level_csv
 from scripts.fairness import execution_metrics, thread_level_metrics
 from scripts.plotter import describe_workload
+from scripts.rundir import workload_record
 from scripts.runner import _bench_timeout, get_command, get_data_file_name
 from scripts.settings import resolve_run
 from scripts.suite import suite_from_data
@@ -111,6 +112,27 @@ class CommandTests(unittest.TestCase):
         self.assertIn("1000", get_command(run, "ticket", noncritical_ns=1000))
         self.assertEqual(get_data_file_name(run, "ticket", 0, noncritical_ns=500),
                          "d/ticket-max-throughput-rep0-noncritical_ns=500.csv")
+
+    def test_shared_lines_are_added_work_declared_in_names_titles_and_run_json(self):
+        run = new_run("workload.cs_lines=16", "workload.critical_ns=200", "workload.pin=compact")
+        with patch("scripts.topology.host_cpu_order", return_value=[0, 1]):
+            command = " ".join(get_command(run, "ticket", threads=2, thread_level=True))
+        self.assertIn("--critical-ns 200 --cs-lines 16 --warmup 0.5 --cpus 0,1", command)
+        self.assertEqual(get_data_file_name(run, "ticket", 0, threads=2),
+                         "d/ticket-max-throughput-cs200ns-lines16-pin-compact-rep0-threads=2.csv")
+        self.assertIn("Added work: critical section 200 ns, critical section writes 16 shared lines",
+                      describe_workload(run))
+        self.assertEqual(run_title(config("name=max", "workload.cs_lines=1")), "max-lines1")
+        record = workload_record(new_run("workload.cs_lines=4"))
+        self.assertEqual((record["cs_lines"], record["roof"], record["tag"]), (4, False, "lines4"))
+        self.assertTrue(workload_record(new_run())["roof"])
+        self.assertNotIn("--cs-lines", get_command(new_run(), "ticket", threads=2, thread_level=True))
+        for overrides, message in [(["workload.cs_lines=-1"], "from 0 to 1048576"),
+                                   (["workload.cs_lines=2000000"], "from 0 to 1048576")]:
+            with self.subTest(overrides=overrides), self.assertRaisesRegex(ConfigError, message):
+                config(*overrides)
+        with self.assertRaisesRegex(ConfigError, "only applies to bench max"):
+            load_config(None, ["bench=min", "workload.cs_lines=4"])
 
     def test_the_critical_section_is_unfenced_unless_asked(self):
         self.assertIs(with_run_defaults(config()).workload.cs_fence, False)
@@ -268,6 +290,11 @@ vary = { "workload.critical_ns" = [0, 200], "workload.pin" = ["none", "scatter"]
         runs = suite_from_data(tomllib.loads(self.SUITE.replace(', "workload.pin" = ["none", "scatter"]', "")),
                                ["workload.noncritical_ns=1000"]).runs
         self.assertEqual([run.key for run in runs], ["max-ncs1000ns", "max-cs200ns-ncs1000ns"])
+
+    def test_varied_shared_lines_name_the_experiments(self):
+        suite = self.SUITE.replace('"workload.pin" = ["none", "scatter"]', '"workload.cs_lines" = [0, 4]')
+        keys = [run.key for run in suite_from_data(tomllib.loads(suite)).runs]
+        self.assertEqual(keys, ["max", "max-lines4", "max-cs200ns", "max-cs200ns-lines4"])
 
 
 if __name__ == "__main__":

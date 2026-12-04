@@ -82,6 +82,17 @@ public:
 
     std::size_t total_size() const { return size_; }
 
+    // Strided entries are one line each only if the region starts on a line.
+    // ALLOCATE is malloc in the DRAM build (16-byte aligned); the
+    // hardware-CXL allocator and the shim's storage start on a line already.
+    // Allocate total_size() + kAlignSlack bytes, keep that pointer and size
+    // for FREE, and lay the region out from line_aligned(raw).
+    static constexpr std::size_t kAlignSlack = std::hardware_destructive_interference_size;
+    static volatile char* line_aligned(volatile char* raw) {
+        const std::size_t address = reinterpret_cast<std::size_t>(const_cast<char*>(raw));
+        return raw + (kAlignSlack - address % kAlignSlack) % kAlignSlack;
+    }
+
     template <typename T>
     static T* resolve(Handle<T> handle, volatile char* base) {
         return reinterpret_cast<T*>(const_cast<char*>(base) + handle.offset);

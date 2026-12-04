@@ -73,7 +73,7 @@ resolved config, which is also a good starting point for a new file.
 | `[sweep]` `var`, `start`, `stop`, `step` | inclusive sweep of `threads`, `critical_ns` or `noncritical_ns` (max); `critical_delay`/`noncritical_delay` with `capture = latency` only |
 | `[sweep]` `values` | explicit values instead of `start`/`stop`/`step`, for sweeps that are not arithmetic: `values = [1, 2, 4, 8, 16, 24, 48, 72]` (or `-o sweep.values=1,2,4`). A `start` or `stop` beside it trims the list, so `sweep_max` and `-o sweep.stop=N` screens still work |
 | `[memory]` `placement`, `node` | see below (`none`) |
-| `[workload]` `critical_ns`, `noncritical_ns`, `warmup`, `pin`, `cs_fence` | max benchmark: added work, warmup, thread pinning, the benchmark's own critical-section fences (none: the roof; 0.5 s; `none`; `false`); see below |
+| `[workload]` `critical_ns`, `noncritical_ns`, `cs_lines`, `warmup`, `pin`, `cs_fence` | max benchmark: added work, shared lines the critical section writes, warmup, thread pinning, the benchmark's own critical-section fences (none: the roof; 0; 0.5 s; `none`; `false`); see below |
 | `[workload]` `groups`, `critical_delay`, `noncritical_delay`, `stagger_ms` | other per-benchmark knobs (`critical_delay`/`noncritical_delay`: legacy busy-loop iterations, `capture = latency` only) |
 | `[tigon]` `query`, `protocol`, `partitions`, `partition_ratio`, `warmup_seconds`, `read_write_ratio`, `read_only_ratio`, `cross_ratio`, `cross_partitions`, `keys`, `zipf`, `neworder_dist`, `payment_dist` | Tigon workload (Tigon benches only) |
 | `[tigon]` `sites`, `shim_fence` | where the lock is injected (`["latch"]`, the default for new runs; `["btree"]`; `["latch", "btree"]`; `["none"]`, whose only locks can be the pseudo-locks), and the shim's own fences (`auto`, the default: off for locks that pass the fence-free check; `on`; `off`). The pseudo-locks `tigon_baseline` and `uninjected` can be listed in `locks.include`. See "Tigon lock sites" |
@@ -108,8 +108,17 @@ acquires one shared lock in a loop.
   swept (`sweep.var = "critical_ns"`). The old `critical_delay` and
   `noncritical_delay` (busy-loop iterations) only ever changed latency runs;
   throughput runs ignored them, so they are now rejected there.
+- **Shared data.** `cs_lines = K` makes the critical section write one word
+  in each of K 64-byte lines (before its `critical_ns` work), so every
+  hand-off also moves K lines to the next holder, as the data a real lock
+  guards does; without it a hand-off moves only the lock's own lines and
+  the benchmark's counter. The lines are lock memory (`ALLOCATE`):
+  `placement = "locks"` puts them on the lock's node and
+  `MUTEX_BENCH_PLACEMENT=1` reports them. Each line must end equal to the
+  number of critical sections, or the run fails with lost updates. It is
+  added work: named `lines16`, and not the roof.
 - **Declared everywhere.** Added work and pinning are named in the run
-  folder (`<timestamp>-<name>-cs200ns-ncs1000ns-pin-compact`), a suite's run
+  folder (`<timestamp>-<name>-cs200ns-ncs1000ns-lines16-pin-compact`), a suite's run
   keys (`vary = { "workload.critical_ns" = [0, 200] }` gives `max`, the roof,
   and `max-cs200ns`), data and figure file names, every plot title ("Roof: no
   added work" or "Added work: ..."), and run.json's `workload` block.
@@ -368,11 +377,15 @@ what CXL-resident queue nodes cost.
 - It is not the retired `mcs_local`, which failed the fence-free check and shared its
   state between instances.
 
-**Clusters.** `hmcs+l3`, `cohortPTicket+l3`, `hclh+l3`, `hbo+l3` and the two hierarchical ports
-group threads by L3 cache (`cluster_map.hpp`, from Linux's sysfs), asked once per thread at its
-first `lock()`. Pin threads (`pin = "compact"`), or they migrate away from their cluster.
-`MUTEX_BENCH_CLUSTER_SIZE=K` forces groups of K thread ids, which is also the fallback
-(K = 8) where no L3 is listed. `build-variants/apps/host_facts/host_facts` prints the map and
+**Clusters.** The registered hierarchical locks (`hmcs`, `hclh`, `cohortPTicket`, `hbo`, since
+2026-12-04) and the two hierarchical ports group threads by NUMA node: the nodes that have CPUs,
+so a CXL node is not a cluster (`lib/lock/cluster_map.hpp`, from Linux's sysfs; one cluster
+where no nodes are listed, as on macOS). `hmcs+l3`, `cohortPTicket+l3`, `hclh+l3` and `hbo+l3`
+group them by L3 cache instead (groups of 8 thread ids where no L3 is listed). Either way a
+thread asks once, at its first `lock()`, and keeps the answer. Pin threads (`pin = "compact"`
+or `"scatter"`), or they migrate away from their cluster. `MUTEX_BENCH_CLUSTER_SIZE=K` forces
+groups of K thread ids for both kinds, to exercise hand-offs between clusters on a one-node
+machine. `build-variants/apps/host_facts/host_facts` prints the map and
 how long a spin hint takes.
 
 Checks: `build-variants/tests/lock_variants_test` (two instances at once, also meant for
@@ -435,8 +448,9 @@ any, when a registered lock has no catalog entry, or when the table is stale.
 
 Known problems are also tagged in the lock sources: `TODO(label)` where an
 implementation does not match its name, `FIXME(cohort)` where a cohort lock is
-incomplete, `TODO(topology)` where a hierarchical lock uses a made-up machine
-layout. `LOCK_PERFORMANCE_PLAN.md` lists them.
+incomplete, `TODO(topology)` where a hierarchical lock used a made-up machine
+layout (none left since 2026-12-04, when they moved to NUMA nodes).
+`LOCK_PERFORMANCE_PLAN.md` lists them.
 
 ### Flag CLI (`python -m scripts.main`)
 

@@ -227,6 +227,14 @@ instances. This version has neither problem. It is documented in the README and 
   `hmcs+l3x100`, `cohortPTicket+l3`, `+l3plain`, `hclh+l3`, `hbo+l3`, and the two ports.
   `cluster_map.hpp` reads the caches from sysfs; a thread's cluster is fixed at its first `lock()`,
   so pin threads. On the Mac the clusters are groups of 4 thread ids, not caches.
+- **2026-12-04 (user):** the registered `hmcs`, `cohortPTicket`, `hclh` and `hbo` now take NUMA
+  nodes as clusters and keep their state in `ALLOCATE` memory (the screened `+region` layouts;
+  section 2 exempted that change from the speed rule). So `hmcs+pad`, `+region`, `cohortPTicket+plain`
+  and `+100` compare with the locks as they were (their `Now` choices keep the old shape), and
+  `+l3` differs from today's registered locks mainly in the kind of cluster. The two ports
+  (`ref_litl_hmcs`, `ref_litl_cptltkt`) take NUMA nodes too, as LiTL does. The user left the
+  `+l3` variants out of the second host's runs (2026-12-03). `cluster_map.hpp` moved to
+  `lib/lock/`.
 
 ### R6. Software locks (plain loads and stores only)
 
