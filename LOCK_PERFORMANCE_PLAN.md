@@ -35,10 +35,16 @@ Phases 2–5 are now 5–8.
    threads are the reference for the current locks; 48 and 72 threads are not a ranking.
    **Second host (2026-12-03):** one Intel Xeon 6787P, 86 cores / 172 CPUs, sub-NUMA
    clustering on (nodes 0 and 1 are the two halves of one socket), node 2 = 8 GB of CXL
-   memory. First `experiments/suites/xeon6_smoke.toml` (about 34 min plus Tigon loads),
-   then the full suites (to be written once the smoke is back). Since 2026-12-04 the
-   hierarchical locks use the real NUMA nodes there, and max can write K shared lines
-   inside the critical section (`workload.cs_lines`).
+   memory. The smoke suite (`experiments/suites/xeon6_smoke.toml`) ran 2026-12-04
+   (Findings). **Next on that host: `experiments/suites/xeon6_full.toml`** (written
+   2026-12-04; about 14.4 h of benchmark time plus builds and Tigon loads; its header
+   says how: clock fixed to performance with turbo off, 3 repetitions, a short
+   `--only 'node0-process/zoo*'` check first). It adds the roof of every lock to 256
+   threads on each memory, contention and critical-section sweeps, shared lines, the
+   many-locks mode (`workload.lock_count`), and Tigon on node 0, 1, 2 and interleaved
+   0+2 memory, every focus lock inside Tigon, contended TPC-C payment and a database
+   size sweep. Since 2026-12-04 the hierarchical locks use the real NUMA nodes there,
+   and max can write K shared lines inside the critical section (`workload.cs_lines`).
 2. **Decisions waiting for the user:** the native try-lock proposal
    (Claude Doc); Phase 4's two open questions (`park`; RMW in policies); whether to build
    the separate new locks (`LOCK_ALIGNMENT_PLAN.md`, section 7, question 5).
@@ -48,7 +54,11 @@ Phases 2–5 are now 5–8.
 3. **Then:** regenerate the behaviour groups (`characterize --save-groups`);
    Phase 8's sets and champion tables, including the TODO on the seven locks in
    no set; Phase 4 stages W0 onward, Stage B/C, TwoPL waiting.
-4. **Known lock bugs:** hangs in `tree_lamport_elevator` and `tree_bl_elevator`
+4. **TODO (user, 2026-12-04): standardize allocation across all the locks**, so that
+   every byte of a lock's state goes where the run configuration says (Phase 3,
+   "Standardize lock allocation"). Until then `placement = "locks"` results for
+   `yang`, the sleepers and the counting-network locks are partly DRAM results.
+5. **Known lock bugs:** hangs in `tree_lamport_elevator` and `tree_bl_elevator`
    (once each at 2 threads, CXL roof; none in the second full run), `lw_periodic_cas`
    (12-16, each time on a disturbed host, once more in the second full run),
    `yang_sleeper` (32, before its fences were added: not retested on the host),
@@ -73,7 +83,7 @@ the run folders in the log and copy them back with `rsync` when asked.
    git clone -b investigate/cxl-allocation-placement --recurse-submodules git@github.com:EIRNf/mutex_benchmark.git
    cd mutex_benchmark
    sudo apt install build-essential cmake meson ninja-build clang python3 python3-venv \
-     libjemalloc-dev libgoogle-glog-dev libgflags-dev libnuma-dev numactl
+     libjemalloc-dev libgoogle-glog-dev libgflags-dev libnuma-dev numactl pkg-config libboost-dev
    python3 -m venv venv && venv/bin/pip install -r requirements.txt
    meson setup build && meson compile -C build
    ./apps/tigon_db_bench/build.sh build/apps/tigon_db_bench
@@ -469,6 +479,33 @@ elevators; the network locks.
 - [ ] Catalog: the three fence points per lock (Phase 2's static review).
 - [ ] Trim full fences that a weaker one covers (Yang's nine, the network
       locks' waker path), measured on the host.
+- [ ] **TODO: standardize lock allocation (user, 2026-12-04).** Every lock must
+      allocate all of its state through `ALLOCATE` (so through the
+      `LockStorageArena` when one is active), and nothing through `new`,
+      `malloc` or a member container, so that the run configuration decides
+      where all of it lives: `placement = "locks"` (`mbind` per region), the
+      max benchmark's lock table (`workload.lock_count`) and the shim's
+      co-located storage in Tigon. Found writing the Xeon 6 full suite
+      (Findings, 2026-12-04, "Lock state outside `ALLOCATE`"). Allocations
+      outside `ALLOCATE` today:
+  - `yang_lock.cpp:50` `new YangMutexHelper()`; `yang_sleeper_lock.cpp` `malloc`
+    (31-40) and `new YangSleeperMutexHelper` (47-48, 182);
+  - `bitonic_networks.hpp`: `new Node[]` (191), `new Balancer[]` (340, 507),
+    `new Merger` (345-346), `new BitonicNetwork` (430-431), `new Block` /
+    `new Block*[]` (512-513, 613-615): `bitonic_bakery`, `periodic_cas`,
+    `lw_periodic_cas`, `seq_bitonic_cas`, `wf_bitonic_cas`, `wf_bitonic_bakery`,
+    `hb_bitonic_cas`;
+  - `malloc` in `dijkstra_nonatomic_sleeper_lock.cpp:17-18`,
+    `knuth_sleeper_lock.cpp:18-22`, `lamport_sleeper_lock.cpp:13-15` (the
+    sleepers may instead go with Phase 4's replacement).
+  Done when: those sites use `ALLOCATE` (one region per lock, or one per
+  network level, laid out with `RegionLayout`); a test builds every lock
+  under a Measure arena and a counting `operator new`/`malloc` hook and
+  fails if `init()` allocates anywhere else (so a new lock cannot regress
+  it); `MUTEX_BENCH_PLACEMENT=1` on the host reports each of them on the
+  chosen node; and the network locks join the many-locks experiment. Ask
+  the user before changing the lock code (it changes the network locks'
+  layout, so their earlier data is from older code).
 - Deferred to Phase 4 (pending): the sleeper variants
   (`dijkstra_nonatomic_sleeper`, `lamport_sleeper`, `knuth_sleeper`,
   `yang_sleeper`). Until then they keep their semaphores; three of them failed
@@ -643,6 +680,7 @@ reference; medians with bootstrap 95% confidence intervals.
 | Stage | Locks | Grid | Time | Status |
 |---|---|---|---|---|
 | A: screen | all eligible: 41 since the pruning (83 in the data so far; `lock_characterization.toml` header lists the ones left out) | 3 workloads (roof; 200 ns CS with 1 µs or 10 µs between) × threads 1, 2, 4, 8, 12, 16, 24, 32, 48, 72 × compact × 3 reps of 3 s, × lock memory in DRAM or on CXL (placement = locks) | ~3.6 h per environment | done on the pruned library (42 locks, both environments): second full run 2026-12-03, usable at 1-32 threads (Findings); the first full run and the pre-pruning CXL run are superseded |
+| Xeon 6 full | all 42 (roof), 25 focus, 12-13 for shared lines and many locks, Tigon: 3 to 26 | `experiments/suites/xeon6_full.toml`: roof to 256 threads (compact, scatter) on nodes 0/1/2; contention, critical-section length, shared lines, many locks (K = 16 to 16M); Tigon scenarios, lock zoo, contended payment, database size on node 0/1/2 and interleaved 0+2 × 3 reps | ~14.4 h plus builds and loads | written 2026-12-04, not run |
 | B: focus | ~25: one per group from A, outliers, disputed | 6 contention points × 10 thread counts × 2 pinnings × 5 reps | ~15 h | not started |
 | C: CXL | ~10 | 2 contention levels × 8 thread counts × DRAM / CXL process at 3 latencies / CXL locks only × 5 reps | ~4 h | not started |
 | D: Tigon sites | the `tigon` set + `uninjected` | `experiments/suites/tigon_sites.toml`: YCSB (uniform, Zipf 0.99) and TPC-C (1 and 1/4 partition per worker) × lock at the latch site, the B+-tree site, both, none × 4–32 threads × 3 reps | ~4.7 h | superseded by `tigon_cxl.toml`, complete 2026-11-30 (36/36 runs) and analysed (Findings); `tigon_sites.toml` itself not run on the host |
@@ -876,6 +914,83 @@ uninjected. Each point's run.json entry has the shim's counters per site
   `linesK`. Pinning for min was not added (my recommendation: little to learn).
 
 ## Findings
+
+- **2026-12-04, lock state outside `ALLOCATE` (found writing the full suite).** `yang` and
+  `yang_sleeper` (`new YangMutexHelper`), the counting-network locks (`bitonic_bakery`,
+  `periodic_cas`, `lw_periodic_cas`, `seq_bitonic_cas`, `wf_bitonic_cas`, `wf_bitonic_bakery`,
+  `hb_bitonic_cas`: `new Balancer[]`, `new Merger`, `new Block`, `new Node[]`) and the three
+  `malloc` sleepers (`dijkstra_nonatomic_sleeper`, `knuth_sleeper`, `lamport_sleeper`) keep part
+  of their state in ordinary heap memory. So `placement = "locks"` never put that part on the
+  chosen node: every node 1 / node 2 (CXL) result for these locks, in the smoke suite and in
+  Stage A's CXL environment, is partly a DRAM result, and the smoke suite's `PLACEMENT` check
+  could not see it (it reports `ALLOCATE` regions only). `placement = "process"` (all Tigon
+  runs) placed everything. The many-locks experiment leaves these locks out, since their state
+  would sit outside the table. TODO in Phase 3 ("Standardize lock allocation", user).
+- **2026-12-04, Xeon 6 smoke suite (`experiments/suites/xeon6_smoke.toml`).** Host `x6787pT`, commit
+  `1a78fd5` (clean), 29/29 runs complete, every point written (1300 lock points, 122 Tigon), 41 min.
+  Clock not set: governor `powersave`, turbo on, in every run. Data in `data/xeon6_smoke`.
+  - *Checks:* 8496 `PLACEMENT` reports, each on its run's node (0, 1 or 2), none with a page
+    elsewhere; no thread left its pinned CPU or node. Repeat noise: `node2/shared-lines16` against
+    the preflight, run/run ratio std 7-14% by thread count (single points to 0.79 and 1.65), so
+    single-run differences under ~15% are noise.
+  - *One thread:* the node makes no difference (42-88 ns a lock/unlock in `max`, 3-60 ns in `min`;
+    the lines stay in the core's cache). `hb_bitonic_cas` costs 817 ns alone: `unlock()` spins 64
+    times for a successor (`HANDOFF_SPINS`), and x86 `pause` is slow.
+  - *Where the memory is matters, not whether the threads share a node.* 2 threads, CPUs 0+1 (node
+    0) vs 0+43: with the lock on node 0 the split pair is slower (0.51-1.00, most handoff locks
+    0.8-0.98); with the lock on node 1 it is faster for every lock (1.13-1.61), because one of its
+    threads is then local. On CXL the ratio is mixed (0.70-1.56).
+  - *CXL costs a single lock nothing.* Roof, contended (200/1000 ns) and 16 shared lines agree within
+    noise on nodes 0, 1 and 2 at 42-168 threads (shared lines node 2 / node 0: 0.93-1.03 for every
+    queue lock): the lines move between caches and are never read from memory.
+  - *The hierarchical locks never beat `mcs`.* 42 threads split over the nodes: roof `hmcs`
+    2.45-2.84, `hclh` 2.41-2.56 vs `mcs` 3.12-3.15 Mops/s; contended `hmcs` 1.43-1.55 vs `mcs`
+    1.66-1.83; shared lines a tie. `cohortPTicket` is the one that gains from two nodes (1.27-1.50
+    split vs 0.80-0.96 on one node: two local ticket queues share the spinners) but stays at half
+    of `mcs`. With the cost set by the memory's node, keeping the lock inside a node saves nothing
+    here, and the second level costs.
+  - *Leaders:* `anderson` and `mcs` lead roof and contended at every count, 168 (SMT) included
+    (roof 3.35-3.50); `wf_bitonic_cas` tracks them (2.9 at 168), `wf_bitonic_bakery` drops at 168
+    (1.4-1.9). `hbo` gives 18-23 Mops/s at 2 and 43 threads by re-acquiring, 0.9 at 168, 0.5
+    contended.
+  - *Unfair:* `cxl_fast_exp` starves threads in 7 points (up to 72 of 86 with no acquisition, Jain
+    0.01); `lamport` Jain < 0.8 in 29 of 48 points (down to 0.02); `exp_spin` in 6, `hbo` in 2.
+  - *Tigon, all memory on CXL (node 2) vs node 0.* 8 threads 1.1-2.6x slower; 40 threads 4-18x
+    slower, and YCSB uniform, cross and index fall from 8 to 40 threads (242k to 113k, 211k to 75k,
+    1.04M to 365k commits/s) while TPC-C payment and YCSB hot still grow. RSS at most 2.4 GB of the
+    8. Latches are almost never contended (at most 0.23% of acquisitions), so the lock changes Tigon
+    by under 5% on DRAM; on CXL `ticket` is 12-22% under the baseline in 5 of 9 points and
+    `exp_spin` matches it: a cold lock's acquire cost shows on CXL. `ycsb-index` node 2, 40 threads:
+    the baseline's optimistic B+-tree restarts 0.45 times a commit (0.10 for the others) yet commits
+    as many; `uninjected` 575k vs 365k for the rest (one run). Large locks, node 0, 84 threads
+    (separate run): `mcs` 2.92M, `linear_bl_elevator` 2.45M, `bakery` 2.05M; RSS 30 GB.
+
+- **2026-12-04, Xeon 6 preflight (`node2/shared-lines16-pin-scatter`).** Host `x6787pT`, commit
+  `1a78fd5` (clean), 25 locks x 2/42/86 threads, 16 shared lines in the critical section, lock state
+  and lines placed on node 2 (CXL), `scatter` pinning; governor `powersave` and turbo on (the clock
+  step came after). Data in `data/shared-lines16-pin-scatter`.
+  - *Checks, all passed:* 75/75 points, no error or lost update; 553 `PLACEMENT` reports, every page
+    on node 2 (`other_pages=0`), and the reports include `HMCS_lock.cpp`, `HCLH_lock.cpp`,
+    `cohortPTicket_lock.cpp`, `hbo_lock.cpp` and the shared lines (1088 bytes); every thread stayed
+    on its pinned CPU and its node, split exactly in half between nodes 0 and 1. The four locks'
+    region sizes match two clusters (`hmcs` 576/3136/5952 bytes at 2/42/86 threads; one cluster
+    would be 448 at 2), so the host's nodes were read.
+  - *FIFO locks are bound by moving the lines:* `mcs`, `anderson`, `hclh`, `hmcs`, `wf_bitonic_*`,
+    the linear elevators all give 1.9-2.1 Mops/s at 2 threads and 1.7-1.95 at 86 (about 500 ns a
+    hand-off).
+  - *The cohort locks gain nothing here:* `hmcs` 1.91 and `hclh` 1.93 vs `mcs` 1.95 at 42 threads;
+    `cohortPTicket` 1.23 (near `ticket`, 1.08). At 2 threads every hand-off crosses nodes and costs
+    the same as at 42, where `hmcs` keeps most hand-offs inside a node, so with the lines on CXL a
+    hand-off inside a node is not cheaper. Untested guess: on one socket a CXL line's home is set by
+    its address, not by the half the threads run on. The node 0 runs and `roof` compact vs scatter at
+    2 threads (CPUs 0,1 vs 0,43) in the full smoke suite test it.
+  - *Re-acquiring locks keep the lines in one cache:* at 2 threads `hbo` 19.0, `exp_spin` 8.7,
+    `cpp_std` 7.7, `lamport` 7.5, `cxl_fast_exp` 7.1 Mops/s, 92-100% re-acquisitions. At 42 and 86
+    `hbo` leads (2.73 and 1.71; 99% re-acquisitions, Jain 0.88/0.78) and at 86 gives node 0 68% of
+    acquisitions (its node preference); `lamport` 2.31/2.76 but Jain 0.55/0.59.
+  - *Starvation and collapse:* `cxl_fast_exp` at 86 threads, 62 threads (all 43 of node 1's) got no
+    acquisition in the 1 s run, Jain 0.02; `exp_spin` 0.37 then 0.16; `peterson` 0.21/0.14; `knuth`
+    0.87/0.61.
 
 - **2026-12-02, `hclh` is not the HCLH lock, and its threshold is never
   reached** (found by reading, while comparing with libslock; nothing run).
@@ -2499,3 +2614,19 @@ section 8.
   `workload.cs_lines` in the max benchmark; macOS inventory rerun for the four locks; smoke
   suite gained `shared-lines16-pin-scatter` (16 lines, 2/42/86 threads, nodes 0 and 2).
   Mac checks in the decisions log.
+- **2026-12-04:** the lock change above is pushed as `905d38a` (only the move of
+  `cluster_map.hpp`, a failed `git add`; does not build alone) and `1a78fd5` (the change). Xeon 6
+  host: Tigon's build needed the Boost headers in the micromamba compiler's environment (README
+  and host setup now list `libboost-dev`, `pkg-config`; uncommitted). Preflight run passed every
+  check (Findings, 2026-12-04); the full smoke suite is next.
+- **2026-12-04:** Xeon 6 smoke suite complete (29 runs, clock not set); results read into
+  Findings (2026-12-04). Next: decide the full suites with the user.
+- **2026-12-04:** the Xeon 6 full suite written (`experiments/suites/xeon6_full.toml`, 17967
+  executions, about 14.4 h of benchmark time; uncommitted until the commit below). New for it:
+  the max benchmark's many-locks mode (`--lock-count K`, `workload.lock_count`: K locks in one
+  `ALLOCATE` table, each with its data line, a random one per acquisition; table capped by
+  `MUTEX_BENCH_TABLE_MAX_MB`, exit 3 over it), checked on the Mac (42 locks, ASan/UBSan clean,
+  `unfenced_ticket` loses updates as it should); `memory.placement = "interleave"` with
+  `memory.nodes` (`numactl --interleave`); suite run keys for `values` sweeps fixed (they read
+  `csNone-Nonens`). Python tests pass. Found the lock state outside `ALLOCATE` (Findings); the
+  user added the TODO to standardize allocation across all the locks (Phase 3).

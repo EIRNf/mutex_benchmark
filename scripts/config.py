@@ -43,10 +43,11 @@ BENCHES = ("max", "min", "grouped", "tigon", "tigon_ycsb", "tigon_tpcc")
 CAPTURES = ("latency", "throughput", "rusage")
 SWEEP_VARS = ("threads", "critical_ns", "noncritical_ns", "critical_delay", "noncritical_delay")
 MAX_CS_LINES = 1 << 20   # the max benchmark's limit for --cs-lines
+MAX_LOCK_COUNT = 1 << 26  # the max benchmark's limit for --lock-count
 LEGACY_DELAYS = ("critical_delay", "noncritical_delay")   # busy-loop iterations, latency only
 PIN_MODES = ("none", "compact", "scatter")
 DEFAULT_WARMUP_SECONDS = 0.5
-PLACEMENTS = ("none", "process", "locks")
+PLACEMENTS = ("none", "process", "locks", "interleave")
 PLOT_LAYOUTS = ("auto", "faceted", "combined", "none")
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 TIGON_PROTOCOLS = (
@@ -123,8 +124,12 @@ class Memory:
     #          bound to the node.
     # locks:   build with -Dhardware_cxl; lock memory is mbind()-placed on the
     #          node via MUTEX_BENCH_NUMA_NODE.
+    # interleave: run each benchmark under `numactl --interleave=nodes`, so
+    #          every allocation's pages alternate over `nodes` (DRAM and CXL
+    #          together: half of a Tigon database on each of two nodes).
     placement: str = "none"
     node: int | None = None
+    nodes: list[int] | None = None        # interleave only: two or more nodes
 
 
 @dataclass
@@ -138,6 +143,12 @@ class Workload:
     # 64-byte lines, which then move to the next holder with the lock. Lock
     # memory, so placement = "locks" puts them on the lock's node.
     cs_lines: int | None = None
+    # Many locks: lock_count > 1 gives each run that many instances of the lock,
+    # each with the line of data it guards, and each acquisition takes one at
+    # random (contention about threads / lock_count per lock; past the caches,
+    # every acquisition reads its lock from memory). Lock memory, so placement
+    # = "locks" puts the table on the lock's node. Default 1: the one lock.
+    lock_count: int | None = None
     warmup: float | None = None           # seconds run before measuring; new runs default to 0.5
     pin: str | None = None                # none | compact | scatter (Linux); new runs default to none
     # The benchmark's own fences around the critical section. New runs default
@@ -644,13 +655,22 @@ def validate(cfg: ExperimentConfig):
             _require(sweep.step > 0, "`sweep.step` must be > 0")
             _require(sweep.stop >= sweep.start, "`sweep.stop` must be >= `sweep.start`")
 
-    if cfg.memory.placement == "none":
-        _require(cfg.memory.node is None,
-                 "`memory.node` requires `memory.placement` to be process or locks")
+    memory = cfg.memory
+    if memory.placement == "interleave":
+        _require(memory.node is None, "`memory.placement = interleave` takes `memory.nodes`, not `memory.node`")
+        _require(memory.nodes is not None and len(memory.nodes) >= 2,
+                 "`memory.placement = interleave` requires `memory.nodes`, two or more nodes")
+        _require(all(node >= 0 for node in memory.nodes), "`memory.nodes` must be >= 0")
+        _require(len(set(memory.nodes)) == len(memory.nodes), "`memory.nodes` lists a node twice")
     else:
-        _require(cfg.memory.node is not None,
-                 f"`memory.placement = {cfg.memory.placement}` requires `memory.node`")
-        _require(cfg.memory.node >= 0, "`memory.node` must be >= 0")
+        _require(memory.nodes is None, "`memory.nodes` only applies to `memory.placement = interleave`")
+        if memory.placement == "none":
+            _require(memory.node is None,
+                     "`memory.node` requires `memory.placement` to be process or locks")
+        else:
+            _require(memory.node is not None,
+                     f"`memory.placement = {memory.placement}` requires `memory.node`")
+            _require(memory.node >= 0, "`memory.node` must be >= 0")
 
     _validate_tigon(cfg)
 
@@ -677,7 +697,8 @@ def validate(cfg: ExperimentConfig):
 
 def _validate_max_workload(cfg: ExperimentConfig):
     w, sweep = cfg.workload, cfg.sweep
-    for name in ("critical_ns", "noncritical_ns", "cs_lines", "warmup", "pin", "cs_fence", *LEGACY_DELAYS):
+    for name in ("critical_ns", "noncritical_ns", "cs_lines", "lock_count", "warmup", "pin", "cs_fence",
+                 *LEGACY_DELAYS):
         _require(getattr(w, name) is None or cfg.bench == "max",
                  f"`workload.{name}` only applies to bench max")
     for name in ("critical_ns", "noncritical_ns"):
@@ -688,6 +709,14 @@ def _validate_max_workload(cfg: ExperimentConfig):
         _require(value is None or value >= 0, f"`workload.{name}` must be >= 0")
     _require(w.cs_lines is None or 0 <= w.cs_lines <= MAX_CS_LINES,
              f"`workload.cs_lines` must be from 0 to {MAX_CS_LINES}")
+    _require(w.lock_count is None or 1 <= w.lock_count <= MAX_LOCK_COUNT,
+             f"`workload.lock_count` must be from 1 to {MAX_LOCK_COUNT}")
+    if w.lock_count is not None and w.lock_count > 1:
+        _require(cfg.capture == "throughput",
+                 "`workload.lock_count` above 1 needs `capture = throughput` (thread-level counts)")
+        _require(not w.cs_lines and not w.cs_fence,
+                 "`workload.lock_count` above 1 does not combine with `cs_lines` or `cs_fence`: "
+                 "each lock guards its own data line")
     _require(w.warmup is None or (math.isfinite(w.warmup) and w.warmup >= 0),
              "`workload.warmup` must be >= 0 seconds")
     if w.pin is not None:
@@ -755,11 +784,17 @@ def check_host(cfg: ExperimentConfig):
     placement = cfg.memory.placement
     if placement == "none":
         return
-    node = cfg.memory.node
     _require(sys.platform.startswith("linux"), f"`memory.placement = {placement}` requires Linux")
-    if placement == "process":
+    if placement in ("process", "interleave"):
         _require(shutil.which("numactl") is not None,
-                 "`memory.placement = process` requires numactl on PATH")
+                 f"`memory.placement = {placement}` requires numactl on PATH")
+    nodes = cfg.memory.nodes if placement == "interleave" else [cfg.memory.node]
+    for node in nodes:
+        _check_node_memory(node)
+
+
+def _check_node_memory(node: int):
+    """Fail unless NUMA node `node` exists and has online memory."""
     meminfo_path = f"/sys/devices/system/node/node{node}/meminfo"
     memory_kib = None
     try:
@@ -861,11 +896,12 @@ def with_run_defaults(cfg: ExperimentConfig) -> ExperimentConfig:
 
 
 def work_tag(critical_ns=None, noncritical_ns=None, pin=None, *, swept: dict | None = None,
-             cs_fence=None, cs_lines=None) -> str:
+             cs_fence=None, cs_lines=None, lock_count=None) -> str:
     """Name fragment declaring a max run's added work and pinning ('' for the unpinned roof).
 
     critical_ns=200, noncritical_ns=1000, pin="compact" -> "cs200ns-ncs1000ns-pin-compact".
     cs_lines=16 (the critical section writes 16 shared lines) adds "lines16" after the work.
+    lock_count=4096 (each acquisition takes one of 4096 locks) adds "locks4096" after that.
     cs_fence=True (the benchmark fences the critical section itself) adds "csfence"; an
     unrecorded value (runs before 2026-11-23) adds nothing, so their file names stay valid.
     swept maps a swept work variable to its (start, stop), e.g. {"critical_ns": (0, 2000)}
@@ -881,6 +917,8 @@ def work_tag(critical_ns=None, noncritical_ns=None, pin=None, *, swept: dict | N
             parts.append(f"{prefix}{value}ns")
     if cs_lines:
         parts.append(f"lines{cs_lines}")
+    if lock_count and lock_count > 1:
+        parts.append(f"locks{lock_count}")
     if pin and pin != "none":
         parts.append(f"pin-{pin}")
     if cs_fence:
@@ -898,7 +936,7 @@ def run_work_tag(cfg: ExperimentConfig, *, with_sweep: bool = True) -> str:
         swept[cfg.sweep.var] = (values[0], values[-1])
     w = cfg.workload
     return work_tag(w.critical_ns, w.noncritical_ns, w.pin, swept=swept, cs_fence=w.cs_fence,
-                    cs_lines=w.cs_lines)
+                    cs_lines=w.cs_lines, lock_count=w.lock_count)
 
 
 def run_title(cfg: ExperimentConfig) -> str:

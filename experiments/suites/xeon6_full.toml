@@ -1,0 +1,367 @@
+# The full evaluation of the Xeon 6 host: where each lock, workload and
+# memory device changes regime. Written 2026-12-04 from the smoke suite's
+# results (LOCK_PERFORMANCE_PLAN.md, Findings, "Xeon 6 smoke suite").
+#
+#   python -m scripts suite experiments/suites/xeon6_full.toml --list                 # plan and time
+#   python -m scripts suite experiments/suites/xeon6_full.toml --dir data/suites/xeon6_full --only 'node*/roof*'
+#   python -m scripts suite --resume data/suites/xeon6_full                         # continue / rerun failures
+#
+# The host: one Intel Xeon 6787P, 86 cores / 172 CPUs, sub-NUMA clustering on.
+#   node 0: CPUs 0-42 and SMT siblings 86-128, 128 GB DRAM
+#   node 1: CPUs 43-85 and SMT siblings 129-171, 125 GB DRAM (distance 12 from node 0)
+#   node 2: no CPUs, 8 GB CXL memory (distance 14 from both)
+# compact pinning fills node 0's cores (1-43 threads), then node 1's (44-86),
+# then the SMT siblings (87-172); scatter alternates the two nodes.
+#
+# ── Apps ─────────────────────────────────────────────────────────────────────
+#   max_contention_bench   (build/ and build-hardware_cxl/) every lock benchmark below
+#   bench_ycsb, bench_tpcc (Tigon, apps/tigon_db_bench) with each lock injected by the
+#                          preload shim (libmutex_shim) at the record latch
+#   host_facts             recorded by hand before the run (see BEFORE RUNNING)
+#
+# ── Memory environments ──────────────────────────────────────────────────────
+#   node0, node1, node2    the lock's memory only (placement = locks, the
+#                          -Dhardware_cxl build); threads, stacks and the
+#                          benchmark stay in DRAM. node0 is local to compact
+#                          threads up to 43, node1 is remote DRAM, node2 is CXL.
+#   node0-process, node1-process, node2-process
+#                          Tigon's whole process (database, latches, locks) on
+#                          the node. Tigon pins its dispatcher to CPU 0 and its
+#                          workers to CPUs 1, 2, ... (the last one unpinned), so
+#                          up to 42 workers run on node 0: node1-process is
+#                          "threads on node 0, memory on node 1". The reverse
+#                          (threads on node 1, memory on node 0) is the same
+#                          distance, and Tigon cannot start its workers past
+#                          CPU 0 without a patch.
+#   interleave-0-2         Tigon's pages alternate between node 0 (DRAM) and node 2
+#                          (CXL): half the database on each.
+#
+# ── Experiments (parts; select with --only) ─────────────────────────────────
+# A  roof (--only 'node*/roof*'): every lock, no work between acquisitions, the
+#    most contention a lock can get. compact 1-172 threads on nodes 0, 1, 2
+#    (256 = 1.5x the CPUs, oversubscribed, on node 0 only); scatter 2-42 on
+#    nodes 0 and 2. Switchovers: 43 -> 44 (first thread on node 1), 86 -> 87
+#    (first SMT sibling), 172 -> 256 (more threads than CPUs), and local DRAM
+#    vs remote DRAM vs CXL for the lock's memory.
+# B  workload sweeps on the 25 focus locks (champions, paper, cpp_std and the
+#    hierarchical locks):
+#      contention43, contention86  200 ns critical section, the mean time between
+#                                  acquisitions swept 0-100 us: from saturated to
+#                                  rarely contended (the spin vs queue crossover)
+#      cslength                    43 threads, critical section 0-5 us, nothing
+#                                  between: where the handoff stops mattering
+#      shared                      12 locks; the critical section writes 1-1024
+#                                  lines (64 B - 64 KB) that follow the lock
+# C  manylocks: 13 locks; each acquisition takes one of K = 16 ... 16M locks at
+#    random, each lock with the data line it guards (workload.lock_count, the
+#    max benchmark's table mode). Small K: contended; large K: every
+#    acquisition reads a cold lock from memory, as a database's per-record
+#    locks do. Switchovers: lock table past L2 (2 MB a core), past L3
+#    (336 MB), and DRAM vs remote DRAM vs CXL. Points whose table would pass
+#    4 GiB (large locks x many threads x many locks) stop before running
+#    (exit 3, "lock table too large") and are listed as failed points: by design.
+# D  Tigon (3 s runs, 1 s warmup):
+#      ycsb-uniform, ycsb-hot, ycsb-index, ycsb-cross, tpcc-payment, tpcc-mixed
+#          the smoke suite's six scenarios, 1-84 workers, on node0/node1/node2-process
+#          and interleave-0-2, with Tigon's own latch, exp_spin and ticket: where
+#          throughput peaks and falls on CXL (the smoke run fell from 8 to 40)
+#      zoo, zoo-big   every focus lock inside Tigon, on a fixed 200k-record YCSB
+#          database small enough for node 2 with per-record locks of every size
+#          (bitonic_bakery, wf_bitonic_bakery, hb_bitonic_cas take 0.3-1.8 KB per
+#          thread per record: zoo-big, 8 workers at most on node 2)
+#      tpcc-hot1, tpcc-hot4  TPC-C payment on 1 (or 4) warehouses: every payment
+#          updates the same warehouse and district rows, so latches are contended
+#          (the smoke scenarios never were: under 0.25% of acquisitions)
+#      dbsize   YCSB on 16k-4.1M records (20 MB - 5 GB) at 16 and 42 workers: the
+#          database past the caches, on each memory
+#
+# Workload parameters, for reference (Tigon defaults otherwise: TwoPL, NO_WAIT):
+#   ycsb-uniform  rmw, zipf 0, 50000 keys per partition, one partition per worker
+#   ycsb-hot      rmw, zipf 0.99, 50% writes, a partition per 4 workers
+#   ycsb-index    mixed queries (scans, inserts, deletes), B+-tree latch site
+#   ycsb-cross    rmw, zipf 0.8, 50% writes, half the transactions span 2 partitions
+#   tpcc-payment  payment only, a warehouse per 4 workers
+#   tpcc-mixed    the standard mix (inserts rows, so it grows with run time)
+#   zoo           rmw, zipf 0, 8 partitions x 25000 keys = 200k records
+#   tpcc-hot1/4   payment only, 1 or 4 warehouses
+#   dbsize        rmw, zipf 0, 16 partitions x 1000-256000 keys
+#
+# ── Locks ────────────────────────────────────────────────────────────────────
+#   roof: all 42 characterized locks (lock_characterization.toml's list; not
+#     null, broken, unfenced_ticket, nsync, and not umwait: the build passes no
+#     -mwaitpkg and its zero deadline makes it a plain spin)
+#   focus (B, zoo): champions + paper + cpp_std, cohortPTicket, hclh, hbo
+#   shared: exp_spin ticket cpp_std hbo anderson mcs hmcs hclh cohortPTicket
+#     linear_bl_elevator yang wf_bitonic_cas
+#   manylocks: exp_spin cxl_fast_exp ticket cpp_std hbo anderson mcs clh hmcs
+#     hclh cohortPTicket linear_bl_elevator bakery. Not yang, the sleepers or
+#     the counting networks: they keep part of their state in `new` memory,
+#     outside the table (and outside placement = locks)
+#   Tigon scenarios and dbsize: tigon_baseline, exp_spin, ticket
+#   tpcc-hot: tigon_baseline uninjected cpp_std exp_spin cxl_fast_exp ticket
+#     anderson mcs hmcs cohortPTicket hbo linear_bl_elevator bakery
+#
+# ── Memory on node 2 (8 GB) ─────────────────────────────────────────────────
+# Tigon uses about 1.15 KB a record plus the record's lock; a per-thread lock
+# (mcs, bakery, anderson, the elevators) adds about 64 B per worker per record.
+# sweep_max keeps every node-2 point under about 6 GB: the scenarios grow with
+# the workers (50000 keys per partition), the zoo and tpcc-hot have fixed
+# databases. The max benchmark's lock table is capped at 4 GiB
+# (MUTEX_BENCH_TABLE_MAX_MB).
+#
+# BEFORE RUNNING
+#   - Pull the branch; the suite builds build/, build-hardware_cxl/ and Tigon.
+#   - Record the machine: `lscpu`, `numactl --hardware`, build/apps/host_facts/host_facts.
+#   - Clock (the smoke ran at powersave with turbo on): note the three values,
+#     then set performance and turbo off; restore both afterwards:
+#       cat /sys/devices/system/cpu/cpu0/cpufreq/{scaling_driver,scaling_governor} /sys/devices/system/cpu/intel_pstate/no_turbo
+#       echo performance | sudo tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor > /dev/null
+#       echo 1 | sudo tee /sys/devices/system/cpu/intel_pstate/no_turbo
+#   - Quiet machine, tmux. Do NOT set MUTEX_BENCH_PLACEMENT (it touches and
+#     reports every page of every allocation; the smoke run checked placement).
+#   - Watch node 2 in a second pane during the Tigon parts: `watch -n 2 numastat -m -z`.
+#
+# WHAT TO SEND BACK: the suite folder (data/suites/xeon6_full), or at least
+# suite.json, suite.log, and each run's run.json, config.toml, tigon_stats.csv
+# and raw/.
+
+name = "xeon6_full"
+
+[defaults]
+bench       = "max"
+capture     = "throughput"
+seconds     = 2
+repetitions = 3
+plot        = { layout = "faceted" }
+locks       = { sets = ["champions", "paper"], include = ["cpp_std", "cohortPTicket", "hclh", "hbo"] }
+
+[[environments]]
+name   = "node0"
+memory = { placement = "locks", node = 0 }
+
+[[environments]]
+name   = "node1"
+memory = { placement = "locks", node = 1 }
+
+[[environments]]
+name   = "node2"
+memory = { placement = "locks", node = 2 }
+
+[[environments]]
+name   = "node0-process"
+memory = { placement = "process", node = 0 }
+
+[[environments]]
+name   = "node1-process"
+memory = { placement = "process", node = 1 }
+
+[[environments]]
+name   = "node2-process"
+memory = { placement = "process", node = 2 }
+
+[[environments]]
+name   = "interleave-0-2"
+memory = { placement = "interleave", nodes = [0, 2] }
+
+# ── A. The roof: every lock ──────────────────────────────────────────────────
+
+[[experiments]]
+name         = "roof"
+workload     = { warmup = 0.5, pin = "compact", cs_fence = false }
+sweep        = { var = "threads", values = [1, 2, 4, 8, 16, 32, 43, 44, 64, 86, 87, 128, 168, 172, 256] }
+sweep_max    = { node1 = 172, node2 = 172 }
+environments = ["node0", "node1", "node2"]
+locks        = { sets = [], include = [
+    "cpp_std",
+    "hard_spin", "ttas", "exp_spin", "cxl_fast_exp", "wait_spin",
+    "ticket", "anderson",
+    "mcs", "clh", "hopscotch",
+    "hmcs", "hclh", "cohortPTicket", "hbo",
+    "dijkstra", "dijkstra_nonatomic_sleeper", "bakery", "boulangerie", "lamport", "lamport_sleeper", "knuth", "knuth_sleeper", "peterson", "szymanski", "yang", "yang_sleeper", "burns_lamport",
+    "linear_cas_elevator", "linear_bl_elevator", "linear_lamport_elevator", "linear_bl_elevator_nca", "tree_cas_elevator", "tree_bl_elevator", "tree_lamport_elevator",
+    "bitonic_bakery", "periodic_cas",
+    "lw_periodic_cas", "seq_bitonic_cas", "wf_bitonic_cas", "wf_bitonic_bakery", "hb_bitonic_cas",
+] }
+
+[[experiments]]
+name         = "roof"
+workload     = { warmup = 0.5, pin = "scatter", cs_fence = false }
+sweep        = { var = "threads", values = [2, 4, 8, 16, 32, 42] }
+environments = ["node0", "node2"]
+locks        = { sets = [], include = [
+    "cpp_std",
+    "hard_spin", "ttas", "exp_spin", "cxl_fast_exp", "wait_spin",
+    "ticket", "anderson",
+    "mcs", "clh", "hopscotch",
+    "hmcs", "hclh", "cohortPTicket", "hbo",
+    "dijkstra", "dijkstra_nonatomic_sleeper", "bakery", "boulangerie", "lamport", "lamport_sleeper", "knuth", "knuth_sleeper", "peterson", "szymanski", "yang", "yang_sleeper", "burns_lamport",
+    "linear_cas_elevator", "linear_bl_elevator", "linear_lamport_elevator", "linear_bl_elevator_nca", "tree_cas_elevator", "tree_bl_elevator", "tree_lamport_elevator",
+    "bitonic_bakery", "periodic_cas",
+    "lw_periodic_cas", "seq_bitonic_cas", "wf_bitonic_cas", "wf_bitonic_bakery", "hb_bitonic_cas",
+] }
+
+# ── B. Workload sweeps: the focus locks ──────────────────────────────────────
+
+[[experiments]]
+name         = "contention43"
+threads      = 43
+workload     = { warmup = 0.5, pin = "compact", cs_fence = false, critical_ns = 200 }
+sweep        = { var = "noncritical_ns", values = [0, 1000, 2000, 5000, 10000, 20000, 50000, 100000] }
+environments = ["node0"]
+
+[[experiments]]
+name         = "contention86"
+threads      = 86
+workload     = { warmup = 0.5, pin = "compact", cs_fence = false, critical_ns = 200 }
+sweep        = { var = "noncritical_ns", values = [0, 1000, 2000, 5000, 10000, 20000, 50000, 100000] }
+environments = ["node0", "node2"]
+
+[[experiments]]
+name         = "cslength"
+threads      = 43
+workload     = { warmup = 0.5, pin = "compact", cs_fence = false }
+sweep        = { var = "critical_ns", values = [0, 50, 100, 200, 500, 1000, 2000, 5000] }
+environments = ["node0", "node2"]
+
+[[experiments]]
+name         = "shared"
+workload     = { warmup = 0.5, pin = "compact", cs_fence = false }
+vary         = { "workload.cs_lines" = [1, 4, 16, 64, 256, 1024] }
+sweep        = { var = "threads", values = [2, 43, 86] }
+environments = ["node0", "node2"]
+locks        = { sets = [], include = ["exp_spin", "ticket", "cpp_std", "hbo", "anderson", "mcs", "hmcs", "hclh",
+                                       "cohortPTicket", "linear_bl_elevator", "yang", "wf_bitonic_cas"] }
+
+# ── C. Many locks: one cold lock per acquisition ─────────────────────────────
+
+[[experiments]]
+name         = "manylocks"
+workload     = { warmup = 0.5, pin = "compact", cs_fence = false }
+vary         = { "workload.lock_count" = [16, 256, 4096, 65536, 1048576, 16777216] }
+sweep        = { var = "threads", values = [1, 43, 86] }
+environments = ["node0", "node1", "node2"]
+locks        = { sets = [], include = ["exp_spin", "cxl_fast_exp", "ticket", "cpp_std", "hbo", "anderson", "mcs", "clh",
+                                       "hmcs", "hclh", "cohortPTicket", "linear_bl_elevator", "bakery"] }
+
+# ── D. Tigon ─────────────────────────────────────────────────────────────────
+# The smoke suite's six scenarios, on every memory, 1-84 workers. Node 2 caps:
+# ycsb-index grows by inserts (6.1 GB at 84 workers in DRAM) and tpcc-mixed
+# too (7.7 GB at 84): 64 and 42 workers there.
+
+[[experiments]]
+name         = "ycsb-uniform"
+bench        = "tigon_ycsb"
+seconds      = 3
+tigon        = { query = "rmw", zipf = 0.0, partition_ratio = "threads", keys = 50000, sites = ["latch"] }
+locks        = { sets = [], include = ["tigon_baseline", "exp_spin", "ticket"] }
+sweep        = { var = "threads", values = [1, 4, 8, 16, 24, 32, 42, 64, 84] }
+environments = ["node0-process", "node1-process", "node2-process", "interleave-0-2"]
+
+[[experiments]]
+name         = "ycsb-hot"
+bench        = "tigon_ycsb"
+seconds      = 3
+tigon        = { query = "rmw", zipf = 0.99, read_write_ratio = 50, partition_ratio = "quarter", sites = ["latch"] }
+locks        = { sets = [], include = ["tigon_baseline", "exp_spin", "ticket"] }
+sweep        = { var = "threads", values = [1, 4, 8, 16, 24, 32, 42, 64, 84] }
+environments = ["node0-process", "node1-process", "node2-process", "interleave-0-2"]
+
+[[experiments]]
+name         = "ycsb-index"
+bench        = "tigon_ycsb"
+seconds      = 3
+tigon        = { query = "mixed", partition_ratio = "quarter", sites = ["btree"] }
+locks        = { sets = [], include = ["tigon_baseline", "exp_spin", "ticket"] }
+sweep        = { var = "threads", values = [1, 4, 8, 16, 24, 32, 42, 64, 84] }
+sweep_max    = { "node2-process" = 64 }
+environments = ["node0-process", "node1-process", "node2-process", "interleave-0-2"]
+
+[[experiments]]
+name         = "ycsb-cross"
+bench        = "tigon_ycsb"
+seconds      = 3
+tigon        = { query = "rmw", zipf = 0.8, read_write_ratio = 50, cross_ratio = 50, partition_ratio = "threads", keys = 50000, sites = ["latch"] }
+locks        = { sets = [], include = ["tigon_baseline", "exp_spin", "ticket"] }
+sweep        = { var = "threads", values = [1, 4, 8, 16, 24, 32, 42, 64, 84] }
+environments = ["node0-process", "node1-process", "node2-process", "interleave-0-2"]
+
+[[experiments]]
+name         = "tpcc-payment"
+bench        = "tigon_tpcc"
+seconds      = 3
+tigon        = { query = "payment", partition_ratio = "quarter", sites = ["latch"] }
+locks        = { sets = [], include = ["tigon_baseline", "exp_spin", "ticket"] }
+sweep        = { var = "threads", values = [1, 4, 8, 16, 24, 32, 42, 64, 84] }
+environments = ["node0-process", "node1-process", "node2-process", "interleave-0-2"]
+
+[[experiments]]
+name         = "tpcc-mixed"
+bench        = "tigon_tpcc"
+seconds      = 3
+tigon        = { query = "mixed", partition_ratio = "quarter", sites = ["latch"] }
+locks        = { sets = [], include = ["tigon_baseline", "exp_spin", "ticket"] }
+sweep        = { var = "threads", values = [1, 4, 8, 16, 24, 32, 42, 64, 84] }
+sweep_max    = { "node2-process" = 42 }
+environments = ["node0-process", "node1-process", "node2-process", "interleave-0-2"]
+
+# Every focus lock inside Tigon, on a database that stays 200k records at every
+# worker count (a transaction picks its partition at random, so 8 partitions
+# serve any number of workers). At 84 workers the largest lock here (yang,
+# about 19 KB) makes it about 4.2 GB.
+[[experiments]]
+name         = "zoo"
+bench        = "tigon_ycsb"
+seconds      = 3
+tigon        = { query = "rmw", zipf = 0.0, partitions = 8, keys = 25000, sites = ["latch"] }
+locks        = { sets = ["champions", "paper"], exclude = ["bitonic_bakery", "wf_bitonic_bakery", "hb_bitonic_cas"], include = [
+                     "cpp_std", "cohortPTicket", "hclh", "hbo", "tigon_baseline", "uninjected"] }
+sweep        = { var = "threads", values = [1, 8, 24, 42, 64, 84] }
+environments = ["node0-process", "node1-process", "node2-process"]
+
+# The three largest locks: 0.3-1.8 KB per worker per record (bitonic_bakery
+# at 84 workers: about 150 KB a record, 30 GB in all), so 8 workers at most
+# on node 2.
+[[experiments]]
+name         = "zoo-big"
+bench        = "tigon_ycsb"
+seconds      = 3
+tigon        = { query = "rmw", zipf = 0.0, partitions = 8, keys = 25000, sites = ["latch"] }
+locks        = { sets = [], include = ["bitonic_bakery", "wf_bitonic_bakery", "hb_bitonic_cas"] }
+sweep        = { var = "threads", values = [1, 8, 24, 42, 64, 84] }
+sweep_max    = { "node2-process" = 8 }
+environments = ["node0-process", "node1-process", "node2-process"]
+
+# Contended latches: one warehouse, every payment on its row. Payment inserts a
+# history row (with its lock) per commit, so node 2 stops at 42 workers.
+[[experiments]]
+name         = "tpcc-hot1"
+bench        = "tigon_tpcc"
+seconds      = 3
+tigon        = { query = "payment", partitions = 1, sites = ["latch"] }
+locks        = { sets = [], include = ["tigon_baseline", "uninjected", "cpp_std", "exp_spin", "cxl_fast_exp", "ticket",
+                                       "anderson", "mcs", "hmcs", "cohortPTicket", "hbo", "linear_bl_elevator", "bakery"] }
+sweep        = { var = "threads", values = [1, 8, 24, 42, 84] }
+sweep_max    = { "node2-process" = 42 }
+environments = ["node0-process", "node1-process", "node2-process"]
+
+[[experiments]]
+name         = "tpcc-hot4"
+bench        = "tigon_tpcc"
+seconds      = 3
+tigon        = { query = "payment", partitions = 4, sites = ["latch"] }
+locks        = { sets = [], include = ["tigon_baseline", "uninjected", "cpp_std", "exp_spin", "cxl_fast_exp", "ticket",
+                                       "anderson", "mcs", "hmcs", "cohortPTicket", "hbo", "linear_bl_elevator", "bakery"] }
+sweep        = { var = "threads", values = [1, 8, 24, 42, 84] }
+environments = ["node0-process", "node1-process"]
+
+# The database's size against the caches (L3 336 MB) and each memory:
+# 16 partitions x 1000-256000 keys = 16k-4.1M records, about 20 MB - 4.8 GB.
+[[experiments]]
+name         = "dbsize"
+bench        = "tigon_ycsb"
+seconds      = 3
+tigon        = { query = "rmw", zipf = 0.0, partitions = 16, sites = ["latch"] }
+vary         = { "tigon.keys" = [1000, 4000, 16000, 64000, 256000] }
+locks        = { sets = [], include = ["tigon_baseline", "exp_spin", "ticket"] }
+sweep        = { var = "threads", values = [16, 42] }
+environments = ["node0-process", "node1-process", "node2-process", "interleave-0-2"]

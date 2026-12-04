@@ -166,6 +166,24 @@ class PlacementTests(unittest.TestCase):
         self.assertIn("-cxl-hw-node2-", get_data_file_name(run, "spin", 0, threads=4))
         self.assertTrue(run.hardware_cxl)
 
+    def test_interleave_placement_spreads_pages_over_its_nodes(self):
+        run = self.run_for("memory.placement=interleave", "memory.nodes=0,2")
+        self.assertEqual(get_command(run, "spin", threads=4)[:2], ["numactl", "--interleave=0,2"])
+        self.assertIn("-interleave-node0-2-", get_data_file_name(run, "spin", 0, threads=4))
+        self.assertFalse(run.hardware_cxl)
+        self.assertEqual(run.numa_nodes, (0, 2))
+        self.assertIn("nodes = [0, 2]", to_toml(config_from_toml(
+            THROUGHPUT, ["memory.placement=interleave", "memory.nodes=0,2"])))
+        for overrides, message in [
+            (["memory.placement=interleave"], "requires `memory.nodes`"),
+            (["memory.placement=interleave", "memory.nodes=2"], "two or more"),
+            (["memory.placement=interleave", "memory.nodes=0,0"], "twice"),
+            (["memory.placement=interleave", "memory.nodes=0,2", "memory.node=0"], "not `memory.node`"),
+            (["memory.placement=process", "memory.node=0", "memory.nodes=0,2"], "only applies to"),
+        ]:
+            with self.subTest(overrides=overrides), self.assertRaisesRegex(ConfigError, message):
+                config_from_toml(THROUGHPUT, overrides)
+
     def test_no_placement_leaves_commands_and_names_unchanged(self):
         run = self.run_for()
         self.assertNotEqual(get_command(run, "spin", threads=4)[0], "numactl")

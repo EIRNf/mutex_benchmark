@@ -281,8 +281,8 @@ def _label(value) -> str:
 
 # Settings declared by the work tag at the end of an experiment's name rather
 # than by a "<key>-<value>" vary label.
-_WORK_TAG_KEYS = ("workload.critical_ns", "workload.noncritical_ns", "workload.cs_lines", "workload.pin",
-                  "workload.cs_fence")
+_WORK_TAG_KEYS = ("workload.critical_ns", "workload.noncritical_ns", "workload.cs_lines",
+                  "workload.lock_count", "workload.pin", "workload.cs_fence")
 
 
 def _work_tag_from_data(data: dict) -> str:
@@ -294,9 +294,17 @@ def _work_tag_from_data(data: dict) -> str:
     swept = {}
     var = str(sweep.get("var", "")).replace("-", "_")
     if var in ("critical_ns", "noncritical_ns"):
-        swept[var] = (sweep.get("start"), sweep.get("stop"))
+        values = sweep.get("values")
+        if isinstance(values, list) and values:
+            # as config.sweep_values(): a start or stop trims the list
+            start, stop = sweep.get("start"), sweep.get("stop")
+            kept = [v for v in values if (start is None or v >= start) and (stop is None or v <= stop)] or values
+            swept[var] = (kept[0], kept[-1])
+        else:
+            swept[var] = (sweep.get("start"), sweep.get("stop"))
     tag = work_tag(workload.get("critical_ns"), workload.get("noncritical_ns"), workload.get("pin"),
-                   swept=swept, cs_fence=workload.get("cs_fence"), cs_lines=workload.get("cs_lines"))
+                   swept=swept, cs_fence=workload.get("cs_fence"), cs_lines=workload.get("cs_lines"),
+                   lock_count=workload.get("lock_count"))
     return re.sub(r"[^A-Za-z0-9._+=-]", "_", tag)
 
 
@@ -559,6 +567,8 @@ def format_duration(seconds: float) -> str:
 def _placement_text(cfg: ExperimentConfig) -> str:
     if cfg.memory.placement == "none":
         return "none"
+    if cfg.memory.placement == "interleave":
+        return f"interleave nodes {','.join(map(str, cfg.memory.nodes))}"
     return f"{cfg.memory.placement} node {cfg.memory.node}"
 
 
@@ -844,7 +854,7 @@ class SuiteRunner:
             )
         checked = set()
         for run in pending:
-            placement = (run.cfg.memory.placement, run.cfg.memory.node)
+            placement = (run.cfg.memory.placement, run.cfg.memory.node, tuple(run.cfg.memory.nodes or ()))
             if placement not in checked:
                 check_host(run.cfg)
                 checked.add(placement)

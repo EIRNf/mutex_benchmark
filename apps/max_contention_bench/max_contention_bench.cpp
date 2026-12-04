@@ -13,6 +13,15 @@
 // word in each of K cache lines (before its busy loop), so each hand-off moves
 // K more lines between caches. The roof's loop is compiled without any of it.
 //
+// --lock-count K (K > 1) replaces the one lock with a table of K instances of
+// it, each followed by the line of data it guards; every acquisition takes a
+// lock drawn uniformly at random and increments its data line. One table
+// allocation (lock memory, so placement = "locks" puts it on the lock's node)
+// holds the locks and every region their init() allocates (the shim's
+// co-located storage, lib/utils/lock_storage.hpp), so a million locks are one
+// mapping. The table must fit MUTEX_BENCH_TABLE_MAX_MB (default 4096 MiB) or
+// the run stops before building it (exit 3).
+//
 // A run has three phases: the threads start (pinned to --cpus, if given) and
 // wait for each other; they run uncounted for --warmup seconds; then they run
 // for run_time_s seconds, the measured window, which is all that is reported.
@@ -27,9 +36,10 @@
 //   --rusage: one line, utime,stime,maxrss,minflt,majflt, over the measured
 //     window (maxrss is the process peak), and no metadata line.
 //
-// Exit status: 0 = ok; 1 = bad arguments or pinning failed; 2 = lost updates
-// (the shared counter, or a --cs-lines line, disagrees with the completed
-// critical sections).
+// Exit status: 0 = ok; 1 = bad arguments, pinning failed, or the lock table
+// could not be built; 2 = lost updates (the shared counter, a --cs-lines line,
+// or the sum of the table's data lines disagrees with the completed critical
+// sections); 3 = the lock table is over the memory cap (nothing was run).
 
 #include <time.h>
 #include <cinttypes>
@@ -41,6 +51,7 @@
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
@@ -143,6 +154,150 @@ struct SharedLines {
         return -1;
     }
 };
+
+// The --lock-count table: `count` slots of `stride` bytes, each the lock object
+// and the regions its init() allocates (laid out by LockStorageArena, as the
+// preload shim's co-located path does), then the line of data the lock
+// guards. Every slot starts on a line, so each lock is laid out alike.
+class LockTable {
+public:
+    static constexpr size_t kLine = 64;
+    struct alignas(kLine) Data {
+        volatile uint64_t count;   // +1 per critical section under this lock
+        volatile int64_t last;     // the thread that held this lock last
+    };
+
+    // How many bytes `count` slots would take, and the name to report;
+    // false (and `error`) if the lock cannot be built in a table.
+    bool measure(const char* lock_name, size_t threads, std::string& error) {
+        kind_ = mutex_kind(lock_name);
+        if (kind_ == nullptr) {
+            error = std::string("Unrecognized mutex '") + lock_name + "'";
+            return false;
+        }
+        object_align_ = kind_->align < alignof(void*) ? alignof(void*) : kind_->align;
+        if (object_align_ > kLine) {
+            error = "the lock's object needs an alignment above a cache line";
+            return false;
+        }
+        threads_ = threads;
+        LockStorageArena arena = LockStorageArena::measure(0);
+        arena.take(kind_->size, object_align_);
+        void* object = nullptr;
+        if (posix_memalign(&object, object_align_, kind_->size) != 0) {
+            error = "out of memory measuring the lock";
+            return false;
+        }
+        SoftwareMutex* lock = kind_->place(object);
+        // A class with a virtual base puts SoftwareMutex past the object's start.
+        base_offset_ = static_cast<size_t>(reinterpret_cast<char*>(lock) - static_cast<char*>(object));
+        t_lock_storage = &arena;   // count init()'s regions; the heap serves them
+        lock->init(threads);
+        t_lock_storage = nullptr;
+        name_ = lock->name();
+        lock->destroy();
+        lock->~SoftwareMutex();
+        free(object);
+        lock_bytes_ = arena.offset;
+        stride_ = LockStorageArena::align_up(lock_bytes_, kLine) + sizeof(Data);
+        return true;
+    }
+
+    size_t table_bytes(size_t count) const { return count * stride_ + kLine; }
+
+    // Builds `count` locks (after measure()); false and `error` on failure.
+    bool build(size_t count, std::string& error) {
+        count_ = count;
+        raw_size_ = table_bytes(count);
+        raw_ = ALLOCATE(raw_size_);
+        if (raw_ == nullptr) {
+            error = "out of memory allocating the lock table";
+            return false;
+        }
+        auto address = reinterpret_cast<uintptr_t>(raw_);
+        base_ = static_cast<char*>(raw_) + (kLine - address % kLine) % kLine;
+        memset(base_, 0, count * stride_);   // as fresh pages, for every lock alike
+        for (size_t k = 0; k < count; ++k) {
+            char* slot = base_ + k * stride_;
+            LockStorageArena arena = LockStorageArena::place(slot, lock_bytes_);
+            void* object = arena.take(kind_->size, object_align_);
+            if (object != slot) {
+                error = "the lock's object does not start its slot";
+                count_ = k;
+                return false;
+            }
+            SoftwareMutex* lock = kind_->place(object);
+            t_lock_storage = &arena;
+            lock->init(threads_);
+            t_lock_storage = nullptr;
+            if (arena.spilled != 0) {
+                error = "the lock allocated outside its slot";
+                count_ = k + 1;
+                return false;
+            }
+            data(k)->count = 0;
+            data(k)->last = -1;
+        }
+        return true;
+    }
+
+    // Destroys every built lock in place, then frees the table.
+    void destroy() {
+        for (size_t k = 0; k < count_; ++k) {
+            LockStorageArena arena = LockStorageArena::place(base_ + k * stride_, lock_bytes_);
+            t_lock_storage = &arena;
+            lock(k)->destroy();
+            lock(k)->~SoftwareMutex();
+            t_lock_storage = nullptr;
+        }
+        count_ = 0;
+        if (raw_ != nullptr) FREE(raw_, raw_size_);
+        raw_ = nullptr;
+    }
+
+    SoftwareMutex* lock(size_t k) const {
+        return std::launder(reinterpret_cast<SoftwareMutex*>(base_ + k * stride_ + base_offset_));
+    }
+    Data* data(size_t k) const {
+        return reinterpret_cast<Data*>(base_ + k * stride_ + stride_ - sizeof(Data));
+    }
+    // A slot drawn uniformly from [0, count) by one 64-bit random number.
+    size_t pick(uint64_t random) const {
+        return static_cast<size_t>((static_cast<unsigned __int128>(random) * count_) >> 64);
+    }
+    uint64_t data_total() const {
+        uint64_t total = 0;
+        for (size_t k = 0; k < count_; ++k) total += data(k)->count;
+        return total;
+    }
+
+    size_t count() const { return count_; }
+    size_t stride() const { return stride_; }
+    const std::string& name() const { return name_; }
+
+private:
+    const MutexKind* kind_ = nullptr;
+    size_t object_align_ = alignof(void*);
+    size_t base_offset_ = 0;
+    size_t threads_ = 1;
+    size_t lock_bytes_ = 0;
+    size_t stride_ = 0;
+    size_t count_ = 0;
+    void* raw_ = nullptr;
+    size_t raw_size_ = 0;
+    char* base_ = nullptr;
+    std::string name_;
+};
+
+size_t table_max_bytes() {
+    size_t mb = kDefaultTableMaxMb;
+    if (const char* text = getenv("MUTEX_BENCH_TABLE_MAX_MB")) {
+        char* end = nullptr;
+        unsigned long long value = strtoull(text, &end, 10);
+        if (end != text && *end == '\0' && value > 0) mb = static_cast<size_t>(value);
+    }
+    return mb << 20;
+}
 
 // One thread's results, on its own cache lines; written once at the end of
 // each phase, never inside the loop.
@@ -250,6 +405,39 @@ void count_acquisitions(int i, SoftwareMutex* lock, SharedState& shared,
     r.reacquires = reacquires;
 }
 
+// Thread-level loop over the --lock-count table: each acquisition takes a
+// random lock and increments its data line. kAddedWork = false: no work code.
+template <bool kAddedWork>
+void table_acquisitions(int i, const LockTable& table, const std::atomic<int>& phase,
+                        const Work& critical, const Work& noncritical, ThreadResult& r) {
+    Rng rng(static_cast<uint64_t>(i) + 1);
+    uint64_t iterations = 0, reacquires = 0;
+    const int64_t me = i;
+    int seen = kWarmup;
+    while (true) {
+        int now = phase.load(std::memory_order_acquire);
+        if (now != seen) {
+            if (seen == kWarmup) end_warmup(r, iterations, reacquires);
+            if (now == kStop) break;
+            seen = now;
+        }
+        const size_t k = table.pick(rng.next());
+        SoftwareMutex* lock = table.lock(k);
+        LockTable::Data* data = table.data(k);
+        lock->lock(i);
+        // Critical section
+        if (data->last == me) ++reacquires;
+        data->last = me;
+        data->count = data->count + 1;
+        ++iterations;
+        if constexpr (kAddedWork) critical.run(rng);
+        lock->unlock(i);
+        if constexpr (kAddedWork) noncritical.run(rng);
+    }
+    r.iterations = iterations;
+    r.reacquires = reacquires;
+}
+
 // Lock-level loop: times each acquisition (lock, critical section, unlock).
 void time_acquisitions(int i, SoftwareMutex* lock, SharedState& shared,
                        const std::atomic<int>& phase, const Work& critical,
@@ -318,8 +506,39 @@ int max_contention_bench(const MaxBenchOptions& o, SoftwareMutex* lock) {
     // NUMA-placed in a -Dhardware_cxl build (get_mutex()/ALLOCATE). Benchmark
     // bookkeeping uses ordinary memory; to bind the whole process to a node,
     // run under `numactl --membind` (placement = "process" in the configs).
-    lock->init(o.num_threads);
-    const std::string lock_name = lock->name();
+    const bool table_mode = o.lock_count > 1;
+    LockTable table;
+    std::string lock_name;
+    if (table_mode) {
+        std::string error;
+        if (!table.measure(o.lock_name.c_str(), static_cast<size_t>(o.num_threads), error)) {
+            fprintf(stderr, "lock table: %s\n", error.c_str());
+            return 1;
+        }
+        const size_t count = static_cast<size_t>(o.lock_count);
+        const size_t cap = table_max_bytes();
+        if (table.table_bytes(count) > cap) {
+            fprintf(stderr,
+                "lock table too large: %zu x %s at %d threads = %zu bytes a slot, %.1f MiB, over the "
+                "%zu MiB cap (MUTEX_BENCH_TABLE_MAX_MB); not run\n",
+                count, table.name().c_str(), o.num_threads, table.stride(),
+                static_cast<double>(table.table_bytes(count)) / (1 << 20), cap >> 20);
+            return kExitTableTooLarge;
+        }
+        if (!table.build(count, error)) {
+            fprintf(stderr, "lock table: %s: %s\n", table.name().c_str(), error.c_str());
+            table.destroy();
+            return 1;
+        }
+        lock_name = table.name();
+    } else {
+        lock->init(o.num_threads);
+        lock_name = lock->name();
+    }
+    auto release_locks = [&]() {
+        if (table_mode) table.destroy();
+        else destroy_and_delete_lock(lock);
+    };
 
     auto shared = std::make_unique<SharedState>();
     SharedLines lines(o.cs_lines);
@@ -357,7 +576,10 @@ int max_contention_bench(const MaxBenchOptions& o, SoftwareMutex* lock) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(i * o.stagger_ms));
                 }
                 while (phase.load(std::memory_order_acquire) == kWaiting) {}
-                if (added_work) {
+                if (table_mode) {
+                    if (added_work) table_acquisitions<true>(i, table, phase, critical, noncritical, r);
+                    else table_acquisitions<false>(i, table, phase, critical, noncritical, r);
+                } else if (added_work) {
                     if (o.cs_fence) count_acquisitions<true, true>(i, lock, *shared, phase, critical, noncritical, lines, r);
                     else count_acquisitions<true, false>(i, lock, *shared, phase, critical, noncritical, lines, r);
                 } else {
@@ -406,7 +628,7 @@ int max_contention_bench(const MaxBenchOptions& o, SoftwareMutex* lock) {
                 fprintf(stderr, "could not pin thread %d to CPU %d\n", i, results[i].cpu_pinned);
             }
         }
-        destroy_and_delete_lock(lock);
+        release_locks();
         return 1;
     }
 
@@ -417,10 +639,12 @@ int max_contention_bench(const MaxBenchOptions& o, SoftwareMutex* lock) {
         measured_iterations += r.iterations - r.warmup_iterations;
         measured_reacquires += r.reacquires - r.warmup_reacquires;
     }
-    const uint64_t counter = shared->counter;
+    // Table mode: each lock's data line counts its own critical sections.
+    const uint64_t counter = table_mode ? table.data_total() : shared->counter;
     const int bad_line = lines.first_mismatch(completed);
+    const size_t slot_bytes = table_mode ? table.stride() : 0;
 
-    destroy_and_delete_lock(lock);
+    release_locks();
 
     if (o.rusage && !o.no_output) {
         rusage window = rusage_between(before, after);
@@ -432,6 +656,7 @@ int max_contention_bench(const MaxBenchOptions& o, SoftwareMutex* lock) {
             printf("# max_contention_bench mode=%s lock=%s threads=%d warmup_s=%g measured_s=%.6f "
                    "critical_ns=%lld noncritical_ns=%lld cs_lines=%d legacy_critical_delay=%d "
                    "legacy_noncritical_delay=%d loops_per_us=%.3f pinned=%d cs_fence=%d "
+                   "lock_count=%lld lock_slot_bytes=%zu "
                    "acquisitions=%" PRIu64 " reacquires=%" PRIu64 "\n",
                    o.thread_level ? "thread-level" : "lock-level", lock_name.c_str(),
                    o.num_threads, o.warmup_sec, measured_sec,
@@ -439,11 +664,17 @@ int max_contention_bench(const MaxBenchOptions& o, SoftwareMutex* lock) {
                    o.thread_level ? 0 : o.legacy_critical_delay,
                    o.thread_level ? 0 : o.legacy_noncritical_delay,
                    loops_per_ns * 1000.0, o.cpus.empty() ? 0 : 1, o.cs_fence ? 1 : 0,
+                   o.lock_count, slot_bytes,
                    measured_iterations, measured_reacquires);
         } else {
             printf("%s, %d threads: warmup %g s, measured %.6f s, added work: %s\n",
                    lock_name.c_str(), o.num_threads, o.warmup_sec, measured_sec,
-                   added_work ? "yes" : "none (roof)");
+                   added_work ? "yes" : table_mode ? "none (many locks)" : "none (roof)");
+            if (table_mode) {
+                printf("%lld locks of %zu bytes (lock and its data line): %.1f MiB\n",
+                       o.lock_count, slot_bytes,
+                       static_cast<double>(slot_bytes) * static_cast<double>(o.lock_count) / (1 << 20));
+            }
         }
         if (o.thread_level) {
             if (o.csv) printf("thread_id,seconds,iterations,reacquires,cpu_pinned,cpu_start,cpu_end,node_end\n");
@@ -489,9 +720,11 @@ int max_contention_bench(const MaxBenchOptions& o, SoftwareMutex* lock) {
     if (counter != completed) {
         fflush(stdout);
         fprintf(stderr,
-            "LOST UPDATES: %s: the shared counter is %" PRIu64 " but %" PRIu64
+            "LOST UPDATES: %s: %s %" PRIu64 " but %" PRIu64
             " critical sections completed; the lock let threads in together\n",
-            lock_name.c_str(), counter, completed);
+            lock_name.c_str(),
+            table_mode ? "the lock table's data lines add up to" : "the shared counter is",
+            counter, completed);
         return kExitLostUpdates;
     }
     if (bad_line >= 0) {
@@ -524,7 +757,8 @@ int main(int argc, char* argv[]) {
             "Usage: %s <mutex_name> <num_threads> <run_time_s> "
             "[--csv] [--thread-level] [--rusage] [--no-output] [--low-contention] "
             "[--stagger-ms ms] [--warmup s] [--critical-ns N] [--noncritical-ns N] "
-            "[--cpus A,B,...] [--cs-fence] [--cs-lines K] [--critical-delay N] [--noncritical-delay N]\n",
+            "[--cpus A,B,...] [--cs-fence] [--cs-lines K] [--lock-count K] "
+            "[--critical-delay N] [--noncritical-delay N]\n",
             argv[0]
         );
         return 1;
@@ -573,6 +807,24 @@ int main(int argc, char* argv[]) {
     options.legacy_noncritical_delay = args.noncritical_delay > 0 ? args.noncritical_delay : 1;
     options.cpus = args.cpus;
     options.cs_fence = args.cs_fence;
+    if (args.lock_count < 1 || args.lock_count > kMaxLockCount) {
+        fprintf(stderr, "--lock-count must be from 1 to %lld\n", kMaxLockCount);
+        return 1;
+    }
+    options.lock_count = args.lock_count;
+    options.lock_name = args.mutex_name;
+    if (options.lock_count > 1) {
+        if (!args.thread_level) {
+            fprintf(stderr, "--lock-count needs --thread-level\n");
+            return 1;
+        }
+        if (options.cs_lines > 0 || options.cs_fence) {
+            fprintf(stderr, "--lock-count does not combine with --cs-lines or --cs-fence: "
+                            "each lock guards its own data line\n");
+            return 1;
+        }
+        return max_contention_bench(options, nullptr);
+    }
 
     SoftwareMutex *lock = get_mutex(args.mutex_name.c_str(), args.num_threads);
     if (lock == nullptr) {

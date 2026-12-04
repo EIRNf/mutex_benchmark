@@ -72,8 +72,8 @@ resolved config, which is also a good starting point for a new file.
 | `[locks]` `sets`, `include`, `exclude` | lock selection, as `-s/-i/-x` (champions set) |
 | `[sweep]` `var`, `start`, `stop`, `step` | inclusive sweep of `threads`, `critical_ns` or `noncritical_ns` (max); `critical_delay`/`noncritical_delay` with `capture = latency` only |
 | `[sweep]` `values` | explicit values instead of `start`/`stop`/`step`, for sweeps that are not arithmetic: `values = [1, 2, 4, 8, 16, 24, 48, 72]` (or `-o sweep.values=1,2,4`). A `start` or `stop` beside it trims the list, so `sweep_max` and `-o sweep.stop=N` screens still work |
-| `[memory]` `placement`, `node` | see below (`none`) |
-| `[workload]` `critical_ns`, `noncritical_ns`, `cs_lines`, `warmup`, `pin`, `cs_fence` | max benchmark: added work, shared lines the critical section writes, warmup, thread pinning, the benchmark's own critical-section fences (none: the roof; 0; 0.5 s; `none`; `false`); see below |
+| `[memory]` `placement`, `node`, `nodes` | see below (`none`) |
+| `[workload]` `critical_ns`, `noncritical_ns`, `cs_lines`, `lock_count`, `warmup`, `pin`, `cs_fence` | max benchmark: added work, shared lines the critical section writes, how many locks the threads spread over, warmup, thread pinning, the benchmark's own critical-section fences (none: the roof; 0; 1; 0.5 s; `none`; `false`); see below |
 | `[workload]` `groups`, `critical_delay`, `noncritical_delay`, `stagger_ms` | other per-benchmark knobs (`critical_delay`/`noncritical_delay`: legacy busy-loop iterations, `capture = latency` only) |
 | `[tigon]` `query`, `protocol`, `partitions`, `partition_ratio`, `warmup_seconds`, `read_write_ratio`, `read_only_ratio`, `cross_ratio`, `cross_partitions`, `keys`, `zipf`, `neworder_dist`, `payment_dist` | Tigon workload (Tigon benches only) |
 | `[tigon]` `sites`, `shim_fence` | where the lock is injected (`["latch"]`, the default for new runs; `["btree"]`; `["latch", "btree"]`; `["none"]`, whose only locks can be the pseudo-locks), and the shim's own fences (`auto`, the default: off for locks that pass the fence-free check; `on`; `off`). The pseudo-locks `tigon_baseline` and `uninjected` can be listed in `locks.include`. See "Tigon lock sites" |
@@ -87,11 +87,24 @@ resolved config, which is also a good starting point for a new file.
 | `none` | nothing pinned | plain build, OS default policy |
 | `process` | everything the benchmark allocates: lock state, thread stacks, benchmark and Tigon data | each benchmark runs under `numactl --membind=node` |
 | `locks` | lock memory | `-Dhardware_cxl` build; lock objects and `ALLOCATE`d regions are `mbind()`-placed via `MUTEX_BENCH_NUMA_NODE` |
+| `interleave` | everything the benchmark allocates, its pages alternating over `nodes` | each benchmark runs under `numactl --interleave=nodes`; set `nodes = [0, 2]` instead of `node` (two or more nodes; config files only, no flag) |
 
 With `locks`, every benchmark app places only lock memory; benchmark
 bookkeeping (counters, start/stop flags, thread stacks) stays in ordinary
-memory. Locks that allocate internally without `ALLOCATE` are not placed. CSV
-and figure names carry `cxl-hw-nodeN` (`locks`) or `membind-nodeN` (`process`).
+memory. Locks that allocate internally without `ALLOCATE` are not placed:
+`yang` and `yang_sleeper` (`new YangMutexHelper`, `malloc`), the other sleeper locks,
+and the counting-network locks (`bitonic_bakery`, `periodic_cas`,
+`lw_periodic_cas`, `seq_bitonic_cas`, `wf_bitonic_cas`, `wf_bitonic_bakery`,
+`hb_bitonic_cas`: `new Balancer[]`, `new Merger`, ...) keep part of their
+state in ordinary memory, so their `locks`-placement results are partly
+DRAM results (standardizing this is on the plan's to-do list). `process` and
+`interleave` place everything. CSV and figure names carry `cxl-hw-nodeN`
+(`locks`), `membind-nodeN` (`process`) or `interleave-node0-2` (`interleave`).
+
+`interleave` is for applications whose data is larger than one node, or to
+measure a mix of devices: with `nodes = [0, 2]` half of a Tigon database's
+pages are DRAM and half CXL. The pages alternate per allocation, so a single
+lock's lines may land on either node.
 
 **The max benchmark's workload** (`[workload]`; `--critical-ns`,
 `--noncritical-ns`, `--warmup`, `--pin`, `--cs-fence` on the flag CLI). Every thread
@@ -117,6 +130,26 @@ acquires one shared lock in a loop.
   `MUTEX_BENCH_PLACEMENT=1` reports them. Each line must end equal to the
   number of critical sections, or the run fails with lost updates. It is
   added work: named `lines16`, and not the roof.
+- **Many locks.** `lock_count = K` (`--lock-count K`) builds K instances of
+  the lock in one table, each followed by the 64-byte line of data it
+  guards, and each acquisition takes a lock drawn uniformly at random. About
+  threads / K others contend for any one lock, and once the table outgrows
+  the caches every acquisition reads a cold lock (and its data) from
+  memory: what a database's per-record locks see, and what one hot lock
+  never shows. The table is lock memory (`ALLOCATE`, one region), so
+  `placement = "locks"` puts all of it on the lock's node. Each lock's
+  data line counts its critical sections, and the run fails with lost
+  updates unless the lines add up. Throughput capture only, and not with
+  `cs_lines` or `cs_fence`; K is 1 to 2^26, named `locks4096`, and not
+  the roof. A table larger than `MUTEX_BENCH_TABLE_MAX_MB` (default 4096
+  MiB; a slot is the lock rounded up to 64 bytes plus its data line, and
+  locks with per-thread state grow with the thread count) is not built: the
+  benchmark exits 3 ("lock table too large"), which a suite records as a
+  failed point. In this mode a thread-level row's `reacquires` counts
+  acquisitions whose lock was last held by the same thread: with many idle
+  locks that is mostly chance (about 1 / threads), not a handoff the lock
+  declined. Locks that allocate outside `ALLOCATE` (see the placement
+  notes above) keep that state outside the table.
 - **Declared everywhere.** Added work and pinning are named in the run
   folder (`<timestamp>-<name>-cs200ns-ncs1000ns-lines16-pin-compact`), a suite's run
   keys (`vary = { "workload.critical_ns" = [0, 200] }` gives `max`, the roof,
@@ -506,7 +539,9 @@ python3 -m scripts.main 8 5 3 \
   --numa-node 1
 ```
 
-`--numa-node N` is required with `--placement locks` or `process`. Choose a memory-bearing
+`--numa-node N` is required with `--placement locks` or `process`
+(`interleave` needs a config file: `[memory] placement = "interleave"`,
+`nodes = [0, 2]`). Choose a memory-bearing
 NUMA node that is allowed to the process and is backed by the CXL device on
 your host; the runner and benchmark validate that the node exists, has memory,
 and is allowed, but do not infer which memory technology backs it. The selected
@@ -557,12 +592,15 @@ python3 -m scripts.main 8 5 3 \
 ```bash
 git clone --recurse-submodules <repo-url> && cd mutex_benchmark    # -b <branch> for a branch
 sudo apt install build-essential cmake meson ninja-build clang python3 python3-venv \
-  libjemalloc-dev libgoogle-glog-dev libgflags-dev libnuma-dev numactl
+  libjemalloc-dev libgoogle-glog-dev libgflags-dev libnuma-dev numactl pkg-config libboost-dev
 python3 -m venv venv && venv/bin/pip install -r requirements.txt
 meson setup build && meson compile -C build
 ./apps/tigon_db_bench/build.sh      # inits submodule, applies patches, builds bench_ycsb/bench_tpcc
 ```
-(`python -m scripts run` and `suite` also build what a run needs, Tigon included.) The full procedure for the
+(`python -m scripts run` and `suite` also build what a run needs, Tigon included.) Tigon needs the Boost
+headers (`boost/interprocess`, `boost/lockfree`) on the compiler's default include path; with a conda or
+micromamba compiler, install them into that environment (`libboost-headers` from conda-forge), where its
+glog and gflags are too. The full procedure for the
 CXL host, from setup to the DRAM/CXL matrix, is the "Host session" section of `LOCK_PERFORMANCE_PLAN.md`.
 Our changes to Tigon (the lock sites below, the `cxlalloc` mmap backend) are kept in
 `apps/tigon_db_bench/patches/*.patch` as well as in the fork; `build.sh` applies, in order, the patches the checkout

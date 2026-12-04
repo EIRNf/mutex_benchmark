@@ -67,6 +67,7 @@ class RunSettings:
     critical_ns: int                # added work; 0 = none
     noncritical_ns: int             # added work (mean); 0 = none
     cs_lines: int                   # shared lines the critical section writes; 0 = none
+    lock_count: int                 # locks a run picks from at random; 1 = the one lock
     warmup_seconds: float | None    # None = not recorded (a run from before warmup existed)
     pin: str                        # none | compact | scatter
     cs_fence: bool | None           # benchmark fences the critical section; None = old run (it did)
@@ -106,9 +107,10 @@ class RunSettings:
     averages: bool
     log_scale: bool
 
-    placement: str                  # none | process | locks
+    placement: str                  # none | process | locks | interleave
     hardware_cxl: bool              # placement == "locks": -Dhardware_cxl build
     numa_node: int | None
+    numa_nodes: tuple[int, ...] | None   # interleave: the nodes the pages alternate over
     build_dir: str
     skip_build: bool                # reuse build_dir as is (still verified)
 
@@ -202,6 +204,7 @@ def resolve_run(cfg: ExperimentConfig, paths: RunPaths | None = None, *,
         critical_ns=w.critical_ns or 0,
         noncritical_ns=w.noncritical_ns or 0,
         cs_lines=w.cs_lines or 0,
+        lock_count=w.lock_count or 1,
         warmup_seconds=w.warmup,
         pin=w.pin or "none",
         cs_fence=w.cs_fence,
@@ -227,6 +230,7 @@ def resolve_run(cfg: ExperimentConfig, paths: RunPaths | None = None, *,
         placement=cfg.memory.placement,
         hardware_cxl=hardware_cxl,
         numa_node=cfg.memory.node,
+        numa_nodes=tuple(cfg.memory.nodes) if cfg.memory.nodes else None,
         build_dir=build_dir or default_build_dir(hardware_cxl, resolve_lock_names(cfg.locks)),
         skip_build=skip_build,
         log=getattr(logging, cfg.output.log_level.upper()),

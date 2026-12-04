@@ -167,7 +167,9 @@ def workload_record(run) -> dict | None:
         "noncritical_distribution": "uniform from 0 to twice the mean",
         # 64-byte lines the critical section writes (one word each), in lock memory
         "cs_lines": run.cs_lines,
-        "roof": not (run.critical_ns or run.noncritical_ns or run.cs_lines or swept),
+        # locks each acquisition picks from at random (1: the one lock)
+        "lock_count": run.lock_count,
+        "roof": not (run.critical_ns or run.noncritical_ns or run.cs_lines or run.lock_count > 1 or swept),
         "warmup_s": run.warmup_seconds,
         "pin": run.pin,
         # true: the benchmark fenced the critical section itself, which hides a lock's
@@ -263,6 +265,7 @@ class RunRecord:
             "placement": {
                 "mode": self._run.placement,
                 "node": self._run.numa_node,
+                "nodes": list(self._run.numa_nodes) if self._run.numa_nodes else None,
                 "tag": placement_tag(self._run) or None,
             },
             "git": git_info(),

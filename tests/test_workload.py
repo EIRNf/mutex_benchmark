@@ -134,6 +134,28 @@ class CommandTests(unittest.TestCase):
         with self.assertRaisesRegex(ConfigError, "only applies to bench max"):
             load_config(None, ["bench=min", "workload.cs_lines=4"])
 
+    def test_many_locks_are_declared_in_names_titles_and_run_json(self):
+        run = new_run("workload.lock_count=4096", "workload.pin=compact")
+        with patch("scripts.topology.host_cpu_order", return_value=[0, 1]):
+            command = " ".join(get_command(run, "ticket", threads=2, thread_level=True))
+        self.assertIn("--lock-count 4096 --warmup 0.5 --cpus 0,1", command)
+        self.assertEqual(get_data_file_name(run, "ticket", 0, threads=2),
+                         "d/ticket-max-throughput-locks4096-pin-compact-rep0-threads=2.csv")
+        self.assertIn("each acquisition takes one of 4096 locks at random", describe_workload(run))
+        record = workload_record(new_run("workload.lock_count=64"))
+        self.assertEqual((record["lock_count"], record["roof"], record["tag"]), (64, False, "locks64"))
+        one = new_run("workload.lock_count=1")
+        self.assertTrue(workload_record(one)["roof"])
+        self.assertNotIn("--lock-count", get_command(one, "ticket", threads=2, thread_level=True))
+        self.assertEqual(run_title(config("name=max", "workload.lock_count=1")), "max")
+        for overrides, message in [(["workload.lock_count=0"], "from 1 to"),
+                                   (["workload.lock_count=4", "workload.cs_lines=2"], "does not combine"),
+                                   (["workload.lock_count=4", "capture=latency"], "capture = throughput")]:
+            with self.subTest(overrides=overrides), self.assertRaisesRegex(ConfigError, message):
+                config(*overrides)
+        with self.assertRaisesRegex(ConfigError, "only applies to bench max"):
+            load_config(None, ["bench=min", "workload.lock_count=4"])
+
     def test_the_critical_section_is_unfenced_unless_asked(self):
         self.assertIs(with_run_defaults(config()).workload.cs_fence, False)
         self.assertNotIn("--cs-fence", get_command(new_run(), "ticket", threads=2, thread_level=True))
@@ -290,6 +312,30 @@ vary = { "workload.critical_ns" = [0, 200], "workload.pin" = ["none", "scatter"]
         runs = suite_from_data(tomllib.loads(self.SUITE.replace(', "workload.pin" = ["none", "scatter"]', "")),
                                ["workload.noncritical_ns=1000"]).runs
         self.assertEqual([run.key for run in runs], ["max-ncs1000ns", "max-cs200ns-ncs1000ns"])
+
+    def test_varied_lock_counts_name_the_experiments(self):
+        suite = self.SUITE.replace('"workload.pin" = ["none", "scatter"]', '"workload.lock_count" = [1, 4096]')
+        keys = [run.key for run in suite_from_data(tomllib.loads(suite)).runs]
+        self.assertEqual(keys, ["max", "max-locks4096", "max-cs200ns", "max-cs200ns-locks4096"])
+
+    def test_a_work_sweep_given_as_values_is_named_by_its_ends(self):
+        suite = """
+[defaults]
+bench = "max"
+capture = "throughput"
+threads = 4
+locks = { include = ["ticket"] }
+
+[[experiments]]
+sweep = { var = "critical_ns", values = [0, 100, 500] }
+
+[[experiments]]
+name = "trimmed"
+sweep = { var = "noncritical_ns", values = [0, 1000, 4000], stop = 1000 }
+"""
+        runs = suite_from_data(tomllib.loads(suite)).runs
+        self.assertEqual([run.key for run in runs], ["max-cs0-500ns", "trimmed-ncs0-1000ns"])
+        self.assertEqual(run_title(runs[0].cfg), "max-cs0-500ns")
 
     def test_varied_shared_lines_name_the_experiments(self):
         suite = self.SUITE.replace('"workload.pin" = ["none", "scatter"]', '"workload.cs_lines" = [0, 4]')

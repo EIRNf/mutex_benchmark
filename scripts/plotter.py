@@ -197,6 +197,8 @@ def describe_workload(run):
         work.append(f"critical section {format_ns(run.critical_ns)}")
     if run.cs_lines:
         work.append(f"critical section writes {run.cs_lines} shared line{'s' if run.cs_lines != 1 else ''}")
+    if getattr(run, "lock_count", 1) > 1:
+        work.append(f"each acquisition takes one of {run.lock_count} locks at random")
     if swept == "noncritical_ns":
         work.append("non-critical work swept (x axis: mean, uniform 0-2x)")
     elif run.noncritical_ns:

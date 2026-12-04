@@ -79,6 +79,8 @@ def placement_tag(run) -> str:
         return f"cxl-hw-node{run.numa_node}"
     if placement == "process":
         return f"membind-node{run.numa_node}"
+    if placement == "interleave":
+        return "interleave-node" + "-".join(str(node) for node in run.numa_nodes)
     return ""
 
 
@@ -86,6 +88,8 @@ def _placement_prefix(run) -> list[str]:
     """Command prefix for whole-process placement."""
     if run.placement == "process":
         return ["numactl", f"--membind={run.numa_node}"]
+    if run.placement == "interleave":
+        return ["numactl", "--interleave=" + ",".join(str(node) for node in run.numa_nodes)]
     return []
 
 
@@ -274,7 +278,9 @@ def get_command(run, mutex_name, *, threads=None, csv=True, thread_level=False,
                 f"zipf={run.tigon_zipf:g}",
             ])
         if run.placement != "none":
-            run_details.append(f"placement={run.placement}:node{run.numa_node}")
+            where = (f"nodes{','.join(map(str, run.numa_nodes))}" if run.placement == "interleave"
+                     else f"node{run.numa_node}")
+            run_details.append(f"placement={run.placement}:{where}")
         run_details.extend(injection_details)
         cmd = _placement_prefix(run) + cmd
         logger.info("Tigon run configuration: %s", " ".join(run_details))
@@ -304,6 +310,8 @@ def get_command(run, mutex_name, *, threads=None, csv=True, thread_level=False,
             cmd += ["--noncritical-ns", str(noncritical_ns)]
         if run.cs_lines:
             cmd += ["--cs-lines", str(run.cs_lines)]
+        if run.lock_count > 1:
+            cmd += ["--lock-count", str(run.lock_count)]
         if run.warmup_seconds:
             cmd += ["--warmup", f"{run.warmup_seconds:g}"]
         cpus = pinned_cpus_for(run, threads)

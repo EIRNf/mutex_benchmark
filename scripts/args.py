@@ -131,6 +131,7 @@ def config_from_args(args) -> ExperimentConfig:
             critical_ns=args.critical_ns,
             noncritical_ns=args.noncritical_ns,
             cs_lines=args.cs_lines,
+            lock_count=args.lock_count,
             warmup=args.warmup,
             pin=args.pin,
             cs_fence=True if args.cs_fence else None,
@@ -257,6 +258,9 @@ def build_parser():
     run_group.add_argument("--cs-lines", type=int,
                            help="the critical section writes one word in each of K shared 64-byte lines, "
                                 "in lock memory (max only; default: none)")
+    run_group.add_argument("--lock-count", type=int,
+                           help="each acquisition takes one of K locks at random, each guarding its own "
+                                "data line, in one table of lock memory (max only; default: 1, the one lock)")
     run_group.add_argument("--warmup", type=float,
                            help="seconds to run before measuring (max only; default 0.5)")
     run_group.add_argument("--pin", choices=PIN_MODES,
@@ -351,7 +355,8 @@ def build_parser():
         choices=PLACEMENTS,
         help=(
             "memory placement: none (default); process = run each benchmark under "
-            "numactl --membind; locks = -Dhardware_cxl build, lock memory mbind()-placed"
+            "numactl --membind; locks = -Dhardware_cxl build, lock memory mbind()-placed; "
+            "interleave needs memory.nodes, so a config file"
         ),
     )
     selection_group.add_argument(
