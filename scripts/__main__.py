@@ -6,6 +6,7 @@
     python -m scripts suite --resume SUITE_DIR
     python -m scripts compare SUITE_DIR [--by environment|experiment] [--baseline NAME]
     python -m scripts characterize SUITE_DIR [--only GLOB ...] [--clusters N]
+    python -m scripts variants SUITE_DIR [--only GLOB ...]
     python -m scripts inventory [--build DIR ...] [--no-build] [--table-only]
 
 ``run`` executes one experiment into a new run folder (default
@@ -30,6 +31,10 @@ environment, into SUITE_DIR/compare/.
 scripts/characterize.py): per-lock costs, scaling and fairness, behaviour
 groups from the data, and the best lock of each family, into
 SUITE_DIR/characterize/.
+
+``variants`` compares lock variants (mcs+relaxed, ref_litl_mcs) with the locks
+they came from and applies the adoption rule of LOCK_ALIGNMENT_PLAN.md (see
+scripts/variants.py), into SUITE_DIR/variants/.
 
 ``inventory`` writes inventory/LOCK_INVENTORY.md: what each registered lock
 is (class, atomics and wait calls in its compiled lock()/unlock(), memory,
@@ -202,6 +207,19 @@ def _build_parser():
              "the inventory, and regenerate nothing else (then run `inventory --table-only`)",
     )
 
+    variants = commands.add_parser(
+        "variants",
+        help="judge lock variants against their base locks",
+        description="Compare each lock variant of a max throughput suite with the lock it came from, "
+                    "by the adoption rule of LOCK_ALIGNMENT_PLAN.md. Writes to SUITE_DIR/variants/.",
+    )
+    variants.add_argument("suite_dir", help="suite folder (data/suites/<timestamp>-<name>)")
+    variants.add_argument(
+        "--only", action="append", default=[], metavar="GLOB",
+        help="use only runs whose key, experiment or environment matches; repeatable",
+    )
+    variants.add_argument("--out", metavar="DIR", help="output folder (default: SUITE_DIR/variants)")
+
     inventory = commands.add_parser(
         "inventory",
         help="describe every registered lock (inventory/LOCK_INVENTORY.md)",
@@ -367,6 +385,24 @@ def _characterize(parser, ns):
     return 0
 
 
+def _variants(parser, ns):
+    out_dir = os.path.abspath(ns.out) if ns.out else None
+    setup()
+    from .variants import compare_variants
+    try:
+        result = compare_variants(os.path.abspath(ns.suite_dir), only=ns.only, out_dir=out_dir)
+    except ConfigError as exc:
+        parser.error(str(exc))
+    for note in result.notes:
+        print(f"note: {note}", file=sys.stderr)
+    for row in result.verdicts.itertuples():
+        print(f"{row.variant:26s} vs {row.base:22s} {row.verdict:22s} geomean {row.geomean_ratio:.2f}  "
+              f"best {row.best_ratio:.2f}  worst {row.worst_ratio:.2f}")
+    for path in result.written:
+        print(f"  {path}")
+    return 0
+
+
 def _inventory(parser, ns):
     builds = [] if ns.table_only else [os.path.abspath(b) for b in (ns.build or ["build"])]
     setup()
@@ -394,6 +430,8 @@ def main(argv=None):
         return _compare(parser, ns)
     if ns.command == "characterize":
         return _characterize(parser, ns)
+    if ns.command == "variants":
+        return _variants(parser, ns)
     if ns.command == "inventory":
         return _inventory(parser, ns)
     parser.error(f"unknown command {ns.command!r}")  # pragma: no cover

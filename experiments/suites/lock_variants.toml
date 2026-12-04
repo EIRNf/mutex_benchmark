@@ -1,0 +1,99 @@
+# Every lock variant and reference port beside the lock it came from, on the CXL
+# host: the one large run that decides LOCK_ALIGNMENT_PLAN.md (R7). The Mac runs
+# (lock_variants_local.toml) were the screen; nothing there is a decision.
+#
+#   python -m scripts suite experiments/suites/lock_variants.toml --list
+#   python -m scripts suite experiments/suites/lock_variants.toml --dir data/suites/lock_variants_smoke -o seconds=0.2 -o repetitions=1 -o 'sweep.values=[2]'
+#   python -m scripts suite experiments/suites/lock_variants.toml
+#   python -m scripts suite --resume data/suites/<timestamp>-lock_variants
+#   python -m scripts variants data/suites/<timestamp>-lock_variants
+#
+# RUN THE SMOKE FIRST (a few minutes, plus two builds). It is the first time
+# several things run on real hardware:
+#   - mcs+localnodes binds its queue nodes to the DRAM node with mbind. Check
+#     with MUTEX_BENCH_PLACEMENT=1 (the README's "Lock variants" section);
+#     the build container has no NUMA, so this path has only been compiled.
+#   - build-variants/apps/host_facts/host_facts must list the L3 caches as the
+#     clusters. If it says "groups of thread ids", the l3 variants are not
+#     using L3 caches and their results mean nothing about them.
+#     Run it with `taskset -c 2` and keep its output with the results.
+#   - The smoke prints a failed point for any lock that does not work here.
+#
+# Then start the suite in tmux on a quiet machine, with the clock settings of
+# lock_characterization.toml's header. It has 90 locks: about 5.6 h per
+# environment (11 h in all, measured time only; builds, start-up and the
+# failures' timeouts come on top). To split it, run `--only dram` and
+# `--only cxl` (or `-o 'locks.include=[...]'` for a family: keep each variant
+# with its base lock). 'seconds' is 2, not 3, to keep it overnight;
+# `-o seconds=3` makes it 1.4x longer.
+#
+# ── What it measures ────────────────────────────────────────────────────────
+# N threads pinned compactly (one per core up to 24, then the SMT siblings, and
+# 72 to oversubscribe: never-yielding FIFO locks should collapse there), 5
+# repetitions, locks interleaved within each repetition and thread count, in
+# the two workloads that judge a change: `contended` and `light` (the roof
+# workload is left out: it counts only against a change, and Stage A has it).
+# Two environments: lock memory in DRAM (the whole process on node 0) and on
+# the CXL node (placement = locks, node 1).
+#
+# `hard_spin+now` and `exp_spin+now` are left out: their x86 machine code is that
+# of the locks they copy. The other `+now` variants are the controls of their
+# templates: they must tie.
+#
+# ── What to send back ───────────────────────────────────────────────────────
+# suite.json, suite.log, each run's run.json, config.toml and raw/, and the
+# output of host_facts.
+
+name = "lock_variants"
+
+[defaults]
+bench       = "max"
+capture     = "throughput"
+seconds     = 2
+repetitions = 5
+sweep       = { var = "threads", values = [1, 2, 4, 8, 12, 16, 24, 48, 72] }
+workload    = { warmup = 0.5, pin = "compact", cs_fence = false }
+plot        = { layout = "faceted" }
+locks       = { include = [
+    # spin
+    "hard_spin", "ttas", "exp_spin", "cxl_fast_exp", "ref_litl_spinlock", "ref_litl_backoff",
+    "ref_slock_spinlock", "ref_slock_ttas", "ttas+now", "cxl_fast_exp+now", "hard_spin+ownline",
+    "ttas+ownline", "ttas+weakcas", "ttas+prefetchw", "ttas+random", "ttas+restart",
+    "exp_spin+tas250ns", "exp_spin+tas1us", "exp_spin+tas4us", "exp_spin+tas16us",
+    "exp_spin+ttas250ns", "exp_spin+ttas1us", "exp_spin+ttas4us", "exp_spin+ttas16us",
+    # ticket and array
+    "ticket", "anderson", "ref_litl_ticket", "ref_litl_partitioned", "ref_slock_ticket",
+    "ref_slock_alock", "ticket+now", "ticket+store", "ticket+line", "ticket+split", "ticket+32",
+    "ticket+noyield", "ticket+yield20us", "ticket+yield100us",
+    "ticket+prop30ns", "ticket+prop100ns", "ticket+prop300ns",
+    # queue
+    "mcs", "clh", "ref_litl_mcs", "ref_litl_clh", "ref_slock_mcs", "mcs+now", "mcs+relaxed",
+    "mcs+once", "mcs+lean", "mcs+flagfirst", "mcs+twolines", "mcs+hint", "mcs+yield20us", "mcs+yield100us",
+    "mcs+prefetchw",
+    "mcs+localnodes",
+    # hierarchical, clusters = L3 caches
+    "hmcs", "hclh", "cohortPTicket", "hbo", "ref_litl_hmcs", "ref_litl_cptltkt", "hmcs+now",
+    "hmcs+pad", "hmcs+region", "hmcs+l3", "hmcs+l3x100", "cohortPTicket+now", "cohortPTicket+plain",
+    "cohortPTicket+100", "cohortPTicket+region", "cohortPTicket+l3", "cohortPTicket+l3plain",
+    "hclh+l3", "hbo+l3",
+    # software
+    "yang", "lamport", "bakery", "knuth", "szymanski", "linear_bl_elevator", "yang+fences",
+    "yang+onefence", "lamport+nofast", "lamport+split", "bakery+packed", "knuth+noturn",
+    "szymanski+2to4", "linear_bl_elevator+struct",
+] }
+
+[[environments]]
+name   = "dram"
+memory = { placement = "process", node = 0 }
+
+[[environments]]
+name   = "cxl"
+memory = { placement = "locks", node = 1 }   # this host's CXL node
+
+[[experiments]]
+name     = "contended"
+workload = { critical_ns = 200, noncritical_ns = 1000 }
+
+[[experiments]]
+name     = "light"
+workload = { critical_ns = 200, noncritical_ns = 10000 }

@@ -12,10 +12,18 @@ HARDWARE_CXL_BUILD_DIR = "build-hardware_cxl"
 TIGON_BUILD_SCRIPT = "./apps/tigon_db_bench/build.sh"
 
 
-def default_build_dir(hardware_cxl: bool) -> str:
+def is_lock_variant(name: str) -> bool:
+    """A lock variant (mcs+relaxed) or reference port (ref_litl_mcs) of
+    lib/lock/variants/: compiled only with -Dinc_variants."""
+    return "+" in name or name.startswith("ref_")
+
+
+def default_build_dir(hardware_cxl: bool, mutex_names=()) -> str:
     """Builds with and without -Dhardware_cxl live in separate folders, so
-    switching placement between runs never forces a full rebuild."""
-    return HARDWARE_CXL_BUILD_DIR if hardware_cxl else DEFAULT_BUILD_DIR
+    switching placement between runs never forces a full rebuild. So do builds
+    with lock variants, which would otherwise change what the normal build is."""
+    folder = HARDWARE_CXL_BUILD_DIR if hardware_cxl else DEFAULT_BUILD_DIR
+    return f"{folder}-variants" if any(map(is_lock_variant, mutex_names)) else folder
 
 
 def required_cpp_args(hardware_cxl: bool, mutex_names) -> list[str]:
@@ -30,6 +38,8 @@ def required_cpp_args(hardware_cxl: bool, mutex_names) -> list[str]:
         f"-Dinc_{name}" for name in Constants.Defaults.CONDITIONAL_COMPILATION_MUTEXES
         if name in library_locks
     ]
+    if any(map(is_lock_variant, library_locks)):
+        args.append("-Dinc_variants")
     return args
 
 

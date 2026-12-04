@@ -58,6 +58,10 @@
 #include "../lock/HCLH_lock.cpp"
 #include "../lock/HMCS_lock.cpp"
 
+#ifdef inc_variants
+#include "../lock/variants/registry.hpp"
+#endif
+
 #ifdef inc_nsync
     #include "../lock/nsync_lock.cpp"
 #endif
@@ -233,15 +237,16 @@ T* numa_new(const char *type_name) {
 // once via the MK() macro instead of being repeated per lock name.
 // Each entry also knows how to build its lock at a given address (the preload
 // shim's co-located site path), with the object's size and alignment.
+// (Variadic, so that a type can have commas in it.)
 #ifdef hardware_cxl
-    #define MK_NEW(Type) []() -> SoftwareMutex* { return numa_new<Type>(#Type); }
+    #define MK_NEW(...) []() -> SoftwareMutex* { return numa_new<__VA_ARGS__>(#__VA_ARGS__); }
 #else
-    #define MK_NEW(Type) []() -> SoftwareMutex* { return new Type(); }
+    #define MK_NEW(...) []() -> SoftwareMutex* { return new __VA_ARGS__(); }
 #endif
-#define MK(Type) MutexKind{ \
-    MK_NEW(Type), \
-    [](void *where) -> SoftwareMutex* { return ::new (where) Type(); }, \
-    sizeof(Type), alignof(Type)}
+#define MK(...) MutexKind{ \
+    MK_NEW(__VA_ARGS__), \
+    [](void *where) -> SoftwareMutex* { return ::new (where) __VA_ARGS__(); }, \
+    sizeof(__VA_ARGS__), alignof(__VA_ARGS__)}
 
 static const std::unordered_map<std::string, MutexKind> kMutexTable = {
     {"clh", MK(CLHMutex)},
@@ -294,6 +299,12 @@ static const std::unordered_map<std::string, MutexKind> kMutexTable = {
 #endif
 #ifdef inc_umwait
     {"umwait", MK(UMWaitLock)},
+#endif
+#ifdef inc_variants
+    // Lock variants under measurement (LOCK_ALIGNMENT_PLAN.md), not library locks.
+    #define LOCK_VARIANT_ENTRY(Name, ...) {Name, MK(variants::Registered<Name>::Type)},
+    LOCK_VARIANTS(LOCK_VARIANT_ENTRY)
+    #undef LOCK_VARIANT_ENTRY
 #endif
 };
 

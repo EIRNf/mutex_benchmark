@@ -147,7 +147,7 @@ class PlannedRun:
 
     @property
     def build_dir(self) -> str:
-        return default_build_dir(self.cfg.memory.placement == "locks")
+        return default_build_dir(self.cfg.memory.placement == "locks", resolve_lock_names(self.cfg.locks))
 
 
 @dataclass

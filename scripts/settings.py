@@ -225,7 +225,7 @@ def resolve_run(cfg: ExperimentConfig, paths: RunPaths | None = None, *,
         placement=cfg.memory.placement,
         hardware_cxl=hardware_cxl,
         numa_node=cfg.memory.node,
-        build_dir=build_dir or default_build_dir(hardware_cxl),
+        build_dir=build_dir or default_build_dir(hardware_cxl, resolve_lock_names(cfg.locks)),
         skip_build=skip_build,
         log=getattr(logging, cfg.output.log_level.upper()),
     )

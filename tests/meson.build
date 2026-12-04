@@ -30,4 +30,19 @@ region_layout_test = executable(
 
 test('region_layout_test', region_layout_test)
 
+lock_variants_test = executable(
+  'lock_variants_test',
+  'lock_variants_test.cpp',
+  dependencies : [lock_dep, utils_dep, nsync_dep, numa_dep],
+)
+
+test('lock_variants_test', lock_variants_test, timeout : 300)
+
+cluster_map_test = executable(
+  'cluster_map_test',
+  'cluster_map_test.cpp',
+)
+
+test('cluster_map_test', cluster_map_test)
+
 subdir('preload')

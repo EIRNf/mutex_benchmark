@@ -321,6 +321,63 @@ and locks whose releaser mostly retakes the lock ("barging") are flagged.
 using only locks still in the inventory; `python -m scripts inventory
 --table-only` then shows them beside each lock's family.
 
+### Lock variants (`python -m scripts variants`)
+
+`lib/lock/variants/` holds copies of our locks with one choice changed to what a
+reference library does, and ports of the references' own locks. They exist to be
+measured (`LOCK_ALIGNMENT_PLAN.md`): they are compiled only with `-Dinc_variants`,
+into folders of their own (`build-variants/`, `build-hardware_cxl-variants/`), and no
+set, inventory or normal build includes them. Selecting one is enough to get the
+right build:
+
+```bash
+python3 -m scripts suite experiments/suites/lock_variants_local.toml \
+    -o 'locks.include=["mcs", "mcs+now", "mcs+relaxed", "ref_litl_mcs"]'
+python3 -m scripts variants data/suites/<suite-folder>
+```
+
+| Name | Meaning |
+|---|---|
+| `<lock>+<choice>` (`mcs+relaxed`) | `<lock>` with that choice; compared with `<lock>` |
+| `<lock>+now` | `<lock>` rebuilt from the variants' template with nothing changed; must tie |
+| `ref_litl_*`, `ref_slock_*` | ports of LiTL's and libslock's locks (MIT; notices in `reference_ports.hpp`) |
+
+`lib/lock/variants/registry.hpp` lists them all. `variants` compares each with its
+base lock at every point and applies the plan's adoption rule (`scripts/variants.py`
+states it), writing `points.csv`, `verdicts.csv` and `summary.md` to
+`<suite-folder>/variants/`. A verdict is evidence for a decision; it changes no lock.
+
+**`mcs+localnodes`, the CXL variant.** `mcs` allocates its queue nodes and its tail
+together, so with `placement = "locks"` both are on the CXL node. The reference libraries
+keep a queue node in its thread's own memory, which is DRAM wherever the lock is. This
+variant does that: the tail stays in the lock's `ALLOCATE` region, the nodes go to DRAM.
+A contended hand-off writes only nodes, so the difference to `mcs` on the CXL node is
+what CXL-resident queue nodes cost.
+
+- In a `-Dhardware_cxl` build the nodes are bound (`mmap` + `mbind`) to the NUMA node of
+  the CPU that runs `init()`, and the run aborts if that fails. With
+  `MUTEX_BENCH_PLACEMENT=1` both areas are reported: `cxl-region` is the tail,
+  `mcs-local-nodes` the nodes. In a normal build the nodes are aligned heap memory and
+  the variant should tie with `mcs`.
+- **It works within one host only.** A second host sharing the CXL memory cannot reach the
+  nodes, and the tail would hand it a pointer it cannot use. On a machine with several
+  sockets the nodes all follow `init()`'s socket. It is a measuring instrument, not a lock
+  to deploy on shared CXL memory.
+- It is not the retired `mcs_local`, which failed the fence-free check and shared its
+  state between instances.
+
+**Clusters.** `hmcs+l3`, `cohortPTicket+l3`, `hclh+l3`, `hbo+l3` and the two hierarchical ports
+group threads by L3 cache (`cluster_map.hpp`, from Linux's sysfs), asked once per thread at its
+first `lock()`. Pin threads (`pin = "compact"`), or they migrate away from their cluster.
+`MUTEX_BENCH_CLUSTER_SIZE=K` forces groups of K thread ids, which is also the fallback
+(K = 8) where no L3 is listed. `build-variants/apps/host_facts/host_facts` prints the map and
+how long a spin hint takes.
+
+Checks: `build-variants/tests/lock_variants_test` (two instances at once, also meant for
+sanitizer builds), `scripts/fence_check.sh -b build-variants <variant>...`, and
+`tests/models/tso_models.py`, which explores the software variants' fences exhaustively under
+x86-TSO.
+
 ### Lock inventory (`python -m scripts inventory`)
 
 `inventory/LOCK_INVENTORY.md` says what each registered lock is: the class

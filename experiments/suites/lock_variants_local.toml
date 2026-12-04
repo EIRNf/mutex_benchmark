@@ -1,0 +1,35 @@
+# Lock variants against the locks they came from, on a development machine
+# (LOCK_ALIGNMENT_PLAN.md): short, unpinned, ordinary memory. It shows gross
+# problems and which changes look promising. It decides nothing: an arm64 Mac
+# does not have x86's locked instructions, has two kinds of cores and cannot pin
+# threads. The decision is experiments/suites/lock_variants.toml on the host.
+#
+#   CXX=$(brew --prefix llvm)/bin/clang++ meson setup build-variants   # once; see below
+#   python -m scripts suite experiments/suites/lock_variants_local.toml \
+#       -o 'locks.include=["mcs", "mcs+now", "mcs+relaxed", "ref_litl_mcs"]'
+#   python -m scripts variants data/suites/<timestamp>-lock_variants_local
+#
+# Always include the base lock (mcs) beside its variants. On an M1, Apple's
+# clang says a cache line is 64 bytes; it is 128. Homebrew's clang says 128, so
+# the first command matters for anything about padding
+# (build-variants/apps/host_facts/host_facts prints it).
+
+name = "lock_variants_local"
+
+[defaults]
+bench       = "max"
+capture     = "throughput"
+seconds     = 0.5
+repetitions = 5
+sweep       = { var = "threads", values = [1, 2, 4, 8] }
+workload    = { warmup = 0.1, cs_fence = false }
+plot        = { layout = "faceted" }
+locks       = { include = ["mcs", "mcs+now", "mcs+relaxed", "ref_litl_mcs", "ref_slock_mcs"] }
+
+[[experiments]]
+name     = "contended"
+workload = { critical_ns = 200, noncritical_ns = 1000 }
+
+[[experiments]]
+name     = "light"
+workload = { critical_ns = 200, noncritical_ns = 10000 }
